@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Test 5: soak test. Runs dlms_replay.js every INTERVAL for DURATION and logs
 // one CSV row per read, then prints a summary.
-//   node soak.js [port=4059] [password=Hello] [hours=24] [minutes=15] [broker.log]
+//   node tools/soak.js [port=4059] [password=Hello] [hours=24] [minutes=15] [broker.log]
 // If broker.log is given, the summary also counts device reconnects in it.
-// Output: soak_<start>.csv next to this script; progress on stdout.
+// Output: soak_<start>.csv in the current folder; progress on stdout.
 'use strict';
 const { execFile } = require('child_process');
 const fs = require('fs');
@@ -17,7 +17,7 @@ const BROKER_LOG = process.argv[6] || '';
 
 const start = new Date();
 const stamp = start.toISOString().replace(/[:.]/g, '-').slice(0, 19);
-const csvPath = path.join(__dirname, `soak_${stamp}.csv`);
+const csvPath = path.join(process.cwd(), `soak_${stamp}.csv`);
 fs.writeFileSync(csvPath, 'time,result,failed_steps,total_ms,max_rtt_ms,echoes,serial,meter_clock\n');
 
 const runs = [];
