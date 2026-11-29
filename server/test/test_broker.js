@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Local test for bridge_broker.js: fake device (acts as meter) + DLMS client.
-//   node test_broker.js
+//   node test/test_broker.js   (or: npm test)
 'use strict';
 const net = require('net');
 const crypto = require('crypto');
@@ -16,7 +16,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ DEV1: { secret: 's3cret', localPort: 
 const SNRM = Buffer.from('7EA00703419 35A647E'.replace(/ /g, ''), 'hex');
 const UA = Buffer.from('7EA020410373 3E9D818014050200800602008007040000000108040000 0001CE6A7E'.replace(/ /g, ''), 'hex');
 
-const broker = spawn(process.execPath, [path.join(__dirname, 'bridge_broker.js'), cfgPath], {
+const broker = spawn(process.execPath, [path.join(__dirname, '..', 'bridge_broker.js'), cfgPath], {
   env: { ...process.env, DEVICE_PORT: DEV_PORT, DEVICE_HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'inherit'] });
 let brokerLog = '';
 broker.stdout.on('data', (d) => { brokerLog += d; });

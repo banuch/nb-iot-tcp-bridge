@@ -11,7 +11,8 @@
 //  (meter bytes sent after BRIDGE_SILENCE_MS of UART silence).
 //
 //  Board: ESP32S3 Dev Module, USB CDC On Boot = Enabled
-//    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 nb_iot_bridge
+//    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 firmware/nb_iot_bridge
+//    or: firmware\build.bat nb_iot_bridge COM22
 //
 //  USB serial (115200) shows a log. Credentials: NVS "amr_cfg"
 //  (device_id / shared_secret, same as the main firmware), else the

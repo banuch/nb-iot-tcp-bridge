@@ -1,6 +1,7 @@
 # credentials
 server/devices.json
 **/secrets.h
+
 # build output
 build/
 **/build/
@@ -8,7 +9,9 @@ build/
 *.elf
 *.map
 node_modules/
+
 # soak test output
-soak_logs/*.log
-server/soak_*.csv
-server/broker.log
+firmware/logs/
+server/**/soak_*.csv
+server/**/*.log
+server/**/soak.out

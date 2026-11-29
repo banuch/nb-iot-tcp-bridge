@@ -1,6 +1,9 @@
-# Logs the board's USB serial (COM22) with timestamps for the soak test.
+# Logs the board's USB serial (COM22) with timestamps to firmware/logs/ (soak test).
+#   powershell -ExecutionPolicy Bypass -File firmware\tools\board_log.ps1 [-Port COM22] [-Hours 24.5]
 param([string]$Port = 'COM22', [double]$Hours = 24.5)
-$out = Join-Path $PSScriptRoot ("board_" + (Get-Date -Format 'yyyy-MM-dd_HH-mm') + ".log")
+$logDir = Join-Path $PSScriptRoot '..\logs'
+New-Item -ItemType Directory -Force $logDir | Out-Null
+$out = Join-Path $logDir ("board_" + (Get-Date -Format 'yyyy-MM-dd_HH-mm') + ".log")
 $end = (Get-Date).AddHours($Hours)
 $buf = ''
 while ((Get-Date) -lt $end) {

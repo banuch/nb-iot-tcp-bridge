@@ -10,7 +10,8 @@
 //    HDLC   client 0x20 (byte 0x41), server logical 1 (byte 0x03), LLS
 //
 //  Board: ESP32S3 Dev Module, USB CDC On Boot = Enabled
-//    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 dlms_meter_test
+//    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 firmware/tests/dlms_meter_test
+//    or: firmware\build.bat tests\dlms_meter_test COM22
 //
 //  Serial monitor 115200, line ending "Newline". Commands:
 //    1  full read: SNRM -> AARQ (LLS) -> GET registers -> DISC

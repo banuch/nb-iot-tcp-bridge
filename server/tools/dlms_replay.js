@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Test 4: DLMS session through the broker's local port (meter over NB-IoT).
-//   node dlms_replay.js [port=4059] [password=Hello] [host=127.0.0.1]
+//   node tools/dlms_replay.js [port=4059] [password=Hello] [host=127.0.0.1]
 // Sends SNRM, AARQ (LLS), GET serial number, GET clock, DISC and checks
 // each reply's HDLC FCS. Prints round-trip time per frame.
 'use strict';

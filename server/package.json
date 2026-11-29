@@ -1,0 +1,14 @@
+{
+  "name": "nb-iot-dlms-bridge-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Broker for the NB-IoT DLMS transparent bridge: devices dial in, DLMS clients get a local TCP port per device",
+  "main": "bridge_broker.js",
+  "engines": { "node": ">=16" },
+  "scripts": {
+    "start": "node bridge_broker.js devices.json",
+    "test": "node test/test_broker.js",
+    "replay": "node tools/dlms_replay.js 4059 Hello",
+    "soak": "node tools/soak.js 4059 Hello 24 15 broker.log"
+  }
+}
