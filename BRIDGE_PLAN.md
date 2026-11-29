@@ -91,7 +91,7 @@ Meter UART RX ──► buffer ──► 200 ms silence (or 0x7E close + length 
 | 2 | Meter RS-232 + DLMS | `dlms_meter_test` option 1 | UA, AARE accepted, serial no. read — **PASSED 2026-11-29** |
 | 3 | Transparent path over USB | `dlms_meter_test` option `b` + Gurux Director on the COM port | Director reads the meter — **PASSED 2026-11-29** (PC script replayed SNRM/AARQ/GET/GET/DISC: 5/5 replies byte-identical, 270–350 ms each incl. 200 ms silence) |
 | 4 | Transparent path over NB-IoT | `nb_iot_bridge` + `bridge_broker.js` on banuch:5000 + `dlms_replay.js` | same reads over TCP — **PASSED 2026-11-29**: SNRM/AARQ/GET sn/GET clock/DISC all answered, FCS ok, S/N 9120944, 1.0–1.2 s per round trip |
-| 5 | Soak | 24 h, reads every 15 min | no hangs, reconnects OK |
+| 5 | Soak | `server/soak.js` (dlms_replay every 15 min, CSV + summary) + `soak_logs/board_log.ps1` (board serial log) | ≥ 95 % reads ok, never 2 failures in a row — started 2026-11-29 |
 
 ## 6. Deploy (test 4)
 
