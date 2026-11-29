@@ -1,0 +1,400 @@
+// =====================================================================
+//  NB-IoT Transparent TCP Bridge for DLMS - ESP32-S3 + Quectel BC65
+//  See ../BRIDGE_PLAN.md
+//
+//  Device dials OUT to the bridge broker (server/bridge_broker.js):
+//    broker -> {"type":"CHALLENGE","nonce":"<hex>"}\n
+//    device -> {"type":"BRIDGE_HELLO","deviceId":"..","signature":"<hmac>"}\n
+//              signature = HMAC-SHA256(secret, deviceId + "|" + nonce), hex
+//    broker -> {"status":"ok"}\n
+//  After that the socket is raw bytes: TCP -> meter, meter -> TCP
+//  (meter bytes sent after BRIDGE_SILENCE_MS of UART silence).
+//
+//  Board: ESP32S3 Dev Module, USB CDC On Boot = Enabled
+//    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 nb_iot_bridge
+//
+//  USB serial (115200) shows a log. Credentials: NVS "amr_cfg"
+//  (device_id / shared_secret, same as the main firmware), else the
+//  defaults below.
+// =====================================================================
+
+#include <Arduino.h>
+#include <Preferences.h>
+#include <mbedtls/md.h>
+
+// ---------------- Bridge broker --------------------------------------
+#define BRIDGE_HOST "2401:c080:2400:1480:5400:6ff:fe3d:7402"   // banuch (Vultr), IPv4 65.20.77.137
+#define BRIDGE_PORT 5000   // broker DEVICE_PORT; open in Vultr firewall for IPv6
+
+// Default credentials: secrets.h (git-ignored, copy from secrets.example.h).
+// Must match the device entry in server/devices.json.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.example.h"
+#endif
+String DEVICE_ID     = BRIDGE_DEVICE_ID;
+String SHARED_SECRET = BRIDGE_SHARED_SECRET;
+
+// ---------------- Pins (ESP32-S3 AMR board) ---------------------------
+#define MODEM_TX_PIN 17
+#define MODEM_RX_PIN 18
+#define MODEM_PWRKEY 10    // HIGH 800 ms = power on/off (via transistor)
+#define HARD_RESET   47
+#define NIC_READY    37
+#define PUSH_DATA    36
+#define WAKE_UP      48
+#define POWER_FAIL   38
+
+#define METER_RX_PIN  5
+#define METER_TX_PIN  4
+#define METER_DTR_PIN 6
+#define DTR_ACTIVE    LOW
+
+#define MODEM_BAUD 9600
+#define METER_BAUD 9600
+
+// ---------------- Timing ---------------------------------------------
+#define BRIDGE_SILENCE_MS   200           // meter frame end
+#define QSEND_MAX           512           // bytes per AT+QISEND
+#define QIRD_MAX            512           // bytes per AT+QIRD
+#define IDLE_RECONNECT_MS   (5UL * 60UL * 1000UL)  // refresh link (NAT) when idle
+#define RETRY_MIN_MS        5000UL
+#define RETRY_MAX_MS        120000UL
+
+#define LOG Serial
+HardwareSerial &MODEM = Serial1;
+HardwareSerial Meter(2);
+
+bool     linkUp      = false;   // TCP open + authenticated
+bool     dataPending = false;   // +QIURC "recv" seen
+bool     peerClosed  = false;   // +QIURC "closed" seen
+uint32_t lastTraffic = 0;
+uint32_t txBytes = 0, rxBytes = 0;
+
+// ---------------- Small helpers --------------------------------------
+String hmacHex(const String &key, const String &data) {
+  uint8_t h[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, (const uint8_t *)key.c_str(), key.length());
+  mbedtls_md_hmac_update(&ctx, (const uint8_t *)data.c_str(), data.length());
+  mbedtls_md_hmac_finish(&ctx, h);
+  mbedtls_md_free(&ctx);
+  String s;
+  char b[3];
+  for (int i = 0; i < 32; i++) { sprintf(b, "%02x", h[i]); s += b; }
+  return s;
+}
+
+void loadCredentials() {
+  Preferences p;
+  if (p.begin("amr_cfg", true)) {
+    String id = p.getString("device_id", ""), sec = p.getString("shared_secret", "");
+    p.end();
+    if (id.length() && sec.length()) { DEVICE_ID = id; SHARED_SECRET = sec; LOG.println("Credentials from NVS"); return; }
+  }
+  LOG.println("[WARN] No NVS credentials - using sketch defaults");
+}
+
+// ---------------- Modem line I/O ------------------------------------
+// Every line read from the modem goes through here so URCs are never lost.
+void handleUrc(const String &l) {
+  if (l.startsWith("+QIURC: \"recv\""))   { dataPending = true; return; }
+  if (l.startsWith("+QIURC: \"closed\"")) { peerClosed = true; LOG.println("[TCP] closed by peer"); return; }
+}
+
+bool readLine(String &out, uint32_t timeoutMs) {
+  static String acc;
+  uint32_t t = millis();
+  while (millis() - t < timeoutMs) {
+    while (MODEM.available()) {
+      char c = MODEM.read();
+      if (c == '\r') continue;
+      if (c == '\n') {
+        if (acc.length() == 0) continue;
+        out = acc; acc = "";
+        handleUrc(out);
+        return true;
+      }
+      acc += c;
+    }
+    delay(1);
+  }
+  return false;
+}
+
+// Wait for a line starting with one of the given strings. Returns index or -1.
+int waitLine(uint32_t timeoutMs, const char *a, const char *b = nullptr, const char *c = nullptr, String *hit = nullptr) {
+  uint32_t t = millis();
+  String l;
+  while (millis() - t < timeoutMs) {
+    if (!readLine(l, timeoutMs - (millis() - t))) break;
+    if (a && l.startsWith(a)) { if (hit) *hit = l; return 0; }
+    if (b && l.startsWith(b)) { if (hit) *hit = l; return 1; }
+    if (c && l.startsWith(c)) { if (hit) *hit = l; return 2; }
+  }
+  return -1;
+}
+
+bool at(const char *cmd, uint32_t timeoutMs = 2000, String *hit = nullptr, const char *want = nullptr) {
+  MODEM.print(cmd);
+  MODEM.print("\r\n");
+  if (want) {
+    if (waitLine(timeoutMs, want, "ERROR", nullptr, hit) != 0) return false;
+  }
+  return waitLine(timeoutMs, "OK", "ERROR") == 0;
+}
+
+// ---------------- Modem bring-up ------------------------------------
+void nicPins() {
+  digitalWrite(POWER_FAIL, HIGH); delay(200);
+  digitalWrite(HARD_RESET, HIGH); delay(200);
+  digitalWrite(HARD_RESET, LOW);  delay(200);
+  digitalWrite(HARD_RESET, HIGH); delay(500);
+  digitalWrite(WAKE_UP, LOW);     delay(200);
+  digitalWrite(WAKE_UP, HIGH);    delay(200);
+  digitalWrite(PUSH_DATA, HIGH);  delay(200);
+}
+
+bool modemAlive() {
+  for (int i = 0; i < 5; i++) if (at("AT", 600)) return true;
+  return false;
+}
+
+bool modemUp() {
+  LOG.println("\n[MDM] bring-up");
+  nicPins();
+  if (!modemAlive()) {
+    LOG.println("[MDM] silent - PWRKEY pulse");
+    digitalWrite(MODEM_PWRKEY, HIGH); delay(800); digitalWrite(MODEM_PWRKEY, LOW);
+    delay(5000);
+    if (!modemAlive()) { LOG.println("[MDM] no AT response"); return false; }
+  }
+  at("ATE0");
+  at("AT+CFUN=1", 5000);
+  String l;
+  uint32_t t = millis();
+  while (millis() - t < 90000) {
+    if (at("AT+CEREG?", 1000, &l, "+CEREG:")) {
+      int comma = l.indexOf(',');
+      int st = comma > 0 ? l.substring(comma + 1).toInt() : 0;
+      if (st == 1 || st == 5) break;
+    }
+    delay(2000);
+  }
+  if (millis() - t >= 90000) { LOG.println("[MDM] not registered"); return false; }
+  at("AT+CGATT=1", 10000);
+  if (at("AT+CSQ", 1000, &l, "+CSQ:")) LOG.println("[MDM] " + l);
+  LOG.println("[MDM] registered + attached");
+  return true;
+}
+
+// ---------------- TCP ------------------------------------------------
+void tcpClose() {
+  at("AT+QICLOSE=0", 5000);
+  linkUp = false;
+}
+
+bool tcpOpen() {
+  dataPending = peerClosed = false;
+  at("AT+QICLOSE=0", 3000);
+  char cmd[128];
+  snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,0,\"TCP\",\"%s\",%d,0,0,1", BRIDGE_HOST, BRIDGE_PORT);
+  LOG.printf("[TCP] %s\n", cmd);
+  MODEM.print(cmd); MODEM.print("\r\n");
+  if (waitLine(5000, "OK", "ERROR") != 0) return false;
+  String hit;
+  if (waitLine(30000, "+QIOPEN:", nullptr, nullptr, &hit) != 0) { LOG.println("[TCP] no +QIOPEN"); return false; }
+  if (!hit.startsWith("+QIOPEN: 0,0")) { LOG.println("[TCP] open failed: " + hit); return false; }
+  LOG.println("[TCP] connected");
+  return true;
+}
+
+// One AT+QIRD. Returns bytes read (0 = buffer empty), -1 on error.
+int tcpRead(uint8_t *out, int maxLen) {
+  char cmd[32];
+  snprintf(cmd, sizeof(cmd), "AT+QIRD=0,%d", maxLen);
+  MODEM.print(cmd); MODEM.print("\r\n");
+  String hit;
+  int r = waitLine(3000, "+QIRD:", "ERROR", nullptr, &hit);
+  if (r != 0) return -1;
+  int len = hit.substring(7).toInt();
+  if (len > maxLen) len = maxLen;
+  int n = 0;
+  uint32_t t = millis();
+  while (n < len && millis() - t < 3000) {
+    if (MODEM.available()) { out[n++] = MODEM.read(); t = millis(); }
+  }
+  waitLine(2000, "OK", "ERROR");
+  return n == len ? n : -1;
+}
+
+bool tcpSend(const uint8_t *d, size_t n) {
+  while (n) {
+    size_t chunk = n > QSEND_MAX ? QSEND_MAX : n;
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "AT+QISEND=0,%u", (unsigned)chunk);
+    MODEM.print(cmd); MODEM.print("\r\n");
+    // '>' prompt has no line end: scan chars, still route full lines to URCs
+    uint32_t t = millis();
+    bool prompt = false;
+    String acc;
+    while (millis() - t < 5000 && !prompt) {
+      while (MODEM.available()) {
+        char c = MODEM.read();
+        if (c == '>') { prompt = true; break; }
+        if (c == '\n') { acc.trim(); if (acc.length()) handleUrc(acc); if (acc.startsWith("ERROR")) return false; acc = ""; }
+        else if (c != '\r') acc += c;
+      }
+    }
+    if (!prompt) { LOG.println("[TCP] no '>' prompt"); return false; }
+    MODEM.write(d, chunk);
+    if (waitLine(15000, "SEND OK", "SEND FAIL", "ERROR") != 0) { LOG.println("[TCP] send failed"); return false; }
+    d += chunk; n -= chunk;
+  }
+  return true;
+}
+
+// Challenge / HELLO handshake.
+bool authenticate() {
+  uint8_t buf[256];
+  int n = 0;
+  uint32_t t = millis();
+  while (millis() - t < 20000) {           // wait for the challenge line
+    String l;
+    if (!dataPending) readLine(l, 200);
+    if (dataPending) {
+      dataPending = false;
+      int r = tcpRead(buf + n, sizeof(buf) - 1 - n);
+      if (r > 0) n += r;
+      buf[n] = 0;
+      if (memchr(buf, '\n', n)) break;
+    }
+  }
+  String ch = String((char *)buf);
+  int p = ch.indexOf("\"nonce\":\"");
+  if (p < 0) { LOG.println("[AUTH] no challenge: " + ch); return false; }
+  String nonce = ch.substring(p + 9, ch.indexOf('"', p + 9));
+
+  String hello = "{\"type\":\"BRIDGE_HELLO\",\"deviceId\":\"" + DEVICE_ID +
+                 "\",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + nonce) + "\"}\n";
+  if (!tcpSend((const uint8_t *)hello.c_str(), hello.length())) return false;
+
+  n = 0;
+  t = millis();
+  while (millis() - t < 20000) {
+    String l;
+    if (!dataPending) readLine(l, 200);
+    if (peerClosed) break;
+    if (dataPending) {
+      dataPending = false;
+      int r = tcpRead(buf + n, sizeof(buf) - 1 - n);
+      if (r > 0) n += r;
+      buf[n] = 0;
+      if (memchr(buf, '\n', n)) break;
+    }
+  }
+  if (strstr((char *)buf, "\"status\":\"ok\"")) { LOG.println("[AUTH] accepted"); return true; }
+  LOG.printf("[AUTH] rejected: %s\n", (char *)buf);
+  return false;
+}
+
+bool linkConnect() {
+  if (!tcpOpen()) return false;
+  if (!authenticate()) { tcpClose(); return false; }
+  linkUp = true;
+  lastTraffic = millis();
+  digitalWrite(METER_DTR_PIN, DTR_ACTIVE);       // meter port awake while linked
+  LOG.println("[BRIDGE] up - transparent mode");
+  return true;
+}
+
+// ---------------- Bridge loop ---------------------------------------
+uint8_t  mbuf[2048];
+size_t   mlen = 0;
+uint32_t mlast = 0;
+
+void pumpTcpToMeter() {
+  uint8_t b[QIRD_MAX];
+  while (true) {
+    int n = tcpRead(b, sizeof(b));
+    if (n <= 0) break;
+    Meter.write(b, n);
+    rxBytes += n;
+    lastTraffic = millis();
+    LOG.printf("[BRIDGE] TCP->meter %d B\n", n);
+  }
+}
+
+void pumpMeterToTcp() {
+  while (Meter.available() && mlen < sizeof(mbuf)) { mbuf[mlen++] = Meter.read(); mlast = millis(); }
+  if (mlen && (millis() - mlast >= BRIDGE_SILENCE_MS || mlen == sizeof(mbuf))) {
+    LOG.printf("[BRIDGE] meter->TCP %u B\n", (unsigned)mlen);
+    if (!tcpSend(mbuf, mlen)) peerClosed = true;
+    txBytes += mlen;
+    mlen = 0;
+    lastTraffic = millis();
+  }
+}
+
+// ---------------- Arduino --------------------------------------------
+uint32_t retryAt = 0, retryGap = RETRY_MIN_MS;
+bool modemReady = false;
+
+void setup() {
+  LOG.begin(115200);
+  uint32_t t = millis();
+  while (!LOG && millis() - t < 3000) delay(10);
+
+  pinMode(MODEM_PWRKEY, OUTPUT); digitalWrite(MODEM_PWRKEY, LOW);
+  pinMode(HARD_RESET, OUTPUT);
+  pinMode(NIC_READY, INPUT);
+  pinMode(PUSH_DATA, OUTPUT);
+  pinMode(WAKE_UP, OUTPUT);
+  pinMode(POWER_FAIL, OUTPUT);
+  pinMode(METER_DTR_PIN, OUTPUT); digitalWrite(METER_DTR_PIN, !DTR_ACTIVE);
+
+  MODEM.setRxBufferSize(2048);
+  MODEM.begin(MODEM_BAUD, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
+  Meter.setRxBufferSize(2048);
+  Meter.begin(METER_BAUD, SERIAL_8N1, METER_RX_PIN, METER_TX_PIN);
+
+  LOG.println("\n##### NB-IoT DLMS transparent bridge #####");
+  loadCredentials();
+  LOG.printf("Device %s -> [%s]:%d\n", DEVICE_ID.c_str(), BRIDGE_HOST, BRIDGE_PORT);
+}
+
+void loop() {
+  if (!linkUp) {
+    if (millis() < retryAt) return;
+    if (!modemReady) modemReady = modemUp();
+    if (modemReady && linkConnect()) {
+      retryGap = RETRY_MIN_MS;
+    } else {
+      LOG.printf("[BRIDGE] retry in %lu s\n", retryGap / 1000);
+      retryAt = millis() + retryGap;
+      retryGap = min(retryGap * 2, RETRY_MAX_MS);
+      if (!modemAlive()) modemReady = false;
+    }
+    return;
+  }
+
+  String l;
+  if (MODEM.available()) readLine(l, 20);        // URCs
+  if (dataPending) { dataPending = false; pumpTcpToMeter(); }
+  pumpMeterToTcp();
+
+  if (peerClosed) {
+    LOG.printf("[BRIDGE] link down (tx %lu B, rx %lu B)\n", txBytes, rxBytes);
+    tcpClose();
+    digitalWrite(METER_DTR_PIN, !DTR_ACTIVE);
+    retryAt = millis() + RETRY_MIN_MS;
+    return;
+  }
+  if (millis() - lastTraffic > IDLE_RECONNECT_MS && mlen == 0) {
+    LOG.println("[BRIDGE] idle - refreshing link");
+    tcpClose();
+  }
+}
