@@ -1,0 +1,10 @@
+# credentials
+server/devices.json
+**/secrets.h
+# build output
+build/
+**/build/
+*.bin
+*.elf
+*.map
+node_modules/

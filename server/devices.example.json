@@ -1,0 +1,3 @@
+{
+  "TEST_DEVICE_001": { "secret": "CHANGE_ME_TEST_SECRET", "localPort": 4059 }
+}
