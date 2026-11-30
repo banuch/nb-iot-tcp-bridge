@@ -1,0 +1,17 @@
+[
+  { "obis": "0.0.96.1.0.255",  "class": 1, "name": "Meter serial number" },
+  { "obis": "0.0.1.0.0.255",   "class": 8, "name": "Clock" },
+  { "obis": "1.0.32.7.0.255",  "class": 3, "name": "Voltage R" },
+  { "obis": "1.0.52.7.0.255",  "class": 3, "name": "Voltage Y" },
+  { "obis": "1.0.72.7.0.255",  "class": 3, "name": "Voltage B" },
+  { "obis": "1.0.31.7.0.255",  "class": 3, "name": "Current R" },
+  { "obis": "1.0.51.7.0.255",  "class": 3, "name": "Current Y" },
+  { "obis": "1.0.71.7.0.255",  "class": 3, "name": "Current B" },
+  { "obis": "1.0.13.7.0.255",  "class": 3, "name": "Power factor" },
+  { "obis": "1.0.14.7.0.255",  "class": 3, "name": "Frequency" },
+  { "obis": "1.0.1.8.0.255",   "class": 3, "name": "Energy kWh import" },
+  { "obis": "1.0.9.8.0.255",   "class": 3, "name": "Energy kVAh import" },
+  { "obis": "1.0.1.6.0.255",   "class": 4, "name": "MD kW import" },
+  { "obis": "1.0.94.91.0.255", "class": 7, "name": "Instantaneous profile", "enabled": false },
+  { "obis": "1.0.99.1.0.255",  "class": 7, "name": "Block load profile",   "enabled": false }
+]

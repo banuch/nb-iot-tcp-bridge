@@ -38,7 +38,7 @@ class Reply(GXServerReply):
 
 
 class FakeMeter(GXDLMSServer):
-    def __init__(self):
+    def __init__(self, extra=()):
         super().__init__(True, InterfaceType.HDLC)
         assoc = GXDLMSAssociationLogicalName()
         assoc.authenticationMechanismName.mechanismId = 1      # LLS
@@ -52,6 +52,8 @@ class FakeMeter(GXDLMSServer):
             r = GXDLMSRegister(f"1.0.1.8.{i}.255")
             r.scaler, r.unit, r.value = 1, Unit.ACTIVE_ENERGY, 1000 * i
             self.items.append(r)
+        for it in extra:                                       # objects added by other tests
+            self.items.append(it)
         for it in self.items:           # fill it here: Gurux initialize() appends the whole list as one item
             assoc.objectList.append(it)
         self.initialize()
@@ -87,9 +89,9 @@ class FakeMeter(GXDLMSServer):
     def onDisconnected(self, connectionInfo): pass
 
 
-def serve(listener, echo):
+def serve(listener, echo, make_meter=FakeMeter):
     conn, _ = listener.accept()
-    meter = FakeMeter()
+    meter = make_meter()
     with conn:
         while True:
             data = conn.recv(4096)
