@@ -9,6 +9,10 @@
     "start": "node bridge_broker.js devices.json",
     "test": "node test/test_broker.js",
     "replay": "node tools/dlms_replay.js 4059 Hello",
-    "soak": "node tools/soak.js 4059 Hello 24 15 broker.log"
+    "soak": "node tools/soak.js 4059 Hello 24 15 broker.log",
+    "objects": "python dlms_worker/dlms_worker.py --port 4059 --password Hello",
+    "test:worker": "python dlms_worker/test_worker.py",
+    "read": "python dlms_worker/obis_reader.py --port 4059 --password Hello --list dlms_worker/obis_list.json",
+    "test:reader": "python dlms_worker/test_obis_reader.py"
   }
 }

@@ -15,3 +15,5 @@ firmware/logs/
 server/**/soak_*.csv
 server/**/*.log
 server/**/soak.out
+__pycache__/
+.venv/

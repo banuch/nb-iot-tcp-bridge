@@ -92,6 +92,8 @@ Meter UART RX ──► buffer ──► 200 ms silence (or 0x7E close + length 
 | 3 | Transparent path over USB | `dlms_meter_test` option `b` + Gurux Director on the COM port | Director reads the meter — **PASSED 2026-11-29** (PC script replayed SNRM/AARQ/GET/GET/DISC: 5/5 replies byte-identical, 270–350 ms each incl. 200 ms silence) |
 | 4 | Transparent path over NB-IoT | `nb_iot_bridge` + `bridge_broker.js` on banuch:5000 + `dlms_replay.js` | same reads over TCP — **PASSED 2026-11-29**: SNRM/AARQ/GET sn/GET clock/DISC all answered, FCS ok, S/N 9120944, 1.0–1.2 s per round trip |
 | 5 | Soak | `server/tools/soak.js` (dlms_replay every 15 min, CSV + summary) + `firmware/tools/board_log.ps1` (board serial log) | ≥ 95 % reads ok, never 2 failures in a row — started 2026-11-29 |
+| 6 | Association view via Gurux | `server/dlms_worker/dlms_worker.py` (`npm run objects`) through the broker | every object of 0.0.40.0.0.255 listed with OBIS, class, version, description — offline test vs fake Gurux meter passes (`npm run test:worker`); live run pending |
+| 7 | Read chosen OBIS codes via Gurux | `server/dlms_worker/obis_reader.py` (`npm run read`, list in `dlms_worker/obis_list.json`) through the broker | serial, clock, V/I/PF/Hz, kWh/kVAh, MD read with scaler/unit; profile generic by date range (`--from/--to`) — offline test vs fake Gurux meter passes (`npm run test:reader`); live run pending |
 
 ## 6. Deploy (test 4)
 
@@ -104,6 +106,12 @@ Broker runs on `banuch` (Vultr, `2401:c080:2400:1480:5400:6ff:fe3d:7402` / 65.20
    Gurux Director instead: from a PC, `ssh -N -L 4059:localhost:4059 <user>@<server>`,
    then Director → TCP `localhost:4059`, HDLC, client 32 / server 1, LLS `Hello`,
    wait time ≥ 15 s.
+5. Object list (all OBIS codes): `pip install -r dlms_worker/requirements.txt`, then `npm run objects`
+   (`--values` also reads Data/Register/Clock values, `--csv objects.csv` saves the list, `--trace` shows frames).
+6. Chosen OBIS codes: `cp dlms_worker/obis_list.example.json dlms_worker/obis_list.json`, edit the list
+   (OBIS + class id; take class ids from `npm run objects -- --csv objects.csv`), then `npm run read`
+   (`--obis 1.0.32.7.0.255:3` adds one code, `--from/--to` reads a profile range, `--csv`/`--json` save,
+   `--loop 900` repeats every 15 min). Each attribute is one NB-IoT round trip (~1 s).
 
 `server/devices.json` and `firmware/nb_iot_bridge/secrets.h` hold the test secret (both git-ignored); for
 production, put per-device credentials in NVS `amr_cfg` (`device_id`,

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""DLMS worker: read the meter's Association LN object list through the broker.
+
+Connects to the broker's local TCP port for one meter (HDLC is carried
+transparently over NB-IoT), opens an LN association with the Gurux library,
+reads the object list (0.0.40.0.0.255, class 15, attribute 2) and prints every
+object: OBIS code, interface class, version and description.
+
+  python dlms_worker.py [--host 127.0.0.1] [--port 4059] [--client 32] [--server 1]
+                        [--auth low] [--password Hello] [--timeout 30]
+                        [--values] [--csv objects.csv] [--trace]
+
+--values also reads the value of simple objects (Data, Register, Extended
+register, Demand register, Clock). Every read is one NB-IoT round trip or more,
+so it is off by default.
+
+Exit code: 0 ok, 1 DLMS error, 2 connection error.
+"""
+import argparse
+import csv
+import socket
+import sys
+import time
+
+from gurux_dlms import GXByteBuffer, GXDLMSClient, GXDLMSException, GXReplyData
+from gurux_dlms.enums import Authentication, InterfaceType, ObjectType
+
+# Classes whose attribute 2 is a small value worth reading with --values.
+# Register-like classes also get attribute 3 (scaler/unit) first so attribute 2 comes back scaled.
+VALUE_CLASSES = {
+    ObjectType.DATA: (2,),
+    ObjectType.REGISTER: (3, 2),
+    ObjectType.EXTENDED_REGISTER: (3, 2),
+    ObjectType.DEMAND_REGISTER: (4, 2),
+    ObjectType.CLOCK: (2,),
+}
+AUTH = {"none": Authentication.NONE, "low": Authentication.LOW}
+
+
+class LinkError(Exception):
+    """TCP link to the broker failed or a frame timed out."""
+
+
+class DlmsWorker:
+    def __init__(self, args):
+        self.args = args
+        self.client = GXDLMSClient(
+            True, args.client, args.server, AUTH[args.auth],
+            args.password if args.auth != "none" else None, InterfaceType.HDLC)
+        self.sock = None
+        self.pending = bytearray()      # bytes received but not yet handed to Gurux
+
+    # ---------------------------------------------------------------- transport
+    def connect(self):
+        try:
+            self.sock = socket.create_connection((self.args.host, self.args.port), timeout=10)
+        except OSError as e:
+            raise LinkError(f"cannot connect to {self.args.host}:{self.args.port}: {e}") from e
+        self.sock.settimeout(1.0)
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
+
+    def trace(self, tag, data):
+        if self.args.trace:
+            print(f"  {tag} {bytes(data).hex(' ')}", file=sys.stderr)
+
+    def read_dlms_packet(self, data, reply):
+        """Send one HDLC frame and feed replies to Gurux until it has a complete frame."""
+        if not data:
+            return
+        data = bytes(data)
+        self.trace("TX", data)
+        self.sock.sendall(data)
+        deadline = time.monotonic() + self.args.timeout
+        echo = data                     # the line may echo our own request back first
+        rd = GXByteBuffer()
+        notify = GXReplyData()
+        reply.error = 0
+        while True:
+            if self.pending:
+                if echo and echo.startswith(bytes(self.pending[:len(echo)])):
+                    if len(self.pending) < len(echo):
+                        self.pending += self.recv(deadline)
+                        continue
+                    self.trace("ECHO", self.pending[:len(echo)])
+                    del self.pending[:len(echo)]
+                    echo = None
+                    continue
+                echo = None
+                self.trace("RX", self.pending)
+                rd.set(bytes(self.pending))
+                self.pending.clear()
+                if self.client.getData(rd, reply, notify):
+                    leftover = rd.size - rd.position      # bytes after the frame Gurux consumed
+                    if leftover > 0:
+                        self.pending += bytes(rd.subArray(rd.position, leftover))
+                    break
+            self.pending += self.recv(deadline)
+        if reply.error != 0:
+            raise GXDLMSException(reply.error)
+
+    def recv(self, deadline):
+        while True:
+            if time.monotonic() > deadline:
+                raise LinkError(f"no reply within {self.args.timeout} s")
+            try:
+                chunk = self.sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError as e:
+                raise LinkError(f"socket error: {e}") from e
+            if not chunk:
+                raise LinkError("connection closed by broker")
+            return chunk
+
+    def read_data_block(self, data, reply):
+        """Send request frame(s) and follow HDLC segmentation / DLMS block transfer."""
+        if isinstance(data, list):
+            for frame in data:
+                reply.clear()
+                self.read_data_block(frame, reply)
+            return
+        self.read_dlms_packet(data, reply)
+        while reply.isMoreData():
+            data = None if reply.isStreaming() else self.client.receiverReady(reply)
+            self.read_dlms_packet(data, reply)
+
+    # ---------------------------------------------------------------- DLMS steps
+    def open_association(self):
+        reply = GXReplyData()
+        self.read_dlms_packet(self.client.snrmRequest(), reply)
+        self.client.parseUAResponse(reply.data)
+        reply.clear()
+        self.read_data_block(self.client.aarqRequest(), reply)
+        self.client.parseAareResponse(reply.data)
+
+    def read_object_list(self):
+        reply = GXReplyData()
+        self.read_data_block(self.client.getObjectsRequest(), reply)
+        return self.client.parseObjects(reply.data, False)
+
+    def read_attribute(self, obj, index):
+        reply = GXReplyData()
+        self.read_data_block(self.client.read(obj, index), reply)
+        return self.client.updateValue(obj, index, reply.value)
+
+    def release(self):
+        try:
+            reply = GXReplyData()
+            self.read_dlms_packet(self.client.disconnectRequest(), reply)
+        except Exception:
+            pass                        # best effort: the meter drops the link on its own anyway
+
+
+def fmt_value(obj, value):
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        b = bytes(value)
+        return b.decode("ascii") if b and all(32 <= c < 127 for c in b) else b.hex(" ")
+    unit = getattr(obj, "unit", None) if obj.objectType in (
+        ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER) else None
+    text = str(value)
+    if unit not in (None, 0, 255):
+        text += f" [{getattr(unit, 'name', unit)}]"
+    return text
+
+
+def class_name(obj):
+    try:
+        name = ObjectType(int(obj.objectType)).name
+    except ValueError:
+        return str(int(obj.objectType))
+    return name.replace("_", " ").title().replace(" ", "")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=4059, help="broker localPort of the meter")
+    p.add_argument("--client", type=int, default=32, help="client SAP (32 = reading client)")
+    p.add_argument("--server", type=int, default=1, help="server logical address")
+    p.add_argument("--auth", choices=sorted(AUTH), default="low")
+    p.add_argument("--password", default="Hello", help="LLS password")
+    p.add_argument("--timeout", type=float, default=30, help="seconds to wait per frame (NB-IoT RTT is 1-10 s)")
+    p.add_argument("--values", action="store_true", help="also read values of simple objects")
+    p.add_argument("--csv", help="write the object list to this CSV file")
+    p.add_argument("--trace", action="store_true", help="print TX/RX frames as hex on stderr")
+    args = p.parse_args()
+
+    w = DlmsWorker(args)
+    t0 = time.monotonic()
+    try:
+        w.connect()
+        print(f"connected to {args.host}:{args.port}  client {args.client} / server {args.server}  auth {args.auth}")
+        w.open_association()
+        print(f"association open ({time.monotonic() - t0:.1f} s), reading object list 0.0.40.0.0.255 ...")
+        objects = sorted(w.read_object_list(), key=lambda o: tuple(int(x) for x in o.logicalName.split(".")))
+        print(f"object list read ({time.monotonic() - t0:.1f} s): {len(objects)} objects\n")
+
+        rows = []
+        for o in objects:
+            value = ""
+            if args.values and o.objectType in VALUE_CLASSES:
+                try:
+                    for idx in VALUE_CLASSES[o.objectType]:
+                        v = w.read_attribute(o, idx)
+                    value = fmt_value(o, v)
+                except GXDLMSException as e:
+                    value = f"<{e}>"
+            rows.append((o.logicalName, int(o.objectType), class_name(o), o.version, o.description or "", value))
+
+        print(f"{'OBIS':<18} {'IC':>3} {'ver':>3}  {'class':<22} description" + ("  = value" if args.values else ""))
+        print("-" * 100)
+        for obis, ic, cname, ver, desc, value in rows:
+            line = f"{obis:<18} {ic:>3} {ver:>3}  {cname:<22} {desc}"
+            if args.values and value != "":
+                line += f"  = {value}"
+            print(line)
+        print("-" * 100)
+        print(f"{len(rows)} objects, {time.monotonic() - t0:.1f} s")
+
+        if args.csv:
+            with open(args.csv, "w", newline="", encoding="utf-8") as f:
+                cw = csv.writer(f)
+                cw.writerow(["obis", "class_id", "class", "version", "description", "value"])
+                cw.writerows(rows)
+            print(f"csv: {args.csv}")
+        return 0
+    except LinkError as e:
+        print(f"LINK ERROR: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # Gurux raises plain Exception / GXDLMSException for protocol errors
+        print(f"DLMS ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if w.sock:
+            w.release()
+        w.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
