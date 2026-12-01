@@ -26,6 +26,13 @@
 //  stale session cannot hold a device forever. When the device drops, its
 //  client is closed too.
 //
+//  Dead devices: TCP keepalive is OFF by default (DEVICE_KEEPALIVE_MS=0). Node
+//  probes 10 times 1 s apart after the delay, and an idle NB-IoT radio cannot
+//  answer that fast, so keepalive dropped healthy boards ~70 s after their last
+//  byte. Instead a device that sends nothing for DEVICE_IDLE_MS (default 7 min;
+//  the board refreshes its link after 5 min idle) is closed and reported
+//  offline with reason "idle". A board that reconnects replaces its old link.
+//
 //  Status (STATUS_PORT, default 4101, HTTP on CLIENT_HOST):
 //    GET /health   -> {"ok":true,...}
 //    GET /devices  -> [{deviceId, online, since, peer, lastSeen, session}, ...]
@@ -43,6 +50,8 @@
 //          ROUTER_PORT=4100  STATUS_PORT=4101  (0 disables either)
 //          CLIENT_IDLE_MS=300000  LOG_FRAMES=1 (0 = no per-frame hex log)
 //          RELOAD_POLL_MS=2000 (0 = reload on SIGHUP only)
+//          DEVICE_KEEPALIVE_MS=0 (TCP keepalive delay, 0 = off)
+//          DEVICE_IDLE_MS=420000 (close a device silent this long, 0 = never)
 // =============================================================================
 'use strict';
 const net = require('net');
@@ -58,6 +67,8 @@ const ROUTER_PORT = parseInt(env('ROUTER_PORT', '4100'), 10);
 const STATUS_PORT = parseInt(env('STATUS_PORT', '4101'), 10);
 const CLIENT_IDLE_MS = parseInt(env('CLIENT_IDLE_MS', '300000'), 10);
 const LOG_FRAMES = env('LOG_FRAMES', '1') !== '0';
+const DEVICE_KEEPALIVE_MS = parseInt(env('DEVICE_KEEPALIVE_MS', '0'), 10);
+const DEVICE_IDLE_MS = parseInt(env('DEVICE_IDLE_MS', '420000'), 10);
 const HELLO_TIMEOUT_MS = 30000;   // NB-IoT is slow; challenge -> hello can take seconds
 const OPEN_TIMEOUT_MS = 10000;    // router client must send OPEN promptly (it is local)
 const devicesFile = process.argv[2] || __dirname + '/devices.json';
@@ -112,7 +123,19 @@ net.createServer((sock) => {
   let buf = Buffer.alloc(0);
   let id = null;
   sock.setNoDelay(true);
-  sock.setKeepAlive(true, 60000);
+  if (DEVICE_KEEPALIVE_MS > 0) sock.setKeepAlive(true, DEVICE_KEEPALIVE_MS);
+  else sock.setKeepAlive(false);
+  let idleTimer = null;
+  let goneReason = 'offline';
+  const armIdle = () => {
+    if (DEVICE_IDLE_MS <= 0) return;
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      log(`device ${id || peer} sent nothing for ${DEVICE_IDLE_MS} ms - closing`);
+      goneReason = 'idle';
+      sock.destroy();
+    }, DEVICE_IDLE_MS);
+  };
   log(`device connect ${peer}`);
   sock.write(JSON.stringify({ type: 'CHALLENGE', nonce }) + '\n');
 
@@ -151,7 +174,9 @@ net.createServer((sock) => {
     log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : ''));
     emit('device_online', { deviceId: id, peer });
     sock.removeListener('data', onHandshake);
+    armIdle();
     sock.on('data', (d) => {
+      armIdle();
       link.lastSeen = new Date().toISOString();
       if (LOG_FRAMES) log(`${id} meter->client ${d.length} B: ${hex(d)}`);
       if (link.client) { link.client.write(d); link.session.down += d.length; }
@@ -162,10 +187,13 @@ net.createServer((sock) => {
   sock.on('data', onHandshake);
   sock.on('close', () => {
     clearTimeout(helloTimer);
-    if (id && has(links, id) && links[id].dev === sock) deviceGone(id, 'offline');
+    clearTimeout(idleTimer);
+    if (id && has(links, id) && links[id].dev === sock) deviceGone(id, goneReason);
   });
   sock.on('error', (e) => log(`device ${id || peer} error ${e.message}`));
-}).listen(DEVICE_PORT, DEVICE_HOST, () => log(`devices: listening on [${DEVICE_HOST}]:${DEVICE_PORT}`));
+}).listen(DEVICE_PORT, DEVICE_HOST, () => log(`devices: listening on [${DEVICE_HOST}]:${DEVICE_PORT}`
+  + ` (TCP keepalive ${DEVICE_KEEPALIVE_MS > 0 ? DEVICE_KEEPALIVE_MS + ' ms' : 'off'},`
+  + ` idle close ${DEVICE_IDLE_MS > 0 ? DEVICE_IDLE_MS + ' ms' : 'off'})`));
 
 function deviceGone(id, reason) {
   const link = links[id];
@@ -336,7 +364,8 @@ if (STATUS_PORT > 0) http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (url === '/health') {
     const all = Object.keys(links);
-    return json(200, { ok: true, devices: all.length, online: all.filter((id) => links[id].dev).length });
+    return json(200, { ok: true, devices: all.length, online: all.filter((id) => links[id].dev).length,
+      deviceKeepaliveMs: DEVICE_KEEPALIVE_MS, deviceIdleMs: DEVICE_IDLE_MS });
   }
   if (url === '/devices') return json(200, Object.keys(links).map(deviceStatus));
   if (url === '/events') {
