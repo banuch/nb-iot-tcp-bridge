@@ -18,8 +18,19 @@ Commands:
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
   list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
-  enqueue SERIAL instant|profile|clock [--from T --to T]
-                                             read a meter now (the HES service runs it)
+  enqueue SERIAL instant|profile|clock|objects [--from T --to T]
+                                             read a meter now (the HES service runs it);
+                                             objects: its association object list
+  objects SERIAL [--class N] [--diff]        the meter's object list (from its last objects
+                                             job) next to its model; --diff: differences only
+  learn-model NAME --from-meter SERIAL [--manufacturer M] [--description D] [--prune]
+                                             model from the meter's object list: readable
+                                             classes only; electricity registers, clock,
+                                             serial and block load profile enabled. An
+                                             existing NAME is merged: its names and on/off
+                                             choices are kept, new objects added; --prune
+                                             also removes objects the meter does not have
+  set-object MODEL OBIS [--enable|--disable] [--name T]
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
   add-group NAME [--description T]           meter group (schedule target)
@@ -168,6 +179,38 @@ def parse_at(text):
         return time.fromisoformat(text)
     except ValueError:
         raise UsageError(f"bad time {text!r}: use HH:MM") from None
+
+
+# Interface classes by id, for listings (the CLI does not load Gurux).
+CLASS_NAMES = {1: "Data", 3: "Register", 4: "ExtendedRegister", 5: "DemandRegister", 7: "ProfileGeneric",
+               8: "Clock", 9: "ScriptTable", 11: "SpecialDaysTable", 15: "AssociationLN", 17: "SapAssignment",
+               18: "ImageTransfer", 20: "ActivityCalendar", 21: "RegisterMonitor", 22: "ActionSchedule",
+               23: "IecHdlcSetup", 40: "PushSetup", 41: "TcpUdpSetup", 42: "Ipv4Setup", 64: "SecuritySetup",
+               70: "DisconnectControl", 71: "Limiter"}
+SERIAL_OBIS = "0.0.96.1.0.255"
+BLOCK_LOAD_OBIS = "1.0.99.1.0.255"
+
+
+def class_label(class_id):
+    return CLASS_NAMES.get(class_id, str(class_id))
+
+
+def obis_key(obis):
+    return tuple(int(p) for p in obis.split("."))
+
+
+def default_enabled(obis, class_id):
+    """learn-model: read by default? Electricity registers (A = 1), the clock, the meter
+    serial and the block load profile; everything else is stored disabled."""
+    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS):
+        return True
+    return class_id in (3, 4, 5) and obis.startswith("1.")
+
+
+def object_name(description):
+    """Gurux description -> model object name: one line, without the 'Ch. 0' prefix."""
+    text = " ".join(description.split())
+    return re.sub(r"^Ch\. \d+ ", "", text)
 
 
 def check_name(name, what):
@@ -516,6 +559,118 @@ def set_trace(conn, meter_id, hours):
                            WHERE meter_id = %s RETURNING trace_until""", (hours, meter_id)).fetchone()[0]
 
 
+def objects_query(meter_id, model):
+    """(sql, params): the meter's object list next to its model, one row per OBIS.
+    status: same, class_differs, meter_only (readable, not in the model), unreadable
+    (meter only, a class the HES does not read), model_only."""
+    return ("""SELECT coalesce(mo.obis, o.obis) AS obis, mo.class_id AS meter_class, o.class_id AS model_class,
+                      mo.version, mo.description, o.name AS model_name, o.enabled AS model_enabled, o.read_group,
+                      CASE WHEN o.obis IS NULL AND mo.class_id <> ALL(%s) THEN 'unreadable'
+                           WHEN o.obis IS NULL THEN 'meter_only'
+                           WHEN mo.obis IS NULL THEN 'model_only'
+                           WHEN o.class_id <> mo.class_id THEN 'class_differs'
+                           ELSE 'same' END AS status
+               FROM (SELECT * FROM meter_objects WHERE meter_id = %s) mo
+               FULL JOIN (SELECT * FROM model_objects WHERE model = %s) o ON o.obis = mo.obis""",
+            [sorted(SUPPORTED_CLASSES), meter_id, model])
+
+
+DIFF_STATUSES = ("meter_only", "model_only", "class_differs")
+
+
+def meter_model_of(conn, serial):
+    row = conn.execute("SELECT meter_id, model, objects_read_at FROM meters WHERE serial = %s", (serial,)).fetchone()
+    if not row:
+        raise UsageError(f"no meter {serial}")
+    return row
+
+
+def cmd_objects(conn, a):
+    mid, model, read_at = meter_model_of(conn, a.serial)
+    if read_at is None:
+        raise UsageError(f"no object list for meter {a.serial} yet: hes_cli.py enqueue {a.serial} objects")
+    sql, params = objects_query(mid, model)
+    cur = conn.execute(f"SELECT * FROM ({sql}) t", params)
+    names = [d.name for d in cur.description]
+    rows = [dict(zip(names, r)) for r in cur.fetchall()]
+    if a.class_id is not None:
+        rows = [r for r in rows if a.class_id in (r["meter_class"], r["model_class"])]
+    if a.diff:
+        rows = [r for r in rows if r["status"] in DIFF_STATUSES]
+    rows.sort(key=lambda r: obis_key(r["obis"]))
+    out = []
+    for r in rows:
+        cls = r["meter_class"] if r["meter_class"] is not None else r["model_class"]
+        state = "" if r["model_enabled"] is None else ("enabled" if r["model_enabled"] else "disabled")
+        out.append((r["obis"], cls, class_label(cls), r["status"], state,
+                    (r["model_name"] or object_name(r["description"] or ""))[:60]))
+    print(f"meter {a.serial}, model {model}, object list read {read_at:%Y-%m-%d %H:%M}")
+    table(out, ["obis", "class", "class_name", "status", "in_model", "name"])
+
+
+def cmd_learn_model(conn, a):
+    check_name(a.name, "model")
+    mid, _model, read_at = meter_model_of(conn, a.from_meter)
+    if read_at is None:
+        raise UsageError(f"no object list for meter {a.from_meter} yet: hes_cli.py enqueue {a.from_meter} objects")
+    meter = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT obis, class_id, description FROM meter_objects WHERE meter_id = %s", (mid,))
+        if r[1] in SUPPORTED_CLASSES}
+    if not meter:
+        raise UsageError(f"meter {a.from_meter} has no object of a readable class")
+    exists = conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (a.name,)).fetchone()
+    conn.execute("""INSERT INTO meter_models (model, manufacturer, description) VALUES (%s, %s, %s)
+                    ON CONFLICT (model) DO UPDATE SET
+                      manufacturer = COALESCE(NULLIF(EXCLUDED.manufacturer, ''), meter_models.manufacturer),
+                      description  = COALESCE(NULLIF(EXCLUDED.description, ''), meter_models.description)""",
+                 (a.name, a.manufacturer or "", a.description or f"learned from meter {a.from_meter}"))
+    model = {r[0]: r[1] for r in conn.execute("SELECT obis, class_id FROM model_objects WHERE model = %s",
+                                                (a.name,))}
+    sort = conn.execute("SELECT coalesce(max(sort), -1) FROM model_objects WHERE model = %s",
+                        (a.name,)).fetchone()[0]
+    added = changed = 0
+    for obis in sorted(meter, key=obis_key):
+        cls, desc = meter[obis]
+        if obis not in model:
+            sort += 1
+            conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                         (a.name, obis, cls, object_name(desc), SUPPORTED_CLASSES[cls], default_enabled(obis, cls),
+                          sort))
+            added += 1
+        elif model[obis] != cls:        # the meter is the authority on the class
+            conn.execute("UPDATE model_objects SET class_id = %s, read_group = %s WHERE model = %s AND obis = %s",
+                         (cls, SUPPORTED_CLASSES[cls], a.name, obis))
+            changed += 1
+    gone = sorted((o for o in model if o not in meter), key=obis_key)
+    if gone and a.prune:
+        conn.execute("DELETE FROM model_objects WHERE model = %s AND obis = ANY(%s)", (a.name, gone))
+    total, on = conn.execute("SELECT count(*), count(*) FILTER (WHERE enabled) FROM model_objects WHERE model = %s",
+                             (a.name,)).fetchone()
+    print(f"model {a.name} {'merged' if exists else 'created'} from meter {a.from_meter} "
+          f"(object list read {read_at:%Y-%m-%d %H:%M}): {total} objects, {on} enabled")
+    if exists:
+        print(f"  {added} added, {changed} class changed, {len(model) - changed - len(gone)} kept as they were")
+    if gone:
+        print(f"  {len(gone)} not in the meter, {'removed' if a.prune else 'kept (--prune removes them)'}: "
+              + ", ".join(gone[:10]) + (" ..." if len(gone) > 10 else ""))
+    print(f"  tune with: hes_cli.py set-object {a.name} OBIS --enable|--disable;  list objects --model {a.name}")
+
+
+def cmd_set_object(conn, a):
+    sets, vals = [], []
+    if a.enabled is not None:
+        sets.append("enabled = %s"); vals.append(a.enabled)
+    if a.label is not None:
+        sets.append("name = %s"); vals.append(a.label)
+    if not sets:
+        raise UsageError("nothing to change: --enable, --disable or --name")
+    if conn.execute(f"UPDATE model_objects SET {', '.join(sets)} WHERE model = %s AND obis = %s",
+                    (*vals, a.model, a.obis)).rowcount != 1:
+        raise UsageError(f"no object {a.obis} in model {a.model}")
+    print(f"model {a.model}: {a.obis} updated")
+
+
 def cmd_status(conn, a):
     rows = conn.execute(
         """SELECT serial, device_id,
@@ -721,7 +876,7 @@ AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model":
            "set-meter": "serial", "enqueue": "serial", "add-group": "name", "group-add": "name",
            "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
-           "revoke-token": "name"}
+           "revoke-token": "name", "learn-model": "name", "set-object": "model"}
 SECRET_ARGS = {"secret", "password"}
 
 
@@ -784,9 +939,26 @@ def build_parser():
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
 
     s = sub.add_parser("enqueue"); s.set_defaults(fn=cmd_enqueue)
-    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock"])
+    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects"])
     s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
     s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
+
+    s = sub.add_parser("objects"); s.set_defaults(fn=cmd_objects)
+    s.add_argument("serial")
+    s.add_argument("--class", dest="class_id", type=int, help="only this interface class (e.g. 7)")
+    s.add_argument("--diff", action="store_true", help="only objects that differ from the model")
+
+    s = sub.add_parser("learn-model"); s.set_defaults(fn=cmd_learn_model)
+    s.add_argument("name"); s.add_argument("--from-meter", required=True, metavar="SERIAL")
+    s.add_argument("--manufacturer"); s.add_argument("--description")
+    s.add_argument("--prune", action="store_true", help="remove model objects the meter does not have")
+
+    s = sub.add_parser("set-object"); s.set_defaults(fn=cmd_set_object)
+    s.add_argument("model"); s.add_argument("obis")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--enable", dest="enabled", action="store_const", const=True)
+    g.add_argument("--disable", dest="enabled", action="store_const", const=False)
+    s.add_argument("--name", dest="label", help="display name")
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")

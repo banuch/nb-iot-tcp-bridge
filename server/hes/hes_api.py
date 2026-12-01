@@ -7,7 +7,7 @@ Every request except GET /health needs a token from `hes_cli.py add-token`:
   Authorization: Bearer hes_...
 
 Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs,
-                groups and schedules
+                groups, schedules, models and each meter's object list
        operator also queues reads (POST /meters/{serial}/jobs), turns a meter's
                 trace on / off and reads traces
        admin    also reads the audit log (GET /audit)
@@ -49,10 +49,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 6
+API_SCHEMA_VERSION = 7
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
-READ_KINDS = ("instant", "profile", "clock")
+READ_KINDS = ("instant", "profile", "clock", "objects")
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -377,6 +377,58 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
                        LEFT JOIN schedules s ON s.schedule_id = j.schedule_id""", where, vals,
                     [("j.job_id", "bigint")], True, format, limit, cursor, "jobs")
 
+    @app.get("/meters/{serial}/objects")
+    def meter_objects(serial: str, diff: bool = Query(False, description="only objects that differ from the model"),
+                      class_id: Optional[int] = None, format: str = Fmt, _=Depends(viewer)):
+        """The meter's association object list (last objects job) next to its model, in OBIS order.
+        status: same, class_differs, meter_only, model_only, unreadable (a class the HES does not read)."""
+        with pool.connection() as conn:
+            row = conn.execute("SELECT meter_id, model, objects_read_at FROM meters WHERE serial = %s",
+                               (serial,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"no meter {serial}")
+            if row[2] is None:
+                raise HTTPException(404, f"no object list for meter {serial} yet: queue an objects read")
+            sql, params = hes_cli.objects_query(row[0], row[1])
+            where = []
+            if diff:
+                where.append("status = ANY(%s)"); params.append(list(hes_cli.DIFF_STATUSES))
+            if class_id is not None:
+                where.append("(meter_class = %s OR model_class = %s)"); params += [class_id, class_id]
+            cur = conn.execute(f"SELECT * FROM ({sql}) t" + (" WHERE " + " AND ".join(where) if where else "")
+                               + " ORDER BY string_to_array(obis, '.')::int[]", params)
+            names = [d.name for d in cur.description]
+            rows = cur.fetchall()
+        if format == "csv":
+            buf = io.StringIO()
+            w = csv.writer(buf, lineterminator="\n")
+            w.writerow(names)
+            w.writerows([[csv_cell(v) for v in r] for r in rows])
+            return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8",
+                                     headers={"Content-Disposition": f'attachment; filename="objects-{serial}.csv"'})
+        return {"serial": serial, "model": row[1], "read_at": cell(row[2]),
+                "items": [{n: cell(v) for n, v in zip(names, r)} for r in rows], "next": None}
+
+    @app.get("/models")
+    def models(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+        return page("""SELECT mm.model, mm.manufacturer, mm.description,
+                              (SELECT count(*) FROM model_objects o WHERE o.model = mm.model) AS objects,
+                              (SELECT count(*) FROM model_objects o WHERE o.model = mm.model AND o.enabled)
+                                AS enabled_objects,
+                              (SELECT count(*) FROM meters m WHERE m.model = mm.model) AS meters,
+                              mm.created_at, mm.model AS _k0
+                       FROM meter_models mm""", [], [], [("mm.model", "text")], False, format, limit, cursor, "models")
+
+    @app.get("/models/{name}/objects")
+    def model_objects(name: str, format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                      _=Depends(viewer)):
+        with pool.connection() as conn:
+            if not conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (name,)).fetchone():
+                raise HTTPException(404, f"no model {name}")
+        return page("""SELECT obis, class_id, name, read_group, enabled, sort, sort AS _k0, obis AS _k1
+                       FROM model_objects""", ["model = %s"], [name], [("sort", "integer"), ("obis", "text")],
+                    False, format, limit, cursor, f"model-{name}")
+
     @app.get("/groups")
     def groups(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         return page("""SELECT g.name, g.description,
@@ -407,7 +459,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
 
     # ------------------------------------------------------------ operator
     class JobRequest(BaseModel):
-        kind: str = Field(description="instant, profile or clock")
+        kind: str = Field(description="instant, profile, clock or objects (the association object list)")
         start: Optional[datetime] = Field(None, alias="from", description="profile only: range start")
         end: Optional[datetime] = Field(None, alias="to", description="profile only: range end")
 

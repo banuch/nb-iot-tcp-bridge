@@ -20,9 +20,9 @@ import hes_cli  # noqa: E402
 results = []
 
 
-def check(name, ok):
+def check(name, ok, detail=""):
     results.append(bool(ok))
-    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + ("" if ok or detail == "" else f"   -> {detail}"))
 
 
 def raises(fn, *args):
@@ -99,7 +99,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -180,6 +180,78 @@ else:
     run("init-db")
     code, out, _ = run("list", "schedules")
     check("init-db does not bring a deleted default back", "instant-4h" not in out and "profile-daily" in out)
+
+    # ---- object lists and learned models (meter_objects filled as an objects job would)
+    code, _, err = run("objects", "9120944")
+    check("objects before any objects read: hint to enqueue one", code == 2 and "enqueue 9120944 objects" in err)
+    check("enqueue objects accepted", run("enqueue", "9120944", "objects")[0] == 0)
+    meter_list = [("0.0.40.0.0.255", 15, "Ch. 0 Current association"), ("0.0.96.1.0.255", 1, "Ch. 0 Device ID 1"),
+                  ("0.0.1.0.0.255", 8, "Ch. 0 Clock object  #1"),
+                  ("1.0.1.8.0.255", 3, "Ch. 0 Sum Li Active power+ (QI+QIV) Time integral 1"),
+                  ("1.0.32.7.0.255", 3, "Ch. 0 L1 Voltage\n Inst. value"),
+                  ("1.0.13.7.0.255", 4, "Ch. 0 Sum Li Power factor Inst. value"),     # class 3 in AVON-3P
+                  ("0.0.96.11.0.255", 4, "Ch. 0 Event code  #1"),
+                  ("1.0.99.1.0.255", 7, "Ch. 0 Load profile with recording period 1"),
+                  ("1.0.99.2.0.255", 7, "Ch. 0 Load profile with recording period 2")]
+    with psycopg.connect(DB) as c:
+        mid = c.execute("SELECT meter_id FROM meters WHERE serial = '9120944'").fetchone()[0]
+        for obis, cls, desc in meter_list:
+            c.execute("INSERT INTO meter_objects (meter_id, obis, class_id, description) VALUES (%s, %s, %s, %s)",
+                      (mid, obis, cls, desc))
+        c.execute("UPDATE meters SET objects_read_at = now() WHERE meter_id = %s", (mid,))
+    code, out, _ = run("objects", "9120944")
+    check("objects: every object with its status against the model",
+          code == 0 and "unreadable" in out and "AssociationLN" in out and "model_only" in out
+          and "class_differs" in out and "meter_only" in out, out)
+    code, out, _ = run("objects", "9120944", "--diff")
+    lines = [ln for ln in out.splitlines() if ln[:1].isdigit()]
+    check("objects --diff: no 'same' or unreadable rows, OBIS order",
+          code == 0 and "unreadable" not in out and " same " not in out
+          and lines[0].startswith("0.0.96.11.0.255") and any(ln.startswith("1.0.13.7.0.255") for ln in lines), out)
+    code, out, _ = run("objects", "9120944", "--class", "7")
+    check("objects --class 7: profiles only", code == 0 and "1.0.99.2.0.255" in out and "1.0.32.7.0.255" not in out,
+          out)
+
+    code, out, _ = run("learn-model", "L1", "--from-meter", "9120944", "--manufacturer", "Avon")
+    check("learn-model creates a model from the readable objects", code == 0 and "8 objects, 6 enabled" in out, out)
+    with psycopg.connect(DB) as c:
+        lo = {r[0]: r[1:] for r in c.execute("SELECT obis, class_id, name, read_group, enabled, sort "
+                                             "FROM model_objects WHERE model = 'L1'")}
+    check("learn-model: AssociationLN left out, classes from the meter",
+          "0.0.40.0.0.255" not in lo and lo["1.0.13.7.0.255"][0] == 4 and lo["1.0.99.1.0.255"][2] == "profile")
+    check("learn-model: registers, clock, serial, block load on; event code, daily profile off",
+          {o for o, v in lo.items() if v[3]} == {"0.0.96.1.0.255", "0.0.1.0.0.255", "1.0.1.8.0.255",
+                                                 "1.0.32.7.0.255", "1.0.13.7.0.255", "1.0.99.1.0.255"}, lo)
+    check("learn-model: names from the description, one line, no 'Ch. 0'",
+          lo["1.0.32.7.0.255"][1] == "L1 Voltage Inst. value" and lo["0.0.1.0.0.255"][1] == "Clock object #1", lo)
+    check("learn-model: sorted in OBIS order", sorted(lo, key=lambda o: lo[o][4])[:2] == ["0.0.1.0.0.255",
+                                                                                          "0.0.96.1.0.255"], lo)
+    check("learn-model: bad name rejected", run("learn-model", "bad name", "--from-meter", "9120944")[0] == 2)
+
+    check("set-object --enable --name", run("set-object", "L1", "1.0.99.2.0.255", "--enable",
+                                            "--name", "Daily load")[0] == 0)
+    check("set-object --disable", run("set-object", "L1", "0.0.96.1.0.255", "--disable")[0] == 0)
+    check("set-object unknown object / nothing to change rejected",
+          run("set-object", "L1", "9.9.9.9.9.9", "--enable")[0] == 2 and run("set-object", "L1", "1.0.1.8.0.255")[0] == 2)
+    with psycopg.connect(DB) as c:      # the meter's list changes: L1 voltage gone, L1 current new
+        c.execute("DELETE FROM meter_objects WHERE meter_id = %s AND obis = '1.0.32.7.0.255'", (mid,))
+        c.execute("""INSERT INTO meter_objects (meter_id, obis, class_id, description)
+                     VALUES (%s, '1.0.31.7.0.255', 3, 'Ch. 0 L1 Current Inst. value')""", (mid,))
+    code, out, _ = run("learn-model", "L1", "--from-meter", "9120944")
+    with psycopg.connect(DB) as c:
+        lo = {r[0]: r[1:] for r in c.execute("SELECT obis, name, enabled FROM model_objects WHERE model = 'L1'")}
+    check("learn-model again merges: new object added, your choices kept, missing one kept",
+          code == 0 and "merged" in out and "1 added" in out and "1 not in the meter, kept" in out
+          and lo["1.0.99.2.0.255"] == ("Daily load", True) and lo["0.0.96.1.0.255"][1] is False
+          and lo["1.0.31.7.0.255"][1] is True and "1.0.32.7.0.255" in lo, (out, lo))
+    code, out, _ = run("learn-model", "L1", "--from-meter", "9120944", "--prune")
+    with psycopg.connect(DB) as c:
+        gone = c.execute("SELECT count(*) FROM model_objects WHERE model = 'L1' AND obis = '1.0.32.7.0.255'").fetchone()[0]
+        au = c.execute("SELECT action, target FROM audit_log WHERE action IN ('learn-model', 'set-object')").fetchall()
+    check("learn-model --prune removes objects the meter no longer has", code == 0 and "removed" in out and gone == 0,
+          out)
+    check("learn-model and set-object are audited",
+          au.count(("learn-model", "L1")) == 3 and au.count(("set-object", "L1")) == 2, au)
 
     code, out, _ = run("add-token", "grafana", "--role", "viewer", "--expires", "90d")
     token = out.split("token: ")[1].split()[0] if "token: " in out else ""
