@@ -8,8 +8,10 @@ bytes. The worker is run against it as a subprocess.
 
   python test_worker.py
 """
+import json
 import os
 import socket
+import time
 import subprocess
 import sys
 import threading
@@ -89,14 +91,41 @@ class FakeMeter(GXDLMSServer):
     def onDisconnected(self, connectionInfo): pass
 
 
-def serve(listener, echo, make_meter=FakeMeter):
+def serve(listener, echo, make_meter=FakeMeter, first_delay=0.0):
     conn, _ = listener.accept()
+    serve_conn(conn, echo, make_meter, first_delay=first_delay)
+
+
+def serve_router(listener, reply, make_meter=FakeMeter):
+    """Fake broker router port: read the OPEN line, answer `reply`, then act as the meter."""
+    conn, _ = listener.accept()
+    buf = b""
+    while b"\n" not in buf:
+        chunk = conn.recv(1024)
+        if not chunk:
+            return
+        buf += chunk
+    line, rest = buf.split(b"\n", 1)
+    serve_router.last_open = json.loads(line)
+    conn.sendall((json.dumps(reply) + "\n").encode())
+    if reply.get("status") != "ok":
+        conn.close()
+        return
+    serve_conn(conn, False, make_meter, rest)
+
+
+def serve_conn(conn, echo, make_meter=FakeMeter, first=b"", first_delay=0.0):
+    """Act as the meter on conn. first_delay: hold the first reply that long, like an idle
+    NB-IoT radio that has to be paged before the request reaches the board."""
     meter = make_meter()
     with conn:
         while True:
-            data = conn.recv(4096)
+            data, first = (first or conn.recv(4096)), b""
             if not data:
                 return
+            if first_delay:
+                time.sleep(first_delay)
+                first_delay = 0.0
             if echo:
                 conn.sendall(data)
             sr = Reply(data)
@@ -166,6 +195,38 @@ def main():
     p = subprocess.run([sys.executable, os.path.join(HERE, "dlms_worker.py"), "--port", "1",
                         "--timeout", "2"], capture_output=True, text=True, timeout=60)
     ok &= check("no listener -> exit 2", p.returncode == 2, p.stdout + p.stderr)
+
+    for first_timeout, want_rc, name in (("4", 0, "first reply after 2 s: waits for it with --first-timeout 4"),
+                                         ("1", 2, "first reply after 2 s: --first-timeout 1 -> exit 2")):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        threading.Thread(target=serve, args=(listener, False, FakeMeter, 2.0), daemon=True).start()
+        p = subprocess.run([sys.executable, os.path.join(HERE, "dlms_worker.py"), "--port", str(port),
+                            "--timeout", "1", "--first-timeout", first_timeout],
+                           capture_output=True, text=True, timeout=120)
+        listener.close()
+        good = p.returncode == want_rc and ("33 objects" in p.stdout if want_rc == 0
+                                            else "no reply within 1 s" in p.stderr)
+        ok &= check(name, good, p.stdout + p.stderr)
+
+    for reply, want_rc, name in (({"status": "ok"}, 0, "router mode: OPEN by device ID, then object list"),
+                                 ({"status": "error", "reason": "busy"}, 2, "router mode: busy -> exit 2")):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        threading.Thread(target=serve_router, args=(listener, reply), daemon=True).start()
+        p = subprocess.run([sys.executable, os.path.join(HERE, "dlms_worker.py"), "--port", str(port),
+                            "--device", "DEV1", "--timeout", "5"], capture_output=True, text=True, timeout=120)
+        listener.close()
+        good = p.returncode == want_rc and serve_router.last_open == {"type": "OPEN", "deviceId": "DEV1"}
+        if want_rc == 0:
+            good = good and "33 objects" in p.stdout and "device DEV1" in p.stdout
+        else:
+            good = good and "busy" in p.stderr
+        ok &= check(name, good, p.stdout + p.stderr)
 
     print("\nWORKER TEST PASSED" if ok else "\nWORKER TEST FAILED")
     return 0 if ok else 1

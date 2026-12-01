@@ -138,4 +138,8 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '1') ON CONFLICT (key) DO UPDATE SET value = '1';
+-- ---- v2: job results, last-done lookup for the scheduler ----------------------
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result jsonb;   -- objects read / failed, rows, duration, drift
+CREATE INDEX IF NOT EXISTS jobs_last_finished ON jobs (meter_id, kind, finished_at DESC) WHERE finished_at IS NOT NULL;
+
+INSERT INTO schema_meta VALUES ('version', '2') ON CONFLICT (key) DO UPDATE SET value = '2';

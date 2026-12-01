@@ -17,7 +17,11 @@ Commands:
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
-  list devices|models|meters|objects [--model NAME]
+  list devices|models|meters|objects|jobs [--model NAME] [--meter SERIAL] [--status S]
+  enqueue SERIAL instant|profile|clock [--from T --to T]
+                                             read a meter now (the HES service runs it)
+  readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
+                                             last clock drift, profile row counts
   import-devices devices.json                add / update boards from a broker devices.json
   export-devices [--out devices.json]        write the broker's devices.json (enabled
                                              boards only, atomic); the broker reloads it
@@ -242,11 +246,88 @@ def cmd_list(conn, a):
         rows = conn.execute("""SELECT meter_id, serial, model, device_id, enabled, client_sap, server_addr,
                                       auth, location FROM meters ORDER BY serial""").fetchall()
         table(rows, ["id", "serial", "model", "device", "enabled", "client", "server", "auth", "location"])
+    elif a.what == "jobs":
+        where, vals = [], []
+        if a.meter:
+            where.append("m.serial = %s"); vals.append(a.meter)
+        if a.status:
+            where.append("j.status = %s"); vals.append(a.status)
+        rows = conn.execute(
+            """SELECT j.job_id, m.serial, j.kind, j.status, j.priority, j.attempts,
+                      to_char(j.due_at, 'YYYY-MM-DD HH24:MI:SS'), to_char(j.finished_at, 'YYYY-MM-DD HH24:MI:SS'),
+                      left(coalesce(j.error, ''), 60)
+               FROM jobs j JOIN meters m USING (meter_id)"""
+            + (" WHERE " + " AND ".join(where) if where else "")
+            + " ORDER BY j.job_id DESC LIMIT %s", (*vals, a.limit)).fetchall()
+        table(rows, ["job", "meter", "kind", "status", "prio", "tries", "due", "finished", "error"])
     else:  # objects
         q = "SELECT model, obis, class_id, read_group, enabled, name FROM model_objects"
         rows = conn.execute(q + (" WHERE model = %s" if a.model else "") + " ORDER BY model, sort",
                             (a.model,) if a.model else ()).fetchall()
         table(rows, ["model", "obis", "class", "group", "enabled", "name"])
+
+
+def meter_id_of(conn, serial):
+    row = conn.execute("SELECT meter_id FROM meters WHERE serial = %s", (serial,)).fetchone()
+    if not row:
+        raise UsageError(f"no meter {serial}")
+    return row[0]
+
+
+def cmd_enqueue(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    params = {}
+    if a.start:
+        params["from"] = a.start
+    if a.end:
+        params["to"] = a.end
+    if params and a.kind != "profile":
+        raise UsageError("--from / --to only apply to profile jobs")
+    row = conn.execute(
+        """INSERT INTO jobs (meter_id, kind, params, priority) VALUES (%s, %s, %s, 1)
+           ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
+           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params
+             WHERE jobs.status = 'queued'
+           RETURNING job_id""", (mid, a.kind, json.dumps(params))).fetchone()
+    if row:
+        print(f"job {row[0]}: {a.kind} for meter {a.serial} queued now")
+    else:
+        print(f"a {a.kind} job for meter {a.serial} is already running")
+
+
+# Display units: the database keeps what the meter reports (Wh, W ...).
+DISPLAY_UNITS = {"Wh": ("kWh", 1000), "W": ("kW", 1000), "varh": ("kvarh", 1000), "var": ("kvar", 1000),
+                 "VAh": ("kVAh", 1000), "VA": ("kVA", 1000)}
+
+
+def display_value(value, unit):
+    if value is None or unit not in DISPLAY_UNITS:
+        return value, unit
+    du, div = DISPLAY_UNITS[unit]
+    return round(value / div, 6), du
+
+
+def cmd_readings(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    rows = conn.execute(
+        """SELECT DISTINCT ON (r.obis) r.obis, coalesce(o.name, ''), r.value, r.value_text, r.unit,
+                  to_char(r.ts, 'YYYY-MM-DD HH24:MI:SS')
+           FROM readings r JOIN meters m USING (meter_id)
+           LEFT JOIN model_objects o ON o.model = m.model AND o.obis = r.obis
+           WHERE r.meter_id = %s ORDER BY r.obis, r.ts DESC""", (mid,)).fetchall()
+    out = []
+    for obis, name, value, text, unit, ts in rows:
+        v, u = display_value(value, unit)
+        out.append((obis, name, text if v is None else v, u or "", ts))
+    table(out, ["obis", "name", "value", "unit", "read_at"])
+    clk = conn.execute("""SELECT to_char(ts, 'YYYY-MM-DD HH24:MI:SS'), round(drift_s::numeric, 1)
+                          FROM clock_checks WHERE meter_id = %s ORDER BY ts DESC LIMIT 1""", (mid,)).fetchone()
+    if clk:
+        print(f"clock checked {clk[0]}: meter - server = {clk[1]} s")
+    lp = conn.execute("""SELECT profile_obis, count(*), to_char(max(ts), 'YYYY-MM-DD HH24:MI')
+                         FROM load_profile WHERE meter_id = %s GROUP BY profile_obis""", (mid,)).fetchall()
+    for obis, n, last in lp:
+        print(f"profile {obis}: {n} rows, last {last}")
 
 
 def cmd_import_devices(conn, a):
@@ -311,7 +392,17 @@ def build_parser():
             g.add_argument("--disable", dest="enabled", action="store_const", const=False)
 
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
-    s.add_argument("what", choices=["devices", "models", "meters", "objects"]); s.add_argument("--model")
+    s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs"]); s.add_argument("--model")
+    s.add_argument("--meter", help="jobs: meter serial"); s.add_argument("--status", help="jobs: status")
+    s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
+
+    s = sub.add_parser("enqueue"); s.set_defaults(fn=cmd_enqueue)
+    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock"])
+    s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
+    s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
+
+    s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
+    s.add_argument("serial")
 
     s = sub.add_parser("import-devices"); s.set_defaults(fn=cmd_import_devices)
     s.add_argument("file")
