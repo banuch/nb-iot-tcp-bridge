@@ -539,11 +539,12 @@ def main():
         service("--once").run_once()
         j = inst_jobs()[-1]
         rd = latest()
-        check("instant via profile: all columns but the clock, job result says via",
-              j[1] == "done" and j[2]["via"] == INST_PROFILE and j[2]["read"] == 3, j)
+        check("instant via profile: all columns but the clock + model objects not in it, job result says via",
+              j[1] == "done" and j[2]["via"] == INST_PROFILE and j[2]["read"] == 5 and "_columns" not in j[2], j)
         check("instant via profile: scaled with units, energy from the scaler profile (x10), Data as is",
               rd["1.0.32.7.0.255"] == (230.5, None, "V") and rd["1.0.1.8.0.255"] == (23640.0, None, "Wh")
-              and rd["0.0.96.7.0.255"] == (43.0, None, None), rd)
+              and rd["0.0.96.7.0.255"] == (43.0, None, None) and rd["0.0.96.1.0.255"] == (None, "9120944", None)
+              and rd["1.0.1.8.5.255"] == (5000.0, None, "Wh"), rd)
         cols = q(conn, """SELECT profile_obis, jsonb_array_length(columns) FROM meter_profile_columns c
                           JOIN meters m USING (meter_id) WHERE m.serial = 'M1' ORDER BY 1""")
         sc = {r[0]: r[1:] for r in q(conn, """SELECT obis, scaler, unit FROM meter_scalers s
@@ -555,9 +556,10 @@ def main():
         cli("enqueue", "M1", "instant")
         service("--once").run_once()            # a new service: only the database cache is left
         j2 = inst_jobs()[-1]
-        # tx frames of the job include the session's closing DISC: 1 read + DISC
-        check("second instant read: one request, columns and scalers from the cache",
-              j2[1] == "done" and j2[2]["read"] == 3 and tx_frames(j2[0]) == 2 and first_tx == 5,
+        # tx frames include the closing DISC. First: 2 x columns, scaler profile, profile, 1 register scaler
+        # (the objects job emptied the cache), 2 registers, DISC = 8; then profile + 2 registers + DISC = 4
+        check("second instant read: one profile request, columns and scalers from the cache",
+              j2[1] == "done" and j2[2]["read"] == 5 and tx_frames(j2[0]) == 4 and first_tx == 8,
               (first_tx, tx_frames(j2[0])))
         conn.execute("""UPDATE meter_profile_columns SET columns = columns - 3
                         WHERE profile_obis = %s""", (INST_PROFILE,))      # stale cache: a column short
@@ -566,7 +568,7 @@ def main():
         j3 = inst_jobs()[-1]
         cols = q(conn, "SELECT jsonb_array_length(columns) FROM meter_profile_columns WHERE profile_obis = %s",
                  INST_PROFILE)
-        check("stale cached columns: read again, job still done", j3[1] == "done" and j3[2]["read"] == 3
+        check("stale cached columns: read again, job still done", j3[1] == "done" and j3[2]["read"] == 5
               and cols == [(4,)], (j3, cols))
         assert cli("set-model", "FAKE", "--instant-profile", "1.0.94.91.99.255")[0] == 0   # not in the meter
         cli("enqueue", "M1", "instant")

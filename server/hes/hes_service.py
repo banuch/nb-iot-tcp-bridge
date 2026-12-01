@@ -836,12 +836,24 @@ class Service:
             key = obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
             num, text = split_value(round_scaled(v))
             rows.append((ts, m["meter_id"], key, num, text, unit_text(obj) if co.attributeIndex == 2 else None))
-        return {"read": len(rows), "errors": {}, "via": obis, "_readings": rows}
+        return {"read": len(rows), "errors": {}, "via": obis, "_readings": rows,
+                "_columns": {o.logicalName for o, _ in pg.captureObjects}}
 
     def read_instant_any(self, conn, w, m, objects):
         if m.get("instant_profile"):
             try:
-                return self.read_instant_profile(w, m)
+                result = self.read_instant_profile(w, m)
+                # enabled instant objects of the model that are not profile columns (e.g. the serial)
+                have = {r[2] for r in result["_readings"]}
+                extra = [o for o in objects if o["read_group"] == "instant" and o["obis"] not in have
+                         and o["obis"] not in result.get("_columns", ())]
+                if extra:
+                    more = self.read_instant(w, m, extra)
+                    result["read"] += more["read"]
+                    result["errors"].update(more["errors"])
+                    result["_readings"] += more["_readings"]
+                result.pop("_columns", None)
+                return result
             except LinkError:
                 raise
             except Exception as ex:                 # refused or unparsable: the registers still work
