@@ -24,9 +24,12 @@ last_error(_at) are the outcome of the meter's last visit. Problems go to
 meter_events (partial read, link error, busy, association failed, job failed,
 stuck job requeued, clock drift over --drift-warn once a day); board online /
 offline changes only with --link-events (boards reconnect every few minutes).
-Retention: every --prune-every hours, finished jobs older than --keep-jobs-days
-and events older than --keep-events-days are deleted (0 = keep). Readings,
-profiles and clock checks are never pruned.
+Trace: while meters.trace_until is in the future (hes_cli.py trace SERIAL), every
+frame of the meter's sessions goes to meter_traces with its time, also for failed
+sessions; at most --trace-max-frames per visit, LLS password masked with '*'.
+Retention: every --prune-every hours, finished jobs older than --keep-jobs-days,
+events older than --keep-events-days and traces older than --keep-traces-days are
+deleted (0 = keep). Readings, profiles and clock checks are never pruned.
 
 Retries: busy -> again in --busy-retry min, attempt not counted; offline / link
 error -> backoff --retry-base * 2^attempt (max 60 min), counted; association
@@ -67,7 +70,7 @@ from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -106,6 +109,29 @@ def split_value(v):
         b = bytes(v)
         return None, b.decode("ascii") if b and all(32 <= c < 127 for c in b) else b.hex()
     return None, str(v)
+
+
+def redact(frame, secret):
+    """Mask every copy of the secret (LLS password) in a frame with '*'.
+    A very short password also masks unrelated bytes that happen to match."""
+    return frame.replace(secret, b"*" * len(secret)) if secret else frame
+
+
+class TraceRecorder:
+    """trace_sink for one visit: frames in memory with their time, written at the end."""
+
+    def __init__(self, secret, max_frames):
+        self.secret = secret
+        self.max_frames = max_frames
+        self.job_id = None              # job running now; None during association / clock check
+        self.frames = []                # (ts, job_id, dir, frame)
+        self.dropped = 0
+
+    def __call__(self, tag, data):
+        if len(self.frames) >= self.max_frames:
+            self.dropped += 1
+            return
+        self.frames.append((datetime.now(timezone.utc), self.job_id, tag.lower(), redact(bytes(data), self.secret)))
 
 
 def round_scaled(x):
@@ -375,7 +401,7 @@ class Service:
                    WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
                    RETURNING job_id, kind, params, attempts, max_attempts""", (worker_id, mid)).fetchall()
             meter = conn.execute(
-                """SELECT meter_id, serial, model, device_id, client_sap, server_addr, auth, password
+                """SELECT meter_id, serial, model, device_id, client_sap, server_addr, auth, password, trace_until
                    FROM meters WHERE meter_id = %s""", (mid,)).fetchone()
             objects = conn.execute(
                 """SELECT obis, class_id, name, read_group FROM model_objects
@@ -419,6 +445,32 @@ class Service:
 
     # ------------------------------------------------------------ one visit
     def run_visit(self, conn, visit):
+        """One visit; with the meter's trace on, its frames are stored whatever the outcome."""
+        m = visit["meter"]
+        rec = None
+        if m.get("trace_until") and m["trace_until"] > datetime.now(timezone.utc):
+            secret = m["password"].encode() if m["auth"] != "none" and m["password"] else b""
+            rec = TraceRecorder(secret, self.cfg.trace_max_frames)
+        try:
+            self.visit(conn, visit, rec)
+        finally:
+            if rec is not None:
+                self.save_trace(conn, m, rec)
+
+    def save_trace(self, conn, m, rec):
+        visit_id = uuid.uuid4()
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany("""INSERT INTO meter_traces (ts, meter_id, visit_id, job_id, seq, dir, frame)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                            [(ts, m["meter_id"], visit_id, job_id, i, d, f)
+                             for i, (ts, job_id, d, f) in enumerate(rec.frames)])
+            if rec.dropped:
+                self.event(conn, m["meter_id"], "trace_truncated", "info",
+                           f"trace kept the first {len(rec.frames)} frames, {rec.dropped} more not stored",
+                           data={"visit_id": str(visit_id)})
+        log.info("meter %s: trace of %d frame(s) stored, visit %s", m["serial"], len(rec.frames), visit_id)
+
+    def visit(self, conn, visit, rec):
         m, jobs, objects = visit["meter"], list(visit["jobs"]), visit["objects"]
         tag = f"meter {m['serial']} ({m['device_id']})"
         args = SimpleNamespace(host=self.router[0], port=self.router[1], device=m["device_id"],
@@ -427,6 +479,7 @@ class Service:
                                first_timeout=self.cfg.first_frame_timeout,
                                trace=False, verbose=False)
         w = ObisReader(args)
+        w.trace_sink = rec
         t0 = time.monotonic()
         try:
             w.connect()
@@ -460,6 +513,8 @@ class Service:
             drift = self.clock_check(conn, w, m, objects)
             while jobs:
                 job = jobs[0]
+                if rec is not None:
+                    rec.job_id = job["job_id"]
                 t = time.monotonic()
                 if job["kind"] == "instant":
                     result = self.read_instant(w, m, objects)
@@ -673,9 +728,13 @@ class Service:
         if c.keep_events_days > 0:
             events = conn.execute("DELETE FROM meter_events WHERE ts < now() - %s * interval '1 day'",
                                   (c.keep_events_days,)).rowcount
-        if jobs or events:
-            log.info("retention: deleted %d finished job(s), %d event(s)", jobs, events)
-        return jobs, events
+        traces = 0
+        if c.keep_traces_days > 0:
+            traces = conn.execute("DELETE FROM meter_traces WHERE ts < now() - %s * interval '1 day'",
+                                  (c.keep_traces_days,)).rowcount
+        if jobs or events or traces:
+            log.info("retention: deleted %d finished job(s), %d event(s), %d trace frame(s)", jobs, events, traces)
+        return jobs, events, traces
 
     def scheduler(self):
         conn = None
@@ -764,6 +823,10 @@ def build_parser():
     p.add_argument("--link-events", action="store_true",
                    help="also log board online / offline changes as meter events (frequent: off by default)")
     p.add_argument("--keep-jobs-days", type=float, default=30, help="delete finished jobs older than this (30, 0 = keep)")
+    p.add_argument("--keep-traces-days", type=float, default=7,
+                   help="delete trace frames older than this (7, 0 = keep)")
+    p.add_argument("--trace-max-frames", type=int, default=5000,
+                   help="frames stored per traced visit, the rest is counted only (5000)")
     p.add_argument("--keep-events-days", type=float, default=180,
                    help="delete meter events older than this (180, 0 = keep)")
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")

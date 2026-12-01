@@ -34,6 +34,11 @@ Commands:
                                              --spread. Durations: 30s 15m 4h 1d
   set-schedule NAME [same options] [--no-at] [--all] [--enable|--disable]
   delete-schedule NAME                       its past jobs keep their history
+  trace SERIAL --hours H | --off             store every frame of the meter's sessions
+                                             for H hours (max 72); LLS password masked
+  traces SERIAL [--visit last|UUID] [--visits] [--limit 200] [--full]
+                                             frames of a traced session with the time
+                                             since the previous frame; --visits lists them
   status [--problems]                        per meter: online, last read, last error
                                              (--problems: offline, error or partial only)
   events [SERIAL] [--kind K] [--severity S] [--limit 50]
@@ -460,11 +465,71 @@ def cmd_status(conn, a):
                   CASE online WHEN true THEN 'online' WHEN false THEN 'offline' ELSE '?' END,
                   to_char(last_seen_at, 'YYYY-MM-DD HH24:MI'), read_status,
                   to_char(last_read_at, 'YYYY-MM-DD HH24:MI'), to_char(last_error_at, 'YYYY-MM-DD HH24:MI'),
-                  left(coalesce(last_error, ''), 60)
+                  left(coalesce(last_error, ''), 60),
+                  CASE WHEN trace_until > now() THEN to_char(trace_until, 'YYYY-MM-DD HH24:MI') END
            FROM meters WHERE enabled"""
         + (" AND (online IS NOT TRUE OR read_status IN ('error', 'partial'))" if a.problems else "")
         + " ORDER BY serial").fetchall()
-    table(rows, ["meter", "device", "link", "seen", "read", "last_read", "last_error_at", "last_error"])
+    table(rows, ["meter", "device", "link", "seen", "read", "last_read", "last_error_at", "last_error",
+                 "trace_until"])
+
+
+MAX_TRACE_HOURS = 72
+
+
+def cmd_trace(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    if a.off:
+        conn.execute("UPDATE meters SET trace_until = NULL WHERE meter_id = %s", (mid,))
+        print(f"trace off for meter {a.serial}")
+        return
+    if not 0 < a.hours <= MAX_TRACE_HOURS:
+        raise UsageError(f"--hours must be more than 0 and at most {MAX_TRACE_HOURS}")
+    until = conn.execute("""UPDATE meters SET trace_until = now() + %s * interval '1 hour'
+                            WHERE meter_id = %s RETURNING to_char(trace_until, 'YYYY-MM-DD HH24:MI:SS')""",
+                         (a.hours, mid)).fetchone()[0]
+    print(f"trace on for meter {a.serial} until {until}: the next sessions are stored (hes_cli.py traces {a.serial})")
+
+
+def cmd_traces(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    if a.visits:
+        rows = conn.execute(
+            """SELECT visit_id, to_char(min(ts), 'YYYY-MM-DD HH24:MI:SS'),
+                      round(extract(epoch FROM max(ts) - min(ts))::numeric, 1), count(*),
+                      count(*) FILTER (WHERE dir = 'tx'), count(*) FILTER (WHERE dir = 'rx')
+               FROM meter_traces WHERE meter_id = %s GROUP BY visit_id ORDER BY min(ts) DESC LIMIT %s""",
+            (mid, a.limit)).fetchall()
+        table(rows, ["visit", "start", "seconds", "frames", "tx", "rx"])
+        return
+    if a.visit in (None, "last"):
+        row = conn.execute("""SELECT visit_id FROM meter_traces WHERE meter_id = %s
+                              ORDER BY ts DESC LIMIT 1""", (mid,)).fetchone()
+        if not row:
+            raise UsageError(f"no trace for meter {a.serial} (turn it on: hes_cli.py trace {a.serial} --hours 2)")
+        visit = row[0]
+    else:
+        visit = a.visit
+    try:
+        rows = conn.execute("""SELECT ts, job_id, dir, frame FROM meter_traces
+                               WHERE meter_id = %s AND visit_id = %s ORDER BY seq LIMIT %s""",
+                            (mid, visit, a.limit)).fetchall()
+    except Exception as e:
+        if type(e).__name__ == "InvalidTextRepresentation":
+            raise UsageError(f"bad visit id {visit!r}") from None
+        raise
+    if not rows:
+        raise UsageError(f"no frames for meter {a.serial} in visit {visit}")
+    print(f"visit {visit}")
+    out, prev = [], None
+    for ts, job, d, frame in rows:
+        delta = "" if prev is None else f"+{(ts - prev).total_seconds() * 1000:.0f}"
+        prev = ts
+        hexs = bytes(frame).hex(" ")
+        if not a.full and len(frame) > 32:
+            hexs = bytes(frame[:32]).hex(" ") + f" ... ({len(frame) - 32} more)"
+        out.append((ts.strftime("%H:%M:%S.%f")[:-3], delta, d, job, len(frame), hexs))
+    table(out, ["time", "ms", "dir", "job", "bytes", "frame"])
 
 
 def cmd_events(conn, a):
@@ -645,6 +710,20 @@ def build_parser():
 
     s = sub.add_parser("delete-schedule"); s.set_defaults(fn=cmd_delete_schedule)
     s.add_argument("name")
+
+    s = sub.add_parser("trace"); s.set_defaults(fn=cmd_trace)
+    s.add_argument("serial")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--hours", type=float, help=f"hours to trace (max {MAX_TRACE_HOURS})")
+    g.add_argument("--off", action="store_true")
+
+    s = sub.add_parser("traces"); s.set_defaults(fn=cmd_traces)
+    s.add_argument("serial")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--visit", help="'last' (default) or a visit id from --visits")
+    g.add_argument("--visits", action="store_true", help="list the traced sessions")
+    s.add_argument("--limit", type=int, default=200, help="frames / sessions shown (200)")
+    s.add_argument("--full", action="store_true", help="whole frames, not the first 32 bytes")
 
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     s.add_argument("--problems", action="store_true", help="offline / unknown link, error or partial read only")

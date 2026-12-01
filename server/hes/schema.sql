@@ -240,4 +240,29 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '4') ON CONFLICT (key) DO UPDATE SET value = '4';
+-- ---- v5: communication trace per meter ---------------------------------------
+-- While trace_until is in the future the service stores every frame of the meter's
+-- sessions (hes_cli.py trace SERIAL --hours 2). The LLS password is masked with '*'
+-- in stored frames, so their HDLC checksum no longer matches.
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS trace_until timestamptz;
+
+CREATE TABLE IF NOT EXISTS meter_traces (
+  ts       timestamptz NOT NULL,
+  meter_id bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  visit_id uuid NOT NULL,      -- one DLMS session
+  job_id   bigint,             -- job running then; NULL during association / clock check
+  seq      integer NOT NULL,   -- order within the visit
+  dir      text NOT NULL CHECK (dir IN ('tx', 'rx', 'echo')),
+  frame    bytea NOT NULL
+);
+CREATE INDEX IF NOT EXISTS meter_traces_meter ON meter_traces (meter_id, ts DESC);
+CREATE INDEX IF NOT EXISTS meter_traces_visit ON meter_traces (visit_id, seq);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM schema_meta WHERE key = 'timescaledb' AND value = 'on') THEN
+    PERFORM create_hypertable('meter_traces', 'ts', if_not_exists => TRUE, migrate_data => TRUE);
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '5') ON CONFLICT (key) DO UPDATE SET value = '5';

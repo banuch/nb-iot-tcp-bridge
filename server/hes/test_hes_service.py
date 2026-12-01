@@ -156,7 +156,7 @@ def jobs_of(conn, serial):
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -337,7 +337,7 @@ def main():
                         VALUES (now() - interval '200 days', %s, 'busy', 'old')""", (mid,))
         before_jobs = q(conn, "SELECT count(*) FROM jobs")[0][0]
         before_ev = q(conn, "SELECT count(*) FROM meter_events")[0][0]
-        pj, pe = service().prune(conn)
+        pj, pe, _ = service().prune(conn)
         check("retention: old job and old event deleted, recent kept",
               (pj, pe) == (1, 1) and q(conn, "SELECT count(*) FROM jobs")[0][0] == before_jobs - 1
               and q(conn, "SELECT count(*) FROM meter_events")[0][0] == before_ev - 1, (pj, pe))
@@ -406,6 +406,64 @@ def main():
                           WHERE m.serial IN ('S7', 'S8') AND j.kind = 'instant' AND j.schedule_id IS NULL""")[0][0]
         check("delete-schedule: its jobs are kept, schedule_id cleared", code == 0 and n == 3 and kept == 3, (n, kept))
         sconn.close()
+
+        # ---- communication trace
+        check("redact masks every copy of the password",
+              hes_service.redact(b"HelloHello", b"Hello") == b"**********"
+              and hes_service.redact(b"", b"Hello") == b""
+              and hes_service.redact(b"Hello", b"") == b"Hello")
+        for serial in ("M1", "M2", "M6"):
+            assert cli("trace", serial, "--hours", "1")[0] == 0
+        conn.execute("UPDATE meters SET trace_until = now() - interval '1 minute' WHERE serial = 'M6'")  # expired
+        for serial in ("M1", "M2", "M5", "M6"):
+            cli("enqueue", serial, "instant")
+        service("--once").run_once()
+        tr = lambda serial: q(conn, """SELECT t.visit_id, t.seq, t.dir, t.job_id, t.frame, t.ts
+                                       FROM meter_traces t JOIN meters m USING (meter_id)
+                                       WHERE m.serial = %s ORDER BY t.ts, t.seq""", serial)  # noqa: E731
+        t1 = tr("M1")
+        job1 = q(conn, """SELECT max(job_id) FROM jobs j JOIN meters m USING (meter_id)
+                          WHERE m.serial = 'M1' AND j.kind = 'instant'""")[0][0]
+        check("trace M1: one visit, tx and rx frames in order from the SNRM",
+              t1 and len({r[0] for r in t1}) == 1 and [r[1] for r in t1] == list(range(len(t1)))
+              and {r[2] for r in t1} >= {"tx", "rx"} and t1[0][2] == "tx" and bytes(t1[0][4])[:1] == b"~",
+              [(r[1], r[2], len(r[4])) for r in t1[:4]])
+        check("trace M1: association frames without job, read frames with the instant job",
+              t1[0][3] is None and job1 in {r[3] for r in t1}, {r[3] for r in t1})
+        check("trace: the LLS password is never stored",
+              all(b"Hello" not in bytes(r[4]) for r in t1 + tr("M2"))
+              and any(b"*****" in bytes(r[4]) for r in t1 if r[2] == "tx"))
+        check("trace M2: failed association still traced", len(tr("M2")) >= 2, len(tr("M2")))
+        check("trace: expired (M6) and untraced (M5) meters store nothing", not tr("M6") and not tr("M5"),
+              (len(tr("M6")), len(tr("M5"))))
+        cli("enqueue", "M1", "clock")
+        service("--once", "--trace-max-frames", "3").run_once()
+        visits = {}
+        for r in tr("M1"):
+            visits.setdefault(r[0], []).append(r)
+        ev = q(conn, """SELECT e.message FROM meter_events e JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND e.kind = 'trace_truncated'""")
+        check("trace cap: 3 frames kept, trace_truncated event",
+              len(visits) == 2 and sorted(len(v) for v in visits.values())[0] == 3 and len(ev) == 1,
+              ([len(v) for v in visits.values()], ev))
+        code, out = cli("traces", "M1")
+        check("cli traces: last visit, ms between frames", code == 0 and "visit " in out and " tx " in out
+              and "+" in out and "(3 rows)" in out, out)
+        code, out = cli("traces", "M1", "--visits")
+        check("cli traces --visits: both sessions", code == 0 and "(2 rows)" in out, out)
+        code, out = cli("status")
+        check("cli status shows trace_until", code == 0 and "trace_until" in out, out)
+        code, _ = cli("trace", "M1", "--hours", "100")
+        code2, _ = cli("trace", "M1", "--off")
+        check("cli trace: over 72 h rejected, --off clears",
+              code == 2 and code2 == 0 and q(conn, "SELECT trace_until FROM meters WHERE serial = 'M1'")[0][0] is None)
+        # age the first visit (a hypertable row cannot move chunks by UPDATE: copy + delete)
+        conn.execute("""INSERT INTO meter_traces (ts, meter_id, visit_id, job_id, seq, dir, frame)
+                        SELECT ts - interval '8 days', meter_id, visit_id, job_id, seq, dir, frame
+                        FROM meter_traces WHERE visit_id = %s""", (t1[0][0],))
+        conn.execute("DELETE FROM meter_traces WHERE visit_id = %s AND ts > now() - interval '1 day'", (t1[0][0],))
+        _, _, pt = service().prune(conn)
+        check("retention: traces older than 7 days deleted", pt == len(t1) and len(tr("M1")) == 3, (pt, len(t1)))
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
