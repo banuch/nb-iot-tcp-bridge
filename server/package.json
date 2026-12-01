@@ -14,7 +14,8 @@
     "test:worker": "python dlms_worker/test_worker.py",
     "read": "python dlms_worker/obis_reader.py --port 4059 --password Hello --list dlms_worker/obis_list.json",
     "test:reader": "python dlms_worker/test_obis_reader.py",
-    "test:hes": "python hes/test_hes_cli.py && python hes/test_hes_service.py",
+    "test:hes": "python hes/test_hes_cli.py && python hes/test_hes_service.py && python hes/test_hes_api.py",
+    "hes:api": "python hes/hes_api.py",
     "hes:service": "python hes/hes_service.py",
     "hes": "python hes/hes_cli.py"
   }

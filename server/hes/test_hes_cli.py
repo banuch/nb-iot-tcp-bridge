@@ -99,7 +99,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -180,6 +180,37 @@ else:
     run("init-db")
     code, out, _ = run("list", "schedules")
     check("init-db does not bring a deleted default back", "instant-4h" not in out and "profile-daily" in out)
+
+    code, out, _ = run("add-token", "grafana", "--role", "viewer", "--expires", "90d")
+    token = out.split("token: ")[1].split()[0] if "token: " in out else ""
+    check("add-token prints an hes_ token once", code == 0 and token.startswith("hes_") and len(token) > 40
+          and "expires in 90d" in out)
+    check("duplicate token name rejected", run("add-token", "grafana", "--role", "admin")[0] == 2)
+    check("bad token name rejected", run("add-token", "bad name", "--role", "viewer")[0] == 2)
+    check("unknown role rejected", argparse_rejects("add-token", "x", "--role", "root"))
+    with psycopg.connect(DB) as c:
+        h = c.execute("SELECT token_hash FROM api_tokens WHERE name = 'grafana'").fetchone()[0]
+    check("only the SHA-256 of the token is stored", bytes(h) == hes_cli.hash_token(token))
+    run("add-token", "ops", "--role", "operator")
+    check("revoke-token", run("revoke-token", "ops")[0] == 0 and run("revoke-token", "ops")[0] == 2)
+    code, out, _ = run("list", "tokens")
+    check("list tokens shows role and state", code == 0 and "grafana" in out and "viewer" in out
+          and "active" in out and "revoked" in out and "(2 rows)" in out)
+
+    with psycopg.connect(DB) as c:
+        rows = c.execute("SELECT actor, source, action, target, details::text, ok FROM audit_log").fetchall()
+    actions = [r[2] for r in rows]
+    check("audit: one row per successful change, none for failed ones",
+          actions.count("add-device") == 2 and actions.count("add-meter") == 1 and actions.count("add-token") == 2
+          and actions.count("revoke-token") == 1 and "list" not in actions and "audit" not in actions)
+    check("audit: actor is the OS user, source cli, target named",
+          all(r[0] == (hes_cli.os_user() or "unknown") and r[1] == "cli" and r[5] for r in rows)
+          and ("add-meter", "9120944") in [(r[2], r[3]) for r in rows])
+    text = " ".join(r[4] or "" for r in rows)
+    check("audit: no secrets, passwords or tokens in details",
+          "devtwo-secret" not in text and "Hello" not in text and token not in text and '"password": "***"' in text)
+    code, out, _ = run("audit", "--action", "add-token")
+    check("audit command filters by action", code == 0 and "grafana" in out and "(2 rows)" in out)
 
     with psycopg.connect(DB) as c:
         mid = c.execute("SELECT meter_id FROM meters WHERE serial = '9120944'").fetchone()[0]
