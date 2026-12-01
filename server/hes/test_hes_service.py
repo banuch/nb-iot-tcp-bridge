@@ -48,7 +48,7 @@ from test_worker import FakeMeter, serve_conn  # noqa: E402
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 TZ = "Asia/Kolkata"
-SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 6)}
+SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 7)}
 results = []
 
 
@@ -87,8 +87,8 @@ class Board:
     """Fake NB-IoT board: dials in, answers the HMAC challenge, then is the meter
     (mode 'meter') or drops the link at the first meter byte (mode 'drop')."""
 
-    def __init__(self, device_id, mode="meter"):
-        self.device_id, self.mode = device_id, mode
+    def __init__(self, device_id, mode="meter", first_delay=0.0):
+        self.device_id, self.mode, self.first_delay = device_id, mode, first_delay
         self.sock = socket.create_connection(("127.0.0.1", DEV_PORT))
         f = self.sock.makefile("rb")
         nonce = json.loads(f.readline())["nonce"]
@@ -103,7 +103,7 @@ class Board:
                 self.sock.recv(1)
                 self.sock.close()
             else:
-                serve_conn(self.sock, False, make_meter)
+                serve_conn(self.sock, False, make_meter, first_delay=self.first_delay)
         except OSError:
             pass
 
@@ -171,7 +171,7 @@ def main():
     assert cli("init-db")[0] == 0
     assert cli("import-devices", devices_json)[0] == 0
     assert cli("add-model", "FAKE", "--list", obis_list)[0] == 0
-    for i in range(1, 6):
+    for i in range(1, 7):
         pw = "wrong" if i == 2 else "Hello"
         assert cli("add-meter", f"M{i}", "--model", "FAKE", "--device", f"DEV{i}", "--password", pw)[0] == 0
 
@@ -183,8 +183,9 @@ def main():
     boards = []
     try:
         time.sleep(0.8)
-        boards = [Board("DEV1"), Board("DEV2"), Board("DEV4", "drop"), Board("DEV5")]
-        wait_online(["DEV1", "DEV2", "DEV4", "DEV5"])
+        boards = [Board("DEV1"), Board("DEV2"), Board("DEV4", "drop"), Board("DEV5"),
+                  Board("DEV6", first_delay=7.0)]       # first reply 7 s > --frame-timeout 5
+        wait_online(["DEV1", "DEV2", "DEV4", "DEV5", "DEV6"])
         holder = socket.create_connection(("127.0.0.1", ROUTER_PORT))   # keeps DEV5 busy
         holder.sendall(b'{"type":"OPEN","deviceId":"DEV5"}\n')
         holder.recv(100)
@@ -229,6 +230,9 @@ def main():
         j5 = jobs_of(conn, "M5")
         check("M5 busy: requeued ~5 min later, attempt not counted",
               all(v[0] == "queued" and v[1] == 0 and v[4] and "busy" in v[2] for v in j5.values()), j5)
+        j6 = jobs_of(conn, "M6")
+        check("M6 slow first reply (7 s): first-frame timeout waits, jobs done",
+              j6 and all(v[0] == "done" for v in j6.values()), j6)
         holder.close()
 
         # ---- gap-fill: a second profile read adds nothing
