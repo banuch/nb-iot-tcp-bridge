@@ -22,6 +22,10 @@ Commands:
                                              read a meter now (the HES service runs it)
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
+  status [--problems]                        per meter: online, last read, last error
+                                             (--problems: offline, error or partial only)
+  events [SERIAL] [--kind K] [--severity S] [--limit 50]
+                                             meter event log, newest first
   import-devices devices.json                add / update boards from a broker devices.json
   export-devices [--out devices.json]        write the broker's devices.json (enabled
                                              boards only, atomic); the broker reloads it
@@ -30,6 +34,7 @@ The broker stays database-free: it reads devices.json and reloads it when the
 file changes, so the DB can be down without dropping meters.
 """
 import argparse
+import getpass
 import json
 import os
 import re
@@ -255,11 +260,11 @@ def cmd_list(conn, a):
         rows = conn.execute(
             """SELECT j.job_id, m.serial, j.kind, j.status, j.priority, j.attempts,
                       to_char(j.due_at, 'YYYY-MM-DD HH24:MI:SS'), to_char(j.finished_at, 'YYYY-MM-DD HH24:MI:SS'),
-                      left(coalesce(j.error, ''), 60)
+                      j.source || coalesce(':' || j.requested_by, ''), left(coalesce(j.error, ''), 60)
                FROM jobs j JOIN meters m USING (meter_id)"""
             + (" WHERE " + " AND ".join(where) if where else "")
             + " ORDER BY j.job_id DESC LIMIT %s", (*vals, a.limit)).fetchall()
-        table(rows, ["job", "meter", "kind", "status", "prio", "tries", "due", "finished", "error"])
+        table(rows, ["job", "meter", "kind", "status", "prio", "tries", "due", "finished", "by", "error"])
     else:  # objects
         q = "SELECT model, obis, class_id, read_group, enabled, name FROM model_objects"
         rows = conn.execute(q + (" WHERE model = %s" if a.model else "") + " ORDER BY model, sort",
@@ -274,6 +279,43 @@ def meter_id_of(conn, serial):
     return row[0]
 
 
+def os_user():
+    try:
+        return getpass.getuser()
+    except Exception:       # no user name in the environment (some containers)
+        return None
+
+
+def cmd_status(conn, a):
+    rows = conn.execute(
+        """SELECT serial, device_id,
+                  CASE online WHEN true THEN 'online' WHEN false THEN 'offline' ELSE '?' END,
+                  to_char(last_seen_at, 'YYYY-MM-DD HH24:MI'), read_status,
+                  to_char(last_read_at, 'YYYY-MM-DD HH24:MI'), to_char(last_error_at, 'YYYY-MM-DD HH24:MI'),
+                  left(coalesce(last_error, ''), 60)
+           FROM meters WHERE enabled"""
+        + (" AND (online IS NOT TRUE OR read_status IN ('error', 'partial'))" if a.problems else "")
+        + " ORDER BY serial").fetchall()
+    table(rows, ["meter", "device", "link", "seen", "read", "last_read", "last_error_at", "last_error"])
+
+
+def cmd_events(conn, a):
+    where, vals = [], []
+    if a.serial:
+        where.append("e.meter_id = %s"); vals.append(meter_id_of(conn, a.serial))
+    if a.kind:
+        where.append("e.kind = %s"); vals.append(a.kind)
+    if a.severity:
+        where.append("e.severity = %s"); vals.append(a.severity)
+    rows = conn.execute(
+        """SELECT to_char(e.ts, 'YYYY-MM-DD HH24:MI:SS'), m.serial, e.severity, e.kind, e.job_id,
+                  left(e.message, 80)
+           FROM meter_events e JOIN meters m USING (meter_id)"""
+        + (" WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY e.ts DESC LIMIT %s", (*vals, a.limit)).fetchall()
+    table(rows, ["time", "meter", "severity", "kind", "job", "message"])
+
+
 def cmd_enqueue(conn, a):
     mid = meter_id_of(conn, a.serial)
     params = {}
@@ -284,11 +326,13 @@ def cmd_enqueue(conn, a):
     if params and a.kind != "profile":
         raise UsageError("--from / --to only apply to profile jobs")
     row = conn.execute(
-        """INSERT INTO jobs (meter_id, kind, params, priority) VALUES (%s, %s, %s, 1)
+        """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by)
+           VALUES (%s, %s, %s, 1, 'cli', %s)
            ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
-           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params
+           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params,
+                         source = EXCLUDED.source, requested_by = EXCLUDED.requested_by
              WHERE jobs.status = 'queued'
-           RETURNING job_id""", (mid, a.kind, json.dumps(params))).fetchone()
+           RETURNING job_id""", (mid, a.kind, json.dumps(params), os_user())).fetchone()
     if row:
         print(f"job {row[0]}: {a.kind} for meter {a.serial} queued now")
     else:
@@ -403,6 +447,14 @@ def build_parser():
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")
+
+    s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
+    s.add_argument("--problems", action="store_true", help="offline / unknown link, error or partial read only")
+
+    s = sub.add_parser("events"); s.set_defaults(fn=cmd_events)
+    s.add_argument("serial", nargs="?"); s.add_argument("--kind")
+    s.add_argument("--severity", choices=["info", "warning", "error"])
+    s.add_argument("--limit", type=int, default=50, help="rows (default 50)")
 
     s = sub.add_parser("import-devices"); s.set_defaults(fn=cmd_import_devices)
     s.add_argument("file")

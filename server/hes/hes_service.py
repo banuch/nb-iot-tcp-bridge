@@ -18,6 +18,15 @@ Results: readings (value or value_text + unit as the meter reports it),
 load_profile (one row per capture period, upsert, gap-fill from the last stored
 row), clock_checks (meter - server drift), jobs.result.
 
+Status: meters.online / last_seen_at follow the broker; read_status, last_read_at,
+last_error(_at) are the outcome of the meter's last visit. Problems go to
+meter_events (partial read, link error, busy, association failed, job failed,
+stuck job requeued, clock drift over --drift-warn once a day); board online /
+offline changes only with --link-events (boards reconnect every few minutes).
+Retention: every --prune-every hours, finished jobs older than --keep-jobs-days
+and events older than --keep-events-days are deleted (0 = keep). Readings,
+profiles and clock checks are never pruned.
+
 Retries: busy -> again in --busy-retry min, attempt not counted; offline / link
 error -> backoff --retry-base * 2^attempt (max 60 min), counted; association
 rejected -> failed at once; after max_attempts -> failed.
@@ -36,6 +45,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -56,7 +66,7 @@ from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -160,6 +170,7 @@ class Service:
                     conn = self.connect_db()
                 online = self.fetch_devices()
                 log.info("broker: %d devices online", len(online))
+                self.sync_online(conn, online)
                 for dev in online:          # anything may have come online while we were away
                     self.bump(conn, dev)
                 c, r = self.status_request("/events", timeout=None)
@@ -172,10 +183,12 @@ class Service:
                     if ev.get("type") == "device_online" and dev:
                         with self.lock:
                             self.online.add(dev)
+                        self.set_online(conn, dev, True)
                         self.bump(conn, dev)
                     elif ev.get("type") == "device_offline" and dev:
                         with self.lock:
                             self.online.discard(dev)
+                        self.set_online(conn, dev, False)
             except Exception as e:
                 if self.stop.is_set():
                     break
@@ -184,6 +197,11 @@ class Service:
                     self.online.clear()     # unknown: claim nothing rather than hammer offline meters
                 if conn is not None and conn.broken:
                     conn = None
+                if conn is not None:
+                    try:
+                        conn.execute("UPDATE meters SET online = NULL WHERE online IS NOT NULL")
+                    except psycopg.Error:
+                        conn = None
                 self.stop.wait(5)
             finally:
                 if c is not None:
@@ -199,12 +217,66 @@ class Service:
             log.info("device %s online: %d job(s) moved up", device_id, n)
             self.wake.set()
 
+    # ------------------------------------------------------------ status / events
+    def event(self, conn, meter_id, kind, severity="info", message="", job_id=None, data=None):
+        conn.execute("""INSERT INTO meter_events (meter_id, kind, severity, message, job_id, data)
+                        VALUES (%s, %s, %s, %s, %s, %s)""",
+                     (meter_id, kind, severity, (message or "")[:1000], job_id,
+                      Jsonb(data) if data is not None else None))
+
+    def link_changes(self, conn, rows):
+        """Online / offline events for the rows whose flag changed (only with --link-events)."""
+        if not self.cfg.link_events:
+            return
+        for r in rows:
+            if r["changed"]:
+                self.event(conn, r["meter_id"], "online" if r["now_on"] else "offline")
+
+    def sync_online(self, conn, online):
+        """Broker (re)connected: every board's online flag from the full device list."""
+        rows = conn.execute(
+            """WITH s AS (SELECT meter_id, online AS was, device_id = ANY(%(on)s) AS now_on
+                          FROM meters WHERE device_id IS NOT NULL)
+               UPDATE meters m SET online = s.now_on,
+                                   last_seen_at = CASE WHEN s.now_on THEN now() ELSE m.last_seen_at END
+               FROM s WHERE m.meter_id = s.meter_id AND (s.was IS DISTINCT FROM s.now_on OR s.now_on)
+               RETURNING m.meter_id, s.now_on, s.was IS DISTINCT FROM s.now_on AS changed""",
+            {"on": list(online)}).fetchall()
+        self.link_changes(conn, rows)
+
+    def set_online(self, conn, device_id, on):
+        """One board came online / went offline. last_seen_at is refreshed at most once a
+        minute: boards reconnect every few minutes, so these events are frequent."""
+        rows = conn.execute(
+            """WITH s AS (SELECT meter_id, online AS was, %(on)s AS now_on FROM meters WHERE device_id = %(d)s)
+               UPDATE meters m SET online = s.now_on,
+                                   last_seen_at = CASE WHEN s.now_on THEN now() ELSE m.last_seen_at END
+               FROM s WHERE m.meter_id = s.meter_id
+                 AND (s.was IS DISTINCT FROM s.now_on
+                      OR (s.now_on AND (m.last_seen_at IS NULL OR m.last_seen_at < now() - interval '1 minute')))
+               RETURNING m.meter_id, s.now_on, s.was IS DISTINCT FROM s.now_on AS changed""",
+            {"on": on, "d": device_id}).fetchall()
+        self.link_changes(conn, rows)
+
+    def read_done(self, conn, m, partial):
+        """A job of this visit finished: the meter answered."""
+        conn.execute("""UPDATE meters SET read_status = %s, last_read_at = now(), last_seen_at = now(), online = true
+                        WHERE meter_id = %s""", ("partial" if partial else "ok", m["meter_id"]))
+
+    def read_failed(self, conn, m, kind, severity, error, job_id=None):
+        """The visit failed: status snapshot + event."""
+        conn.execute("""UPDATE meters SET read_status = 'error', last_error_at = now(), last_error = %s
+                        WHERE meter_id = %s""", (error[:1000], m["meter_id"]))
+        self.event(conn, m["meter_id"], kind, severity, error, job_id)
+
     # ------------------------------------------------------------ scheduler
     def schedule(self, conn):
         c = self.cfg
+        batch = uuid.uuid4()        # one scheduler pass
         instant = conn.execute(
-            """INSERT INTO jobs (meter_id, kind)
-               SELECT m.meter_id, 'instant' FROM meters m JOIN devices d USING (device_id)
+            """INSERT INTO jobs (meter_id, kind, source, batch_id, requested_by)
+               SELECT m.meter_id, 'instant', 'schedule', %(batch)s, 'scheduler'
+               FROM meters m JOIN devices d USING (device_id)
                WHERE m.enabled AND d.enabled
                  AND EXISTS (SELECT 1 FROM model_objects o
                              WHERE o.model = m.model AND o.read_group = 'instant' AND o.enabled)
@@ -214,10 +286,10 @@ class Service:
                                WHERE j.meter_id = m.meter_id AND j.kind = 'instant'
                                  AND j.finished_at IS NOT NULL), '-infinity')
                      < now() - %(every)s * interval '1 minute'
-               ON CONFLICT DO NOTHING""", {"every": c.instant_every}).rowcount
+               ON CONFLICT DO NOTHING""", {"every": c.instant_every, "batch": batch}).rowcount
         profile = conn.execute(
-            """INSERT INTO jobs (meter_id, kind)
-               SELECT m.meter_id, 'profile'
+            """INSERT INTO jobs (meter_id, kind, source, batch_id, requested_by)
+               SELECT m.meter_id, 'profile', 'schedule', %(batch)s, 'scheduler'
                FROM meters m JOIN devices d USING (device_id),
                     LATERAL (SELECT ((date_trunc('day', now() AT TIME ZONE %(tz)s) + %(at)s::time
                                       + make_interval(secs => (m.meter_id * 7919) %% %(spread)s))
@@ -228,12 +300,18 @@ class Service:
                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = 'profile'
                                  AND (j.created_at >= s.slot OR j.status IN ('queued', 'running')))
                ON CONFLICT DO NOTHING""",
-            {"tz": c.meter_tz, "at": c.profile_at, "spread": max(1, int(c.profile_spread * 60))}).rowcount
-        stale = conn.execute(
+            {"tz": c.meter_tz, "at": c.profile_at, "spread": max(1, int(c.profile_spread * 60)),
+             "batch": batch}).rowcount
+        requeued = conn.execute(
             """UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
                               error = 'requeued: running longer than the job timeout'
-               WHERE status = 'running' AND started_at < now() - %s * interval '1 minute'""",
-            (c.job_timeout,)).rowcount
+               WHERE status = 'running' AND started_at < now() - %s * interval '1 minute'
+               RETURNING job_id, meter_id, kind""",
+            (c.job_timeout,)).fetchall()
+        for j in requeued:
+            self.event(conn, j["meter_id"], "job_requeued", "warning",
+                       f"{j['kind']} job ran longer than {c.job_timeout:g} min, requeued", j["job_id"])
+        stale = len(requeued)
         if instant or profile or stale:
             log.info("scheduler: +%d instant, +%d profile, %d stale requeued", instant, profile, stale)
             self.wake.set()
@@ -290,17 +368,24 @@ class Service:
                                         result = %s, error = %s WHERE job_id = %s""",
                      (status, Jsonb(result) if result is not None else None, error, job["job_id"]))
 
-    def link_failed(self, conn, jobs, error):
+    def link_failed(self, conn, m, jobs, error):
         """Offline / link error: back off (counted); failed after max_attempts."""
         if not jobs:
             return
-        conn.execute(
+        self.read_failed(conn, m, "link_error", "warning", error, jobs[0]["job_id"] if len(jobs) == 1 else None)
+        failed = conn.execute(
             """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s, priority = 0,
                  status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
                  finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
                  due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
                                         interval '60 minutes')
-               WHERE job_id = ANY(%s)""", (error, self.cfg.retry_base, [j["job_id"] for j in jobs]))
+               WHERE job_id = ANY(%s)
+               RETURNING job_id, kind, attempts, status""",
+            (error, self.cfg.retry_base, [j["job_id"] for j in jobs])).fetchall()
+        for j in failed:
+            if j["status"] == "failed":
+                self.event(conn, m["meter_id"], "job_failed", "error",
+                           f"{j['kind']} job failed after {j['attempts']} attempts: {error}", j["job_id"])
 
     def requeue_busy(self, conn, jobs, error):
         conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, error = %s,
@@ -331,22 +416,26 @@ class Service:
             if e.reason == "busy":
                 log.info("%s busy, retry in %s min", tag, self.cfg.busy_retry)
                 self.requeue_busy(conn, jobs, str(e))
+                self.event(conn, m["meter_id"], "busy", "info", str(e))
             else:
                 log.info("%s: %s", tag, e)
-                self.link_failed(conn, jobs, str(e))
+                self.link_failed(conn, m, jobs, str(e))
             return
         except LinkError as e:
             w.close()
             log.warning("%s link error: %s", tag, e)
-            self.link_failed(conn, jobs, str(e))
+            self.link_failed(conn, m, jobs, str(e))
             return
         except Exception as e:      # association rejected: wrong password, addresses ...
             w.close()
             log.warning("%s association failed: %s: %s", tag, type(e).__name__, e)
-            self.fail_all(conn, jobs, f"association: {type(e).__name__}: {e}")
+            error = f"association: {type(e).__name__}: {e}"
+            self.fail_all(conn, jobs, error)
+            self.read_failed(conn, m, "association_failed", "error", error)
             return
 
         summary = []
+        partial = False
         try:
             drift = self.clock_check(conn, w, m, objects)
             while jobs:
@@ -362,18 +451,24 @@ class Service:
                     result = {"errors": {"job": f"kind {job['kind']} not supported by this service"}}
                 result["drift_s"] = drift
                 result["seconds"] = round(time.monotonic() - t, 1)
+                errors = result.get("errors")
+                partial = partial or bool(errors)
                 with conn.transaction():
                     self.store(conn, m, job, result)
                     self.finish(conn, job, "done", {k: v for k, v in result.items() if not k.startswith("_")},
-                                f"{len(result['errors'])} object(s) failed" if result.get("errors") else None)
+                                f"{len(errors)} object(s) failed" if errors else None)
+                    self.read_done(conn, m, partial)
+                    if errors:
+                        self.event(conn, m["meter_id"], "read_partial", "warning",
+                                   f"{job['kind']}: {len(errors)} object(s) failed", job["job_id"], errors)
                 summary.append(self.describe(job["kind"], result))
                 jobs.pop(0)
         except LinkError as e:
             log.warning("%s link lost after %.1f s: %s", tag, time.monotonic() - t0, e)
-            self.link_failed(conn, jobs, str(e))
+            self.link_failed(conn, m, jobs, str(e))
         except Exception as e:
             log.exception("%s: unexpected error", tag)
-            self.link_failed(conn, jobs, f"{type(e).__name__}: {e}")
+            self.link_failed(conn, m, jobs, f"{type(e).__name__}: {e}")
         finally:
             if w.sock:
                 w.release()
@@ -405,6 +500,12 @@ class Service:
         drift = round((meter - server).total_seconds(), 1)
         conn.execute("INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s) VALUES (%s, %s, %s, %s)"
                      " ON CONFLICT DO NOTHING", (server, m["meter_id"], meter, drift))
+        limit = self.cfg.drift_warn
+        if limit > 0 and abs(drift) > limit and not conn.execute(
+                """SELECT 1 FROM meter_events WHERE meter_id = %s AND kind = 'clock_drift'
+                   AND ts > now() - interval '1 day'""", (m["meter_id"],)).fetchone():
+            self.event(conn, m["meter_id"], "clock_drift", "warning",
+                       f"meter clock {drift:+.0f} s off server time (limit {limit:g} s)", data={"drift_s": drift})
         return drift
 
     def read_instant(self, w, m, objects):
@@ -534,13 +635,39 @@ class Service:
         if conn is not None:
             conn.close()
 
+    def prune(self, conn):
+        """Retention: delete finished jobs and events past their age. Jobs go in batches
+        so a big first run does not hold one long transaction."""
+        c = self.cfg
+        jobs = events = 0
+        if c.keep_jobs_days > 0:
+            while True:
+                n = conn.execute(
+                    """DELETE FROM jobs WHERE job_id IN (
+                         SELECT job_id FROM jobs WHERE finished_at < now() - %s * interval '1 day'
+                           AND status IN ('done', 'failed', 'cancelled') LIMIT 10000)""",
+                    (c.keep_jobs_days,)).rowcount
+                jobs += n
+                if n < 10000:
+                    break
+        if c.keep_events_days > 0:
+            events = conn.execute("DELETE FROM meter_events WHERE ts < now() - %s * interval '1 day'",
+                                  (c.keep_events_days,)).rowcount
+        if jobs or events:
+            log.info("retention: deleted %d finished job(s), %d event(s)", jobs, events)
+        return jobs, events
+
     def scheduler(self):
         conn = None
+        next_prune = 0.0
         while not self.stop.is_set():
             try:
                 if conn is None or conn.closed:
                     conn = self.connect_db()
                 self.schedule(conn)
+                if self.cfg.prune_every > 0 and time.monotonic() >= next_prune:
+                    self.prune(conn)
+                    next_prune = time.monotonic() + self.cfg.prune_every * 3600
             except psycopg.Error as e:
                 log.error("scheduler: database error: %s", e)
                 conn = None
@@ -561,7 +688,10 @@ class Service:
         self.check_schema()
         with self.connect_db() as conn:
             self.schedule(conn)
-        online = self.fetch_devices()
+            if self.cfg.prune_every > 0:
+                self.prune(conn)
+            online = self.fetch_devices()
+            self.sync_online(conn, online)
         log.info("once: %d device(s) online", len(online))
         threads = [threading.Thread(target=self.worker, args=(i,), daemon=True) for i in range(self.cfg.workers)]
         for t in threads:
@@ -613,7 +743,15 @@ def build_parser():
     p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
     p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
     p.add_argument("--poll", type=float, default=2, help="seconds an idle worker waits before looking again (2)")
-    p.add_argument("--once", action="store_true", help="one pass: schedule, run claimable jobs, exit")
+    p.add_argument("--drift-warn", type=float, default=120,
+                   help="seconds of clock drift that raise a clock_drift event, at most one a day (120, 0 = off)")
+    p.add_argument("--link-events", action="store_true",
+                   help="also log board online / offline changes as meter events (frequent: off by default)")
+    p.add_argument("--keep-jobs-days", type=float, default=30, help="delete finished jobs older than this (30, 0 = keep)")
+    p.add_argument("--keep-events-days", type=float, default=180,
+                   help="delete meter events older than this (180, 0 = keep)")
+    p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
+    p.add_argument("--once", action="store_true", help="one pass: schedule, prune, run claimable jobs, exit")
     p.add_argument("--log-level", default="INFO")
     return p
 

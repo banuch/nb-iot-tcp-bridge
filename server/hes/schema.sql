@@ -142,4 +142,43 @@ END $$;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result jsonb;   -- objects read / failed, rows, duration, drift
 CREATE INDEX IF NOT EXISTS jobs_last_finished ON jobs (meter_id, kind, finished_at DESC) WHERE finished_at IS NOT NULL;
 
-INSERT INTO schema_meta VALUES ('version', '2') ON CONFLICT (key) DO UPDATE SET value = '2';
+-- ---- v3: meter status snapshot, meter event log, job provenance ---------------
+-- Snapshot kept current by the HES service, so "which meters are failing?" needs
+-- no scan of jobs. online: from the broker (NULL = unknown / no board).
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS online boolean;
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS last_seen_at timestamptz;   -- board last seen online
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS read_status text NOT NULL DEFAULT 'never'
+  CHECK (read_status IN ('never', 'ok', 'partial', 'error'));            -- outcome of the last visit
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS last_read_at timestamptz;   -- last job done
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS last_error_at timestamptz;
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS last_error text;
+
+-- Problems and notable changes per meter (not every successful read: jobs has those).
+CREATE TABLE IF NOT EXISTS meter_events (
+  ts       timestamptz NOT NULL DEFAULT now(),
+  meter_id bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  kind     text NOT NULL,      -- read_partial, link_error, busy, association_failed, job_failed,
+                               -- job_requeued, clock_drift, online, offline
+  severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'warning', 'error')),
+  message  text NOT NULL DEFAULT '',
+  job_id   bigint,             -- no FK: finished jobs are pruned sooner than events
+  data     jsonb
+);
+CREATE INDEX IF NOT EXISTS meter_events_meter ON meter_events (meter_id, ts DESC);
+CREATE INDEX IF NOT EXISTS meter_events_ts ON meter_events (ts DESC);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM schema_meta WHERE key = 'timescaledb' AND value = 'on') THEN
+    PERFORM create_hypertable('meter_events', 'ts', if_not_exists => TRUE, migrate_data => TRUE);
+  END IF;
+END $$;
+
+-- Who / what created a job. batch_id: one scheduler pass. Older rows: 'unknown'.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'unknown'
+  CHECK (source IN ('schedule', 'cli', 'api', 'unknown'));
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS batch_id uuid;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requested_by text;
+CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL;
+
+INSERT INTO schema_meta VALUES ('version', '3') ON CONFLICT (key) DO UPDATE SET value = '3';
