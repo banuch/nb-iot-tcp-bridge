@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -131,7 +131,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata")
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 6", r.status_code == 200 and r.json() == {"ok": True, "schema": 6}, r.text)
+    check("health: no token needed, schema 7", r.status_code == 200 and r.json() == {"ok": True, "schema": 7}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -219,6 +219,33 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           s["instant-4h"]["every"] == "4h" and s["instant-4h"]["at"] is None
           and s["profile-daily"]["at"] == "00:30" and s["profile-daily"]["spread"] == "3h", r.text)
 
+    # ---------------------------------------------------------------- models and object lists
+    r = client.get("/models", headers=H(VIEW))
+    mm = r.json()["items"]
+    check("models with object and meter counts",
+          r.status_code == 200 and mm[0]["model"] == "M" and mm[0]["objects"] == 3 and mm[0]["meters"] == 2, r.text)
+    r = client.get("/models/M/objects", headers=H(VIEW))
+    check("model objects in list order", [o["obis"] for o in r.json()["items"]]
+          == ["1.0.1.8.0.255", "1.0.32.7.0.255", "0.0.1.0.0.255"], r.text)
+    check("unknown model: 404", client.get("/models/NOPE/objects", headers=H(VIEW)).status_code == 404)
+    check("no object list yet: 404", client.get("/meters/A1/objects", headers=H(VIEW)).status_code == 404)
+    for obis, cls in (("0.0.40.0.0.255", 15), ("1.0.1.8.0.255", 3), ("1.0.32.7.0.255", 4), ("1.0.31.7.0.255", 3)):
+        conn.execute("INSERT INTO meter_objects (meter_id, obis, class_id) VALUES (%s, %s, %s)", (a1, obis, cls))
+    conn.execute("UPDATE meters SET objects_read_at = now() WHERE meter_id = %s", (a1,))
+    r = client.get("/meters/A1/objects", headers=H(VIEW))
+    st = {o["obis"]: o["status"] for o in r.json()["items"]}
+    check("meter objects: status per OBIS, in OBIS order",
+          st == {"0.0.1.0.0.255": "model_only", "0.0.40.0.0.255": "unreadable", "1.0.1.8.0.255": "same",
+                 "1.0.31.7.0.255": "meter_only", "1.0.32.7.0.255": "class_differs"}
+          and list(st) == ["0.0.1.0.0.255", "0.0.40.0.0.255", "1.0.1.8.0.255", "1.0.31.7.0.255", "1.0.32.7.0.255"],
+          r.text)
+    r = client.get("/meters/A1/objects", headers=H(VIEW), params={"diff": "true"})
+    check("meter objects ?diff=true", sorted(o["status"] for o in r.json()["items"])
+          == ["class_differs", "meter_only", "model_only"], r.text)
+    r = client.get("/meters/A1/objects", headers=H(VIEW), params={"format": "csv", "class_id": 3})
+    check("meter objects csv, ?class_id=3", r.text.splitlines()[0].startswith("obis,meter_class")
+          and len(r.text.splitlines()) == 4, r.text)
+
     # ---------------------------------------------------------------- roles
     r = client.post("/meters/A1/jobs", headers=H(VIEW), json={"kind": "instant"})
     check("viewer cannot queue a read: 403", r.status_code == 403, r.text)
@@ -250,13 +277,15 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           (r.text, params))
     check("from/to on an instant read: 400", client.post("/meters/A1/jobs", headers=H(OPER),
           json={"kind": "instant", "from": "2026-11-30T00:00:00"}).status_code == 400)
-    check("bad kind: 400", client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "objects"}).status_code == 400)
+    check("bad kind: 400", client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "learn"}).status_code == 400)
+    r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "objects"})
+    check("objects read can be queued", r.status_code == 202 and r.json()["kind"] == "objects", r.text)
     check("unknown meter: 404", client.post("/meters/NOPE/jobs", headers=H(OPER),
                                             json={"kind": "instant"}).status_code == 404)
     en = audit_rows(conn, "enqueue")
     oks = [(x[0], x[4]) for x in en]
-    check("enqueue audit: 3 done, 5 refused (role, running, range, kind, meter)",
-          oks.count(("ops", True)) == 3 and [x[4] for x in en].count(False) == 5
+    check("enqueue audit: 4 done, 5 refused (role, running, range, kind, meter)",
+          oks.count(("ops", True)) == 4 and [x[4] for x in en].count(False) == 5
           and en[1][5].get("job_id") == job, en)
 
     r = client.post("/meters/A1/trace", headers=H(OPER), json={"hours": 2})

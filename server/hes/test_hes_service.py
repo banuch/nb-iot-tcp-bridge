@@ -156,7 +156,7 @@ def jobs_of(conn, serial):
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -464,6 +464,40 @@ def main():
         conn.execute("DELETE FROM meter_traces WHERE visit_id = %s AND ts > now() - interval '1 day'", (t1[0][0],))
         _, _, pt, _ = service().prune(conn)
         check("retention: traces older than 7 days deleted", pt == len(t1) and len(tr("M1")) == 3, (pt, len(t1)))
+
+        # ---- objects job: the association object list
+        cli("enqueue", "M1", "objects")
+        service("--once").run_once()
+        jo = q(conn, """SELECT j.status, j.result FROM jobs j JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND j.kind = 'objects'""")
+        mo = {r[0]: r[1:] for r in q(conn, """SELECT o.obis, o.class_id, o.description FROM meter_objects o
+                                             JOIN meters m USING (meter_id) WHERE m.serial = 'M1'""")}
+        check("objects job: done, every object of the meter stored (35)",
+              jo and jo[0][0] == "done" and len(mo) == 35 and jo[0][1]["objects"] == 35
+              and jo[0][1]["readable"] == 34, (jo, len(mo)))
+        check("objects job: classes and descriptions stored",
+              mo.get("1.0.94.91.0.255", (0,))[0] == 7 and mo.get("0.0.40.0.0.255", (0,))[0] == 15
+              and mo["0.0.1.0.0.255"][1] != "", mo.get("0.0.1.0.0.255"))
+        ev = q(conn, """SELECT e.severity, e.data FROM meter_events e JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND e.kind = 'model_mismatch'""")
+        check("objects job: model_mismatch event lists the 29 registers not in the model (info)",
+              len(ev) == 1 and ev[0][0] == "info" and len(ev[0][1]["new"]) == 29 and ev[0][1]["missing"] == []
+              and jo[0][1]["model"] == {"missing": 0, "new": 29, "class_differs": 0}, ev)
+        check("objects job: objects_read_at set",
+              q(conn, "SELECT objects_read_at IS NOT NULL FROM meters WHERE serial = 'M1'")[0][0])
+        conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group)
+                        VALUES ('FAKE', '1.0.72.7.0.255', 3, 'Voltage B', 'instant')""")
+        cli("enqueue", "M1", "objects")
+        service("--once").run_once()
+        ev = q(conn, """SELECT e.severity, e.data FROM meter_events e JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND e.kind = 'model_mismatch' ORDER BY e.ts""")
+        n = q(conn, "SELECT count(*) FROM meter_objects o JOIN meters m USING (meter_id) WHERE m.serial = 'M1'")[0][0]
+        check("second objects read replaces the list; object missing from the meter is a warning",
+              n == 35 and len(ev) == 2 and ev[1][0] == "warning" and ev[1][1]["missing"] == ["1.0.72.7.0.255"], ev)
+        conn.execute("DELETE FROM model_objects WHERE model = 'FAKE' AND obis = '1.0.72.7.0.255'")
+        code, out = cli("learn-model", "FAKE-L", "--from-meter", "M1")
+        check("learn-model from a real object list: 34 readable, registers + clock + serial on",
+              code == 0 and "34 objects, 33 enabled" in out, out)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",

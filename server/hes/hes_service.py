@@ -24,6 +24,9 @@ last_error(_at) are the outcome of the meter's last visit. Problems go to
 meter_events (partial read, link error, busy, association failed, job failed,
 stuck job requeued, clock drift over --drift-warn once a day); board online /
 offline changes only with --link-events (boards reconnect every few minutes).
+Objects: an 'objects' job (hes_cli.py enqueue SERIAL objects) reads the association
+object list into meter_objects (all classes); objects that differ from the meter's
+model raise a model_mismatch event. hes_cli.py learn-model builds a model from it.
 Trace: while meters.trace_until is in the future (hes_cli.py trace SERIAL), every
 frame of the meter's sessions goes to meter_traces with its time, also for failed
 sessions; at most --trace-max-frames per visit, LLS password masked with '*'.
@@ -62,6 +65,7 @@ from psycopg.types.json import Jsonb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "dlms_worker"))
+sys.path.insert(0, HERE)
 
 from gurux_dlms import GXDateTime, GXDLMSException, GXReplyData  # noqa: E402
 from gurux_dlms.enums import ObjectType, Unit  # noqa: E402
@@ -69,9 +73,11 @@ from gurux_dlms.enums import ObjectType, Unit  # noqa: E402
 from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
 from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
+from hes_cli import SUPPORTED_CLASSES  # noqa: E402
+
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -523,6 +529,8 @@ class Service:
                     result = self.read_profile(w, m, objects, job["params"] or {})
                 elif job["kind"] == "clock":
                     result = {}
+                elif job["kind"] == "objects":
+                    result = self.read_objects(w)
                 else:
                     result = {"errors": {"job": f"kind {job['kind']} not supported by this service"}}
                 result["drift_s"] = drift
@@ -558,6 +566,8 @@ class Service:
             return f"instant {r['read']}/{r['read'] + len(r['errors'])}"
         if kind == "profile":
             return f"profile {r['rows']} new row(s)" + (f", {len(r['errors'])} failed" if r["errors"] else "")
+        if kind == "objects":
+            return f"objects {r['objects']} ({r['readable']} readable)"
         d = r.get("drift_s")
         return "clock " + (f"{d:+.0f} s" if d is not None else "?")
 
@@ -604,6 +614,43 @@ class Service:
             except Exception as ex:                # parse error on one object: keep going
                 errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
         return {"read": len(rows), "errors": errors, "_readings": rows}
+
+    def read_objects(self, w):
+        """The association object list (0.0.40.0.0.255): every object the meter has."""
+        objs = w.read_object_list()
+        rows, seen = [], set()
+        for o in objs:
+            obis = str(o.logicalName)
+            if obis in seen:
+                continue
+            seen.add(obis)
+            rows.append((obis, int(o.objectType), int(o.version or 0), " ".join(str(o.description or "").split())))
+        readable = sum(1 for r in rows if r[1] in SUPPORTED_CLASSES)
+        return {"objects": len(rows), "readable": readable, "_objects": rows}
+
+    def store_objects(self, conn, m, job, result):
+        """Replace the meter's object list; compare it with the meter's model."""
+        rows = result["_objects"]
+        mid = m["meter_id"]
+        conn.execute("DELETE FROM meter_objects WHERE meter_id = %s", (mid,))
+        with conn.cursor() as cur:
+            cur.executemany("""INSERT INTO meter_objects (meter_id, obis, class_id, version, description)
+                               VALUES (%s, %s, %s, %s, %s)""", [(mid, *r) for r in rows])
+        conn.execute("UPDATE meters SET objects_read_at = now() WHERE meter_id = %s", (mid,))
+        model = {r["obis"]: r["class_id"] for r in conn.execute(
+            "SELECT obis, class_id FROM model_objects WHERE model = %s", (m["model"],))}
+        have = {r[0]: r[1] for r in rows}
+        missing = sorted(o for o in model if o not in have)
+        new = sorted(o for o, c in have.items() if o not in model and c in SUPPORTED_CLASSES)
+        changed = sorted(o for o in model if o in have and have[o] != model[o])
+        result["model"] = {"missing": len(missing), "new": len(new), "class_differs": len(changed)}
+        if missing or new or changed:
+            parts = [f"{n} {what}" for n, what in ((len(missing), "in the model but not in the meter"),
+                                                  (len(new), "readable in the meter but not in the model"),
+                                                  (len(changed), "with another class")) if n]
+            self.event(conn, mid, "model_mismatch", "warning" if missing or changed else "info",
+                       f"model {m['model']}: " + ", ".join(parts), job["job_id"],
+                       {"missing": missing[:100], "new": new[:100], "class_differs": changed[:100]})
 
     def apply_scaler(self, w, meter_id, obj, co):
         """Give a profile column's register its scaler / unit so the buffer comes back scaled."""
@@ -664,6 +711,8 @@ class Service:
         return {"rows": len(rows), "errors": errors, "_profile": rows}
 
     def store(self, conn, m, job, result):
+        if "_objects" in result:
+            self.store_objects(conn, m, job, result)
         with conn.cursor() as cur:
             if result.get("_readings"):
                 cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)

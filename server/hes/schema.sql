@@ -301,4 +301,19 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '6') ON CONFLICT (key) DO UPDATE SET value = '6';
+-- ---- v7: object list per meter (learn a model from the meter) ----------------
+-- What the meter's association object list (0.0.40.0.0.255) holds, from the last
+-- 'objects' job; replaced as a whole each time. All classes are kept, readable or
+-- not: hes_cli.py learn-model builds a model from the readable ones.
+CREATE TABLE IF NOT EXISTS meter_objects (
+  meter_id    bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  obis        text NOT NULL,
+  class_id    smallint NOT NULL,
+  version     smallint NOT NULL DEFAULT 0,
+  description text NOT NULL DEFAULT '',
+  seen_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (meter_id, obis)
+);
+ALTER TABLE meters ADD COLUMN IF NOT EXISTS objects_read_at timestamptz;
+
+INSERT INTO schema_meta VALUES ('version', '7') ON CONFLICT (key) DO UPDATE SET value = '7';
