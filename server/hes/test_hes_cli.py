@@ -77,7 +77,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_events", "jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 

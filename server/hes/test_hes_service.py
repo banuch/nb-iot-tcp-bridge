@@ -134,7 +134,7 @@ def service(*extra):
     cfg = hes_service.build_parser().parse_args([
         "--db", DB, "--router", f"127.0.0.1:{ROUTER_PORT}", "--broker-status", f"http://127.0.0.1:{STATUS_PORT}",
         "--workers", "4", "--meter-tz", TZ, "--retry-base", "0", "--busy-retry", "5", "--frame-timeout", "5",
-        "--profile-at", "00:00", "--profile-spread", "0.02", "--poll", "0.3", *extra])
+        "--profile-at", "00:00", "--profile-spread", "0.02", "--poll", "0.3", "--drift-warn", "60", *extra])
     return hes_service.Service(cfg)
 
 
@@ -152,7 +152,7 @@ def jobs_of(conn, serial):
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_events", "jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -235,6 +235,31 @@ def main():
               j6 and all(v[0] == "done" for v in j6.values()), j6)
         holder.close()
 
+        # ---- v3: status snapshot, events, provenance
+        st = {r[0]: r[1:] for r in q(conn, """SELECT serial, online, read_status, last_read_at IS NOT NULL,
+                                                     last_error FROM meters""")}
+        ev = q(conn, """SELECT m.serial, e.kind, e.severity, e.job_id IS NOT NULL FROM meter_events e
+                        JOIN meters m USING (meter_id) ORDER BY e.ts""")
+        kinds = lambda s: [e[1] for e in ev if e[0] == s]     # noqa: E731
+        check("status M1: online, read ok, last read set", st["M1"][:3] == (True, "ok", True), st["M1"])
+        check("status M2: association error recorded",
+              st["M2"][1] == "error" and st["M2"][3].startswith("association")
+              and kinds("M2") == ["association_failed"], (st["M2"], kinds("M2")))
+        check("status M3: board offline, never read", st["M3"][:2] == (False, "never"), st["M3"])
+        check("status M4: link errors, one job_failed per job after max attempts",
+              st["M4"][1] == "error" and kinds("M4").count("job_failed") == 2
+              and kinds("M4").count("link_error") == 5, kinds("M4"))
+        check("status M5: busy is an info event, not an error",
+              st["M5"][1] == "never" and kinds("M5") == ["busy"]
+              and all(e[2] == "info" for e in ev if e[0] == "M5"), (st["M5"], kinds("M5")))
+        check("clock drift -90 s over --drift-warn 60: one warning event",
+              kinds("M1") == ["clock_drift"] and kinds("M6") == ["clock_drift"], (kinds("M1"), kinds("M6")))
+        pv = q(conn, """SELECT j.source, j.requested_by, j.batch_id FROM jobs j JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1'""")
+        check("scheduled jobs: source schedule, one batch per pass",
+              all(p[0] == "schedule" and p[1] == "scheduler" and p[2] for p in pv)
+              and len({p[2] for p in pv}) == 1, pv)
+
         # ---- gap-fill: a second profile read adds nothing
         code, out = cli("enqueue", "M1", "profile")
         service("--once").run_once()
@@ -242,6 +267,12 @@ def main():
         n = q(conn, "SELECT count(*) FROM load_profile l JOIN meters m USING (meter_id) WHERE m.serial = 'M1'")[0][0]
         check("gap-fill: second profile read done, no duplicate rows",
               code == 0 and j1["profile"][0] == "done" and j1["profile"][5]["rows"] == 0 and n == 3, (out, j1, n))
+        pv = q(conn, """SELECT j.source, j.requested_by FROM jobs j JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND j.kind = 'profile' ORDER BY j.job_id DESC LIMIT 1""")
+        check("cli enqueue: source cli, requested_by the OS user", pv and pv[0][0] == "cli" and pv[0][1], pv)
+        n = q(conn, """SELECT count(*) FROM meter_events e JOIN meters m USING (meter_id)
+                       WHERE m.serial = 'M1' AND e.kind = 'clock_drift'""")[0][0]
+        check("clock drift: no second event within a day", n == 1, n)
 
         # ---- exclusive claim: 8 workers race for one meter with two due jobs
         cli("enqueue", "M1", "instant")
@@ -266,19 +297,49 @@ def main():
         conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE status = 'running'")
 
         # ---- running service: board comes online -> its waiting jobs run first
-        svc = service()
+        svc = service("--link-events")
         th = threading.Thread(target=svc.run, daemon=True)
         th.start()
         time.sleep(1.5)
-        boards.append(Board("DEV3"))
+        dev3 = Board("DEV3")
+        boards.append(dev3)
         end = time.monotonic() + 20
         while time.monotonic() < end and not all(v[0] == "done" for v in jobs_of(conn, "M3").values()):
             time.sleep(0.3)
         j3 = jobs_of(conn, "M3")
         check("device online event: M3 jobs moved up and done",
               all(v[0] == "done" and v[3] == 1 for v in j3.values()), j3)
+        st = q(conn, "SELECT online, read_status, last_seen_at IS NOT NULL FROM meters WHERE serial = 'M3'")[0]
+        check("M3 status: online, read ok, seen", st == (True, "ok", True), st)
+        dev3.close()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and q(conn, "SELECT online FROM meters WHERE serial = 'M3'")[0][0]:
+            time.sleep(0.2)
+        st = q(conn, "SELECT online FROM meters WHERE serial = 'M3'")[0][0]
+        lk = [r[0] for r in q(conn, """SELECT e.kind FROM meter_events e JOIN meters m USING (meter_id)
+                                       WHERE m.serial = 'M3' AND e.kind IN ('online', 'offline') ORDER BY e.ts""")]
+        check("board offline: M3 marked offline, --link-events logged online + offline",
+              st is False and lk == ["online", "offline"], (st, lk))
         svc.stop.set()
         th.join(15)
+
+        # ---- retention
+        mid = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M1'")[0][0]
+        conn.execute("""INSERT INTO jobs (meter_id, kind, status, finished_at)
+                        VALUES (%s, 'clock', 'done', now() - interval '40 days')""", (mid,))
+        conn.execute("""INSERT INTO meter_events (ts, meter_id, kind, message)
+                        VALUES (now() - interval '200 days', %s, 'busy', 'old')""", (mid,))
+        before_jobs = q(conn, "SELECT count(*) FROM jobs")[0][0]
+        before_ev = q(conn, "SELECT count(*) FROM meter_events")[0][0]
+        pj, pe = service().prune(conn)
+        check("retention: old job and old event deleted, recent kept",
+              (pj, pe) == (1, 1) and q(conn, "SELECT count(*) FROM jobs")[0][0] == before_jobs - 1
+              and q(conn, "SELECT count(*) FROM meter_events")[0][0] == before_ev - 1, (pj, pe))
+        code, out = cli("status", "--problems")
+        check("cli status --problems: M2 listed, M1 not",
+              code == 0 and "M2" in out and "association" in out and "\nM1 " not in out, out)
+        code, out = cli("events", "M2")
+        check("cli events: M2 association_failed", code == 0 and "association_failed" in out and "(1 rows)" in out, out)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
