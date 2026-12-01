@@ -108,6 +108,10 @@ class Board:
             pass
 
     def close(self):
+        # shutdown first: close() alone keeps the connection open while the
+        # serving thread's makefile() reader still holds the socket
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             self.sock.close()
 
