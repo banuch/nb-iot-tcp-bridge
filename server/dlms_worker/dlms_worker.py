@@ -63,6 +63,7 @@ class DlmsWorker:
         self.pending = bytearray()      # bytes received but not yet handed to Gurux
         self.got_reply = False          # no frame from the meter yet in this session
         self.wait = args.timeout        # current per-frame wait, for error messages
+        self.trace_sink = None          # optional callable(tag, bytes) seeing every frame (HES trace)
 
     # ---------------------------------------------------------------- transport
     def connect(self):
@@ -105,6 +106,8 @@ class DlmsWorker:
                 self.sock = None
 
     def trace(self, tag, data):
+        if self.trace_sink is not None:
+            self.trace_sink(tag, bytes(data))
         if self.args.trace:
             print(f"  {tag} {bytes(data).hex(' ')}", file=sys.stderr)
 
