@@ -13,6 +13,8 @@
     "objects": "python dlms_worker/dlms_worker.py --port 4059 --password Hello",
     "test:worker": "python dlms_worker/test_worker.py",
     "read": "python dlms_worker/obis_reader.py --port 4059 --password Hello --list dlms_worker/obis_list.json",
-    "test:reader": "python dlms_worker/test_obis_reader.py"
+    "test:reader": "python dlms_worker/test_obis_reader.py",
+    "test:hes": "python hes/test_hes_cli.py",
+    "hes": "python hes/hes_cli.py"
   }
 }

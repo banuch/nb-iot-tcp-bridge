@@ -23,7 +23,7 @@ const UA = Buffer.from('7EA020410373 3E9D818014050200800602008007040000000108040
 
 const broker = spawn(process.execPath, [path.join(__dirname, '..', 'bridge_broker.js'), cfgPath], {
   env: { ...process.env, DEVICE_PORT: DEV_PORT, DEVICE_HOST: '127.0.0.1', ROUTER_PORT, STATUS_PORT,
-    CLIENT_IDLE_MS: IDLE_MS, LOG_FRAMES: '0' },
+    CLIENT_IDLE_MS: IDLE_MS, LOG_FRAMES: '0', RELOAD_POLL_MS: 200 },
   stdio: ['ignore', 'pipe', 'inherit'] });
 let brokerLog = '';
 broker.stdout.on('data', (d) => { brokerLog += d; });
@@ -200,7 +200,32 @@ function eventStream() {
   await sleep(300);
   check('router: device without localPort is reachable', r3.status === 'ok' && r3.data().equals(UA));
   r3.sock.destroy();
-  dev2.sock.destroy();
+  await sleep(200);
+
+  // ---- devices.json reload: add DEV3, remove DEV2 (connected), move DEV1's legacy port
+  const portOpen = (port) => new Promise((resolve) => {
+    const c = net.connect(port, '127.0.0.1');
+    c.on('connect', () => { c.destroy(); resolve(true); });
+    c.on('error', () => resolve(false));
+  });
+  const NEW_CLI_PORT = CLI_PORT + 1;
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    DEV1: { secret: 's3cret', localPort: NEW_CLI_PORT },
+    DEV3: { secret: 'third-secret' },
+  }));
+  await sleep(1200);
+  check('reload: removed device is disconnected', dev2.sock.destroyed || await waitClose(dev2.sock, 1000));
+  check('reload: removed device -> router "unknown"', (await routerOpen('DEV2')).reason === 'unknown');
+  const dev3 = await fakeDevice('DEV3', 'third-secret', UA);
+  check('reload: added device can log in', dev3.status === 'ok');
+  check('reload: legacy port moved (old closed, new open)', !(await portOpen(CLI_PORT)) && await portOpen(NEW_CLI_PORT));
+
+  fs.writeFileSync(cfgPath, '{ broken json');
+  await sleep(1000);
+  const r4 = await routerOpen('DEV3');
+  check('reload: bad file keeps the old config', r4.status === 'ok');
+  r4.sock.destroy();
+  dev3.sock.destroy();
   await sleep(300);
 
   // ---- events
@@ -211,6 +236,12 @@ function eventStream() {
     has('session_open:DEV1') && has('session_close:DEV1') && has('device_online:DEV2'));
   const close = ev.events.find((e) => e.type === 'session_close' && e.via === 'router' && e.up > 0);
   check('/events: session_close carries byte counts', !!close && close.up === SNRM.length && close.down === UA.length);
+  const rl = ev.events.find((e) => e.type === 'config_reload');
+  check('/events: config_reload lists added / removed / changed',
+    !!rl && rl.added.includes('DEV3') && rl.removed.includes('DEV2') && rl.changed.includes('DEV1'));
+  check('/events: config_error on bad file', ev.events.some((e) => e.type === 'config_error'));
+  check('/events: removed device reported offline with reason',
+    ev.events.some((e) => e.type === 'device_offline' && e.deviceId === 'DEV2' && e.reason === 'removed'));
   ev.close();
 
   broker.kill();
