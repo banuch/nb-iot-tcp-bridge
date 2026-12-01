@@ -31,12 +31,18 @@
 //    GET /devices  -> [{deviceId, online, since, peer, lastSeen, session}, ...]
 //    GET /events   -> newline-delimited JSON stream of events:
 //                     device_online, device_offline, device_rejected,
-//                     session_open, session_close
+//                     session_open, session_close, config_reload, config_error
+//
+//  devices.json is reloaded when it changes (or on SIGHUP): new devices are
+//  added, removed ones disconnected, legacy ports opened / closed. A bad file
+//  is logged and the old configuration kept. `hes/hes_cli.py export-devices`
+//  writes it from the HES database.
 //
 //  Usage:  node bridge_broker.js [devices.json]
 //  Env:    DEVICE_PORT=5000  DEVICE_HOST=::  CLIENT_HOST=127.0.0.1
 //          ROUTER_PORT=4100  STATUS_PORT=4101  (0 disables either)
 //          CLIENT_IDLE_MS=300000  LOG_FRAMES=1 (0 = no per-frame hex log)
+//          RELOAD_POLL_MS=2000 (0 = reload on SIGHUP only)
 // =============================================================================
 'use strict';
 const net = require('net');
@@ -56,18 +62,35 @@ const HELLO_TIMEOUT_MS = 30000;   // NB-IoT is slow; challenge -> hello can take
 const OPEN_TIMEOUT_MS = 10000;    // router client must send OPEN promptly (it is local)
 const devicesFile = process.argv[2] || __dirname + '/devices.json';
 
-// devices.json: { "<deviceId>": { "secret": "...", "localPort": 4059 }, ... }  (localPort optional)
-const devices = JSON.parse(fs.readFileSync(devicesFile, 'utf8'));
-
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const hex = (b, max = 64) => b.subarray(0, max).toString('hex').replace(/(..)/g, '$1 ').trim() + (b.length > max ? ' ...' : '');
+const has = (o, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(o, k);
+
+// devices.json: { "<deviceId>": { "secret": "...", "localPort": 4059 }, ... }  (localPort optional)
+// Written by hand or by `hes_cli.py export-devices`. Reloaded when the file
+// changes (polled every RELOAD_POLL_MS) or on SIGHUP; a bad file is logged
+// and the previous configuration is kept.
+function loadDevices() {
+  const data = JSON.parse(fs.readFileSync(devicesFile, 'utf8'));
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not an object');
+  const ports = new Set();
+  for (const [id, cfg] of Object.entries(data)) {
+    if (!cfg || typeof cfg.secret !== 'string' || !cfg.secret) throw new Error(`${id}: missing secret`);
+    if (cfg.localPort !== undefined && cfg.localPort !== null) {
+      if (!Number.isInteger(cfg.localPort) || cfg.localPort < 1 || cfg.localPort > 65535) throw new Error(`${id}: bad localPort`);
+      if (ports.has(cfg.localPort)) throw new Error(`${id}: localPort ${cfg.localPort} used twice`);
+      ports.add(cfg.localPort);
+    }
+  }
+  return data;
+}
+let devices = loadDevices();
 
 // deviceId -> { dev, peer, since, lastSeen, client, session }
 //   session = { via: 'router'|'legacy', peer, since, up, down } while a client is attached
 const links = {};
-for (const id of Object.keys(devices)) {
-  links[id] = { dev: null, peer: null, since: null, lastSeen: null, client: null, session: null };
-}
+const newLink = () => ({ dev: null, peer: null, since: null, lastSeen: null, client: null, session: null });
+for (const id of Object.keys(devices)) links[id] = newLink();
 
 // ---------------- Events ----------------------------------------------------
 const listeners = new Set();
@@ -104,7 +127,7 @@ net.createServer((sock) => {
     clearTimeout(helloTimer);
     let msg;
     try { msg = JSON.parse(line); } catch { msg = {}; }
-    const cfg = Object.prototype.hasOwnProperty.call(devices, msg.deviceId) ? devices[msg.deviceId] : null;
+    const cfg = has(devices, msg.deviceId) ? devices[msg.deviceId] : null;
     const want = cfg && crypto.createHmac('sha256', cfg.secret).update(`${msg.deviceId}|${nonce}`).digest('hex');
     if (msg.type !== 'BRIDGE_HELLO' || !cfg || !safeEqualHex(msg.signature, want)) {
       log(`device ${peer} rejected (id=${msg.deviceId})`);
@@ -139,21 +162,24 @@ net.createServer((sock) => {
   sock.on('data', onHandshake);
   sock.on('close', () => {
     clearTimeout(helloTimer);
-    if (id && links[id].dev === sock) {
-      const link = links[id];
-      link.dev = null;
-      link.peer = link.since = null;
-      log(`device ${id} offline`);
-      emit('device_offline', { deviceId: id, peer });
-      dropClient(id, 'device offline');
-    }
+    if (id && has(links, id) && links[id].dev === sock) deviceGone(id, 'offline');
   });
   sock.on('error', (e) => log(`device ${id || peer} error ${e.message}`));
 }).listen(DEVICE_PORT, DEVICE_HOST, () => log(`devices: listening on [${DEVICE_HOST}]:${DEVICE_PORT}`));
 
+function deviceGone(id, reason) {
+  const link = links[id];
+  const peer = link.peer;
+  link.dev = null;
+  link.peer = link.since = null;
+  log(`device ${id} ${reason}`);
+  emit('device_offline', { deviceId: id, peer, reason });
+  dropClient(id, `device ${reason}`);
+}
+
 // ---------------- Client sessions -------------------------------------------
 function dropClient(id, reason) {
-  const c = links[id].client;
+  const c = has(links, id) && links[id].client;
   if (c) { log(`${id}: closing client (${reason})`); c.destroy(); }
 }
 
@@ -208,7 +234,7 @@ if (ROUTER_PORT > 0) net.createServer((c) => {
     try { msg = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch { msg = {}; }
     const id = msg && msg.deviceId;
     if (!msg || msg.type !== 'OPEN' || typeof id !== 'string') return routerReply(c, 'error', 'bad_request');
-    if (!Object.prototype.hasOwnProperty.call(links, id)) return routerReply(c, 'error', 'unknown');
+    if (!has(links, id)) return routerReply(c, 'error', 'unknown');
     const link = links[id];
     if (!link.dev) { log(`${id}: router client refused - device offline`); return routerReply(c, 'error', 'offline'); }
     if (link.client) { log(`${id}: router client refused - busy (${link.session.via})`); return routerReply(c, 'error', 'busy'); }
@@ -218,13 +244,14 @@ if (ROUTER_PORT > 0) net.createServer((c) => {
   c.on('data', onOpen);
 }).listen(ROUTER_PORT, CLIENT_HOST, () => log(`router: DLMS clients on ${CLIENT_HOST}:${ROUTER_PORT}`));
 
-// Legacy: one port per device that has "localPort"
-for (const [id, cfg] of Object.entries(devices)) {
-  if (!cfg.localPort) continue;
-  net.createServer((c) => {
-    const link = links[id];
+// Legacy: one port per device that has "localPort".  deviceId -> { port, server }
+const legacy = {};
+
+function openLegacy(id, port) {
+  const server = net.createServer((c) => {
     c.on('error', () => {});
-    if (!link.dev) { log(`${id}: client refused - device offline`); c.end(); return; }
+    const link = has(links, id) && links[id];
+    if (!link || !link.dev) { log(`${id}: client refused - device offline`); c.end(); return; }
     if (link.client) {
       if (link.session.via !== 'legacy') { log(`${id}: legacy client refused - busy (${link.session.via})`); c.end(); return; }
       // Newest legacy client wins: a dead/half-closed old one must not block the meter.
@@ -232,8 +259,67 @@ for (const [id, cfg] of Object.entries(devices)) {
       link.client.destroy();
     }
     attachClient(id, c, 'legacy');
-  }).listen(cfg.localPort, CLIENT_HOST, () => log(`${id}: legacy DLMS clients on ${CLIENT_HOST}:${cfg.localPort}`));
+  });
+  server.on('error', (e) => log(`${id}: legacy port ${port} error ${e.message}`));
+  server.listen(port, CLIENT_HOST, () => log(`${id}: legacy DLMS clients on ${CLIENT_HOST}:${port}`));
+  legacy[id] = { port, server };
 }
+
+function closeLegacy(id) {
+  const l = legacy[id];
+  if (!l) return;
+  l.server.close();
+  delete legacy[id];
+  log(`${id}: legacy port ${l.port} closed`);
+}
+
+// Bring links and legacy ports in line with `devices`. Removed devices are
+// disconnected; a changed secret applies from the device's next connect.
+function applyDevices(next) {
+  const added = [], removed = [], changed = [];
+  for (const id of Object.keys(links)) {
+    if (has(next, id)) continue;
+    removed.push(id);
+    if (links[id].dev) { const s = links[id].dev; deviceGone(id, 'removed'); s.destroy(); }
+    closeLegacy(id);
+    delete links[id];
+  }
+  for (const [id, cfg] of Object.entries(next)) {
+    if (!has(links, id)) { links[id] = newLink(); added.push(id); }
+    else if (devices[id].secret !== cfg.secret || (devices[id].localPort || null) !== (cfg.localPort || null)) changed.push(id);
+  }
+  devices = next;
+  // close changed ports first so a port can move from one device to another
+  for (const id of Object.keys(legacy)) {
+    if (legacy[id].port !== (devices[id] && devices[id].localPort)) closeLegacy(id);
+  }
+  for (const [id, cfg] of Object.entries(devices)) {
+    if (cfg.localPort && !legacy[id]) openLegacy(id, cfg.localPort);
+  }
+  return { added, removed, changed };
+}
+
+applyDevices(devices);
+
+function reload(why) {
+  let next;
+  try { next = loadDevices(); } catch (e) {
+    log(`reload (${why}) failed, keeping old config: ${e.message}`);
+    emit('config_error', { error: e.message });
+    return;
+  }
+  const r = applyDevices(next);
+  log(`reload (${why}): ${Object.keys(devices).length} devices, +${r.added.length} -${r.removed.length} ~${r.changed.length}`);
+  emit('config_reload', { devices: Object.keys(devices).length, ...r });
+}
+
+const RELOAD_POLL_MS = parseInt(env('RELOAD_POLL_MS', '2000'), 10);
+if (RELOAD_POLL_MS > 0) {
+  fs.watchFile(devicesFile, { interval: RELOAD_POLL_MS }, (cur, prev) => {
+    if (cur.mtimeMs !== prev.mtimeMs || cur.size !== prev.size) reload('file changed');
+  });
+}
+process.on('SIGHUP', () => reload('SIGHUP'));
 
 // ---------------- Status HTTP -----------------------------------------------
 function deviceStatus(id) {

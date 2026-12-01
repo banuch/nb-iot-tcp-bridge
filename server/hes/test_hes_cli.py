@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Tests for hes_cli.py.
+
+  python hes/test_hes_cli.py
+
+Pure checks always run. Database checks run only when HES_TEST_DB points to
+an EMPTY scratch PostgreSQL database (its tables are dropped first), e.g.
+  HES_TEST_DB=postgresql://postgres:test@127.0.0.1:5432/hes_test
+"""
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hes_cli  # noqa: E402
+
+results = []
+
+
+def check(name, ok):
+    results.append(bool(ok))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+
+
+def raises(fn, *args):
+    try:
+        fn(*args)
+    except hes_cli.UsageError:
+        return True
+    return False
+
+
+def run(*argv):
+    """Run the CLI, return (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = hes_cli.main(["--db", DB, *argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXAMPLE = os.path.join(HERE, "..", "dlms_worker", "obis_list.example.json")
+
+# ---------------- pure ------------------------------------------------------
+with open(EXAMPLE, encoding="utf-8") as f:
+    objs = hes_cli.parse_obis_list(json.load(f))
+groups = {o[0]: o[3] for o in objs}
+check("example OBIS list parses", len(objs) == 15)
+check("read groups by class (register/clock/profile)",
+      groups["1.0.32.7.0.255"] == "instant" and groups["0.0.1.0.0.255"] == "clock"
+      and groups["1.0.99.1.0.255"] == "profile")
+check("disabled entries kept as disabled", [o[4] for o in objs if o[0] == "1.0.99.1.0.255"] == [False])
+check("bad OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0"}]))
+check("OBIS part > 255 rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0.256"}]))
+check("duplicate OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.1.8.0.255"}] * 2))
+check("unsupported class rejected", raises(hes_cli.parse_obis_list, [{"obis": "0.0.40.0.0.255", "class": 15}]))
+check("bad device ID rejected", raises(hes_cli.check_device_id, "bad id!"))
+check("short secret rejected", raises(hes_cli.check_secret, "short"))
+check("devices.json shape (localPort only when set)",
+      hes_cli.devices_json([("A", "secret-a1", 4059), ("B", "secret-b1", None)])
+      == {"A": {"secret": "secret-a1", "localPort": 4059}, "B": {"secret": "secret-b1"}})
+
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "devices.json")
+    hes_cli.write_atomic(p, '{"x": 1}\n')
+    hes_cli.write_atomic(p, '{"x": 2}\n')
+    with open(p, encoding="utf-8") as f:
+        check("atomic write replaces file, no temp left", f.read() == '{"x": 2}\n' and os.listdir(d) == ["devices.json"])
+
+# ---------------- database --------------------------------------------------
+DB = os.environ.get("HES_TEST_DB")
+if not DB:
+    print("SKIP  database tests (set HES_TEST_DB to an empty scratch database)")
+else:
+    import psycopg
+    with psycopg.connect(DB, autocommit=True) as c:
+        for t in ("jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+                  "meter_models", "devices", "schema_meta"):
+            c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
+
+    code, out, _ = run("init-db")
+    check("init-db creates schema", code == 0 and "schema ready" in out)
+    check("init-db is idempotent", run("init-db")[0] == 0)
+
+    code, out, _ = run("add-device", "DEV1")
+    secret = out.split("secret: ")[1].split()[0] if "secret: " in out else ""
+    check("add-device generates a 32-hex secret", code == 0 and len(secret) == 32)
+    check("add-device with secret and legacy port", run("add-device", "DEV2", "--secret", "devtwo-secret",
+                                                        "--local-port", "4060")[0] == 0)
+    check("duplicate device fails cleanly", run("add-device", "DEV1")[0] == 1)
+    check("duplicate legacy port fails cleanly",
+          run("add-device", "DEV3", "--secret", "devthree-secret", "--local-port", "4060")[0] == 1)
+
+    check("add-model from obis_list.json", run("add-model", "AVON-3P", "--list", EXAMPLE,
+                                               "--manufacturer", "Avon")[0] == 0)
+    check("add-model again without --replace fails", run("add-model", "AVON-3P", "--list", EXAMPLE)[0] == 2)
+    check("add-model --replace", run("add-model", "AVON-3P", "--list", EXAMPLE, "--replace")[0] == 0)
+
+    check("add-meter on DEV1", run("add-meter", "9120944", "--model", "AVON-3P", "--device", "DEV1",
+                                   "--password", "Hello")[0] == 0)
+    check("second meter on the same board fails", run("add-meter", "9120945", "--model", "AVON-3P",
+                                                      "--device", "DEV1")[0] == 1)
+    check("meter with unknown model fails", run("add-meter", "9120946", "--model", "NOPE")[0] == 1)
+    check("set-meter moves meter to DEV2", run("set-meter", "9120944", "--device", "DEV2")[0] == 0)
+
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "devices.json")
+        check("set-device --disable", run("set-device", "DEV1", "--disable")[0] == 0)
+        run("export-devices", "--out", p)
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+        check("export-devices: enabled boards only, with legacy port",
+              data == {"DEV2": {"secret": "devtwo-secret", "localPort": 4060}})
+
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"DEV9": {"secret": "devnine-secret", "localPort": 4070}}, f)
+        check("import-devices", run("import-devices", p)[0] == 0)
+
+    code, out, _ = run("list", "devices")
+    check("list devices shows boards and meter", code == 0 and "DEV9" in out and "9120944" in out and "(4 rows)" in out)
+    code, out, _ = run("list", "objects", "--model", "AVON-3P")
+    check("list objects", code == 0 and "1.0.99.1.0.255" in out and "(15 rows)" in out)
+    code, out, _ = run("list", "models")
+    check("list models counts objects and meters", code == 0 and "AVON-3P" in out)
+
+    with psycopg.connect(DB) as c:
+        mid = c.execute("SELECT meter_id FROM meters WHERE serial = '9120944'").fetchone()[0]
+        c.execute("INSERT INTO jobs (meter_id, kind) VALUES (%s, 'instant')", (mid,))
+        try:
+            with c.transaction():
+                c.execute("INSERT INTO jobs (meter_id, kind) VALUES (%s, 'instant')", (mid,))
+            dup = False
+        except psycopg.errors.UniqueViolation:
+            dup = True
+        check("jobs: one open job per meter and kind", dup)
+        c.execute("INSERT INTO readings (ts, meter_id, obis, value, unit) VALUES (now(), %s, '1.0.1.8.0.255', 23640810, 'Wh')",
+                  (mid,))
+        c.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
+                     VALUES ('2026-11-30 00:15+05:30', %s, '1.0.99.1.0.255', '{"1.0.1.29.0.255": 120}', '{"1.0.1.29.0.255": "Wh"}')""",
+                  (mid,))
+        check("readings and load_profile accept rows", True)
+
+ok = all(results)
+print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
+sys.exit(0 if ok else 1)
