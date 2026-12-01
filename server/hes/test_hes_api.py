@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -131,7 +131,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata")
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 7", r.status_code == 200 and r.json() == {"ok": True, "schema": 7}, r.text)
+    check("health: no token needed, schema 8", r.status_code == 200 and r.json() == {"ok": True, "schema": 8}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -223,7 +223,8 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.get("/models", headers=H(VIEW))
     mm = r.json()["items"]
     check("models with object and meter counts",
-          r.status_code == 200 and mm[0]["model"] == "M" and mm[0]["objects"] == 3 and mm[0]["meters"] == 2, r.text)
+          r.status_code == 200 and mm[0]["model"] == "M" and mm[0]["objects"] == 3 and mm[0]["meters"] == 2
+          and "instant_profile" in mm[0] and mm[0]["instant_profile"] is None, r.text)
     r = client.get("/models/M/objects", headers=H(VIEW))
     check("model objects in list order", [o["obis"] for o in r.json()["items"]]
           == ["1.0.1.8.0.255", "1.0.32.7.0.255", "0.0.1.0.0.255"], r.text)

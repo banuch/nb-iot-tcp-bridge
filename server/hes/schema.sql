@@ -316,4 +316,32 @@ CREATE TABLE IF NOT EXISTS meter_objects (
 );
 ALTER TABLE meters ADD COLUMN IF NOT EXISTS objects_read_at timestamptz;
 
-INSERT INTO schema_meta VALUES ('version', '7') ON CONFLICT (key) DO UPDATE SET value = '7';
+-- ---- v8: instant values through the instantaneous profile ----------------------
+-- With instant_profile set, an instant job reads that profile (IS 15959: 1.0.94.91.0.255)
+-- in one go instead of each register; scaler_profile (1.0.94.91.3.255) gives the
+-- scalers and units of all its columns in one read.
+ALTER TABLE meter_models ADD COLUMN IF NOT EXISTS instant_profile text
+  CHECK (instant_profile ~ '^[0-9]{1,3}(\.[0-9]{1,3}){5}$');
+ALTER TABLE meter_models ADD COLUMN IF NOT EXISTS scaler_profile text
+  CHECK (scaler_profile ~ '^[0-9]{1,3}(\.[0-9]{1,3}){5}$');
+
+-- Per-meter caches of what rarely changes, so a read skips those round trips. Per meter,
+-- not per model: firmware can differ. Re-read after --layout-max-age-days and dropped by
+-- an objects job or hes_cli.py forget-layout.
+CREATE TABLE IF NOT EXISTS meter_profile_columns (
+  meter_id     bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  profile_obis text NOT NULL,
+  columns      jsonb NOT NULL,           -- [{"obis": ..., "class_id": 3, "attr": 2}, ...]
+  read_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (meter_id, profile_obis)
+);
+CREATE TABLE IF NOT EXISTS meter_scalers (
+  meter_id bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  obis     text NOT NULL,
+  scaler   double precision NOT NULL,    -- multiplier, e.g. 0.01 for scaler -2
+  unit     smallint NOT NULL,            -- DLMS unit enumeration (255 = none)
+  read_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (meter_id, obis)
+);
+
+INSERT INTO schema_meta VALUES ('version', '8') ON CONFLICT (key) DO UPDATE SET value = '8';

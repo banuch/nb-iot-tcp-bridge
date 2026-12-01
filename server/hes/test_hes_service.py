@@ -39,7 +39,7 @@ if not DB:
 import psycopg  # noqa: E402
 from gurux_dlms import GXDateTime  # noqa: E402
 from gurux_dlms.enums import Unit  # noqa: E402
-from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSRegister  # noqa: E402
+from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXDLMSRegister  # noqa: E402
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
@@ -47,6 +47,7 @@ from test_obis_reader import FakeProfile  # noqa: E402
 from test_worker import FakeMeter, serve_conn  # noqa: E402
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
+INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
 TZ = "Asia/Kolkata"
 SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 7)}
 results = []
@@ -76,7 +77,24 @@ def make_meter():
     for i in range(3):
         pg.buffer.append([GXDateTime(P0 + timedelta(minutes=15 * i)), 2300 + i])
     pg.entriesInUse = len(pg.buffer)
-    meter = FakeMeter(extra=[volt, pg])
+    # instantaneous profile (one row of current values) + its scaler profile. The scaler
+    # profile says x10 for energy while the register itself says x100: the stored value
+    # shows which one was used.
+    energy = GXDLMSRegister("1.0.1.8.0.255")
+    energy.scaler, energy.unit, energy.value = 100, Unit.ACTIVE_ENERGY, 2364
+    fails = GXDLMSData("0.0.96.7.0.255")
+    fails.value = 43
+    inst = FakeProfile(INST_PROFILE)
+    for obj in (clock, volt, energy, fails):
+        inst.captureObjects.append((obj, GXDLMSCaptureObject(2, 0)))
+    inst.buffer.append([GXDateTime(NOW_LOCAL), 2305, 2364, 43])
+    inst.entriesInUse, inst.profileEntries = 1, 1
+    scal = FakeProfile(SCALER_PROFILE)
+    for obj in (volt, energy):
+        scal.captureObjects.append((obj, GXDLMSCaptureObject(3, 0)))
+    scal.buffer.append([[-1, 35], [1, 30]])
+    scal.entriesInUse, scal.profileEntries = 1, 1
+    meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal])
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
             it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
@@ -106,6 +124,10 @@ class Board:
                 serve_conn(self.sock, False, make_meter, first_delay=self.first_delay)
         except OSError:
             pass
+        except Exception:                   # a fake meter that dies silently looks like a dead link
+            import traceback
+            print(f"--- fake meter {self.device_id} crashed ---", file=sys.stderr)
+            traceback.print_exc()
 
     def close(self):
         # shutdown first: close() alone keeps the connection open while the
@@ -155,8 +177,9 @@ def jobs_of(conn, serial):
 
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
+    logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -181,11 +204,14 @@ def main():
         pw = "wrong" if i == 2 else "Hello"
         assert cli("add-meter", f"M{i}", "--model", "FAKE", "--device", f"DEV{i}", "--password", pw)[0] == 0
 
+    # The broker log goes to a file: a pipe nobody reads until the end fills up and
+    # blocks the broker mid-test.
+    broker_log = open(os.path.join(tmp, "broker.log"), "w+", encoding="utf-8")
     broker = subprocess.Popen(
         ["node", os.path.join(SERVER, "bridge_broker.js"), devices_json],
         env={**os.environ, "DEVICE_PORT": str(DEV_PORT), "DEVICE_HOST": "127.0.0.1", "ROUTER_PORT": str(ROUTER_PORT),
              "STATUS_PORT": str(STATUS_PORT), "LOG_FRAMES": "0", "RELOAD_POLL_MS": "0"},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        stdout=broker_log, stderr=subprocess.STDOUT, text=True)
     boards = []
     try:
         time.sleep(0.8)
@@ -472,17 +498,17 @@ def main():
                         WHERE m.serial = 'M1' AND j.kind = 'objects'""")
         mo = {r[0]: r[1:] for r in q(conn, """SELECT o.obis, o.class_id, o.description FROM meter_objects o
                                              JOIN meters m USING (meter_id) WHERE m.serial = 'M1'""")}
-        check("objects job: done, every object of the meter stored (35)",
-              jo and jo[0][0] == "done" and len(mo) == 35 and jo[0][1]["objects"] == 35
-              and jo[0][1]["readable"] == 34, (jo, len(mo)))
+        check("objects job: done, every object of the meter stored (39)",
+              jo and jo[0][0] == "done" and len(mo) == 39 and jo[0][1]["objects"] == 39
+              and jo[0][1]["readable"] == 38, (jo, len(mo)))
         check("objects job: classes and descriptions stored",
               mo.get("1.0.94.91.0.255", (0,))[0] == 7 and mo.get("0.0.40.0.0.255", (0,))[0] == 15
               and mo["0.0.1.0.0.255"][1] != "", mo.get("0.0.1.0.0.255"))
         ev = q(conn, """SELECT e.severity, e.data FROM meter_events e JOIN meters m USING (meter_id)
                         WHERE m.serial = 'M1' AND e.kind = 'model_mismatch'""")
-        check("objects job: model_mismatch event lists the 29 registers not in the model (info)",
-              len(ev) == 1 and ev[0][0] == "info" and len(ev[0][1]["new"]) == 29 and ev[0][1]["missing"] == []
-              and jo[0][1]["model"] == {"missing": 0, "new": 29, "class_differs": 0}, ev)
+        check("objects job: model_mismatch event lists the 33 objects not in the model (info)",
+              len(ev) == 1 and ev[0][0] == "info" and len(ev[0][1]["new"]) == 33 and ev[0][1]["missing"] == []
+              and jo[0][1]["model"] == {"missing": 0, "new": 33, "class_differs": 0}, ev)
         check("objects job: objects_read_at set",
               q(conn, "SELECT objects_read_at IS NOT NULL FROM meters WHERE serial = 'M1'")[0][0])
         conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group)
@@ -493,11 +519,80 @@ def main():
                         WHERE m.serial = 'M1' AND e.kind = 'model_mismatch' ORDER BY e.ts""")
         n = q(conn, "SELECT count(*) FROM meter_objects o JOIN meters m USING (meter_id) WHERE m.serial = 'M1'")[0][0]
         check("second objects read replaces the list; object missing from the meter is a warning",
-              n == 35 and len(ev) == 2 and ev[1][0] == "warning" and ev[1][1]["missing"] == ["1.0.72.7.0.255"], ev)
+              n == 39 and len(ev) == 2 and ev[1][0] == "warning" and ev[1][1]["missing"] == ["1.0.72.7.0.255"], ev)
         conn.execute("DELETE FROM model_objects WHERE model = 'FAKE' AND obis = '1.0.72.7.0.255'")
         code, out = cli("learn-model", "FAKE-L", "--from-meter", "M1")
-        check("learn-model from a real object list: 34 readable, registers + clock + serial on",
-              code == 0 and "34 objects, 33 enabled" in out, out)
+        check("learn-model from a real object list: 38 readable, registers + clock + serial on",
+              code == 0 and "38 objects, 34 enabled" in out, out)
+
+        # ---- instant values through the instantaneous profile
+        assert cli("set-model", "FAKE", "--instant-profile", INST_PROFILE, "--scaler-profile", SCALER_PROFILE)[0] == 0
+        assert cli("trace", "M1", "--hours", "1")[0] == 0
+        inst_jobs = lambda: q(conn, """SELECT j.job_id, j.status, j.result FROM jobs j JOIN meters m USING (meter_id)
+                                       WHERE m.serial = 'M1' AND j.kind = 'instant' ORDER BY j.job_id""")  # noqa: E731
+        tx_frames = lambda job: q(conn, "SELECT count(*) FROM meter_traces WHERE job_id = %s AND dir = 'tx'",
+                                  job)[0][0]  # noqa: E731
+        latest = lambda: {r[0]: r[1:] for r in q(conn, """SELECT DISTINCT ON (obis) obis, value, value_text, unit
+                                                         FROM readings r JOIN meters m USING (meter_id)
+                                                         WHERE m.serial = 'M1' ORDER BY obis, ts DESC""")}  # noqa: E731
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j = inst_jobs()[-1]
+        rd = latest()
+        check("instant via profile: all columns but the clock, job result says via",
+              j[1] == "done" and j[2]["via"] == INST_PROFILE and j[2]["read"] == 3, j)
+        check("instant via profile: scaled with units, energy from the scaler profile (x10), Data as is",
+              rd["1.0.32.7.0.255"] == (230.5, None, "V") and rd["1.0.1.8.0.255"] == (23640.0, None, "Wh")
+              and rd["0.0.96.7.0.255"] == (43.0, None, None), rd)
+        cols = q(conn, """SELECT profile_obis, jsonb_array_length(columns) FROM meter_profile_columns c
+                          JOIN meters m USING (meter_id) WHERE m.serial = 'M1' ORDER BY 1""")
+        sc = {r[0]: r[1:] for r in q(conn, """SELECT obis, scaler, unit FROM meter_scalers s
+                                             JOIN meters m USING (meter_id) WHERE m.serial = 'M1'""")}
+        check("layout cached in the database: both profiles' columns, register scalers",
+              dict(cols).get(INST_PROFILE) == 4 and dict(cols).get(SCALER_PROFILE) == 2
+              and sc.get("1.0.1.8.0.255") == (10.0, 30) and sc.get("1.0.32.7.0.255") == (0.1, 35), (cols, sc))
+        first_tx = tx_frames(j[0])
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()            # a new service: only the database cache is left
+        j2 = inst_jobs()[-1]
+        # tx frames of the job include the session's closing DISC: 1 read + DISC
+        check("second instant read: one request, columns and scalers from the cache",
+              j2[1] == "done" and j2[2]["read"] == 3 and tx_frames(j2[0]) == 2 and first_tx == 5,
+              (first_tx, tx_frames(j2[0])))
+        conn.execute("""UPDATE meter_profile_columns SET columns = columns - 3
+                        WHERE profile_obis = %s""", (INST_PROFILE,))      # stale cache: a column short
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j3 = inst_jobs()[-1]
+        cols = q(conn, "SELECT jsonb_array_length(columns) FROM meter_profile_columns WHERE profile_obis = %s",
+                 INST_PROFILE)
+        check("stale cached columns: read again, job still done", j3[1] == "done" and j3[2]["read"] == 3
+              and cols == [(4,)], (j3, cols))
+        assert cli("set-model", "FAKE", "--instant-profile", "1.0.94.91.99.255")[0] == 0   # not in the meter
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j4 = inst_jobs()[-1]
+        ev = q(conn, """SELECT e.message FROM meter_events e JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND e.kind = 'instant_profile_failed'""")
+        check("profile refused: registers read instead, instant_profile_failed event",
+              j4[1] == "done" and j4[2].get("via") is None and j4[2]["read"] == 3 and len(ev) == 1, (j4, ev))
+        assert cli("set-model", "FAKE", "--no-instant-profile", "--no-scaler-profile")[0] == 0
+        conn.execute("DELETE FROM meter_scalers WHERE obis = '1.0.32.7.0.255'")
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        assert cli("trace", "M1", "--off")[0] == 0
+        j5, j6 = inst_jobs()[-2:]
+        check("register path: a missing scaler is read once, then comes from the cache (one request less)",
+              j5[1] == j6[1] == "done" and tx_frames(j5[0]) == tx_frames(j6[0]) + 1 == 5
+              and q(conn, "SELECT count(*) FROM meter_scalers WHERE obis = '1.0.32.7.0.255'")[0][0] == 1,
+              (j5, j6, tx_frames(j5[0]), tx_frames(j6[0])))
+        cli("enqueue", "M1", "objects")
+        service("--once").run_once()
+        check("objects job drops the meter's layout cache",
+              q(conn, """SELECT count(*) FROM meter_scalers s JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M1'""")[0][0] == 0)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
@@ -510,7 +605,10 @@ def main():
         for b in boards:
             b.close()
         broker.terminate()
-        log = broker.communicate(timeout=10)[0]
+        broker.wait(timeout=10)
+        broker_log.seek(0)
+        log = broker_log.read()
+        broker_log.close()
         if not all(results):
             print("--- broker log (tail) ---\n" + "\n".join(log.splitlines()[-40:]))
 

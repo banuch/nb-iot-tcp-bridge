@@ -31,6 +31,13 @@ Commands:
                                              choices are kept, new objects added; --prune
                                              also removes objects the meter does not have
   set-object MODEL OBIS [--enable|--disable] [--name T]
+  set-model NAME [--instant-profile OBIS|--no-instant-profile] [--scaler-profile OBIS|--no-scaler-profile]
+                                             instant jobs read all columns of that profile
+                                             in one go (IS 15959: 1.0.94.91.0.255, scalers
+                                             1.0.94.91.3.255); learn-model sets both when
+                                             the meter has them
+  forget-layout SERIAL                       drop the meter's cached profile columns and
+                                             register scalers: the next read gets them again
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
   add-group NAME [--description T]           meter group (schedule target)
@@ -189,6 +196,8 @@ CLASS_NAMES = {1: "Data", 3: "Register", 4: "ExtendedRegister", 5: "DemandRegist
                70: "DisconnectControl", 71: "Limiter"}
 SERIAL_OBIS = "0.0.96.1.0.255"
 BLOCK_LOAD_OBIS = "1.0.99.1.0.255"
+INSTANT_PROFILE_OBIS = "1.0.94.91.0.255"        # IS 15959 instantaneous profile
+SCALER_PROFILE_OBIS = "1.0.94.91.3.255"         # its scaler profile
 
 
 def class_label(class_id):
@@ -211,6 +220,11 @@ def object_name(description):
     """Gurux description -> model object name: one line, without the 'Ch. 0' prefix."""
     text = " ".join(description.split())
     return re.sub(r"^Ch\. \d+ ", "", text)
+
+
+def check_obis(obis):
+    if not OBIS_RE.match(obis) or any(int(p) > 255 for p in obis.split(".")):
+        raise UsageError(f"bad OBIS code {obis!r} (want a.b.c.d.e.f)")
 
 
 def check_name(name, what):
@@ -364,10 +378,12 @@ def cmd_list(conn, a):
     elif a.what == "models":
         rows = conn.execute("""SELECT mm.model, mm.manufacturer,
                                       count(o.obis) FILTER (WHERE o.enabled), count(o.obis),
-                                      (SELECT count(*) FROM meters m WHERE m.model = mm.model)
+                                      (SELECT count(*) FROM meters m WHERE m.model = mm.model),
+                                      coalesce(mm.instant_profile, 'registers'), mm.scaler_profile
                                FROM meter_models mm LEFT JOIN model_objects o USING (model)
-                               GROUP BY mm.model, mm.manufacturer ORDER BY mm.model""").fetchall()
-        table(rows, ["model", "manufacturer", "enabled_objects", "objects", "meters"])
+                               GROUP BY mm.model ORDER BY mm.model""").fetchall()
+        table(rows, ["model", "manufacturer", "enabled_objects", "objects", "meters", "instant_via",
+                     "scaler_profile"])
     elif a.what == "meters":
         rows = conn.execute("""SELECT meter_id, serial, model, device_id, enabled, client_sap, server_addr,
                                       auth, location FROM meters ORDER BY serial""").fetchall()
@@ -626,6 +642,13 @@ def cmd_learn_model(conn, a):
                  (a.name, a.manufacturer or "", a.description or f"learned from meter {a.from_meter}"))
     model = {r[0]: r[1] for r in conn.execute("SELECT obis, class_id FROM model_objects WHERE model = %s",
                                                 (a.name,))}
+    # IS 15959 instantaneous + scaler profile: instant jobs read them (unless set already)
+    if (meter.get(INSTANT_PROFILE_OBIS, (0,))[0] == 7 and meter.get(SCALER_PROFILE_OBIS, (0,))[0] == 7
+            and conn.execute("""UPDATE meter_models SET instant_profile = %s, scaler_profile = %s
+                                WHERE model = %s AND instant_profile IS NULL""",
+                             (INSTANT_PROFILE_OBIS, SCALER_PROFILE_OBIS, a.name)).rowcount):
+        print(f"  instant reads through the instantaneous profile {INSTANT_PROFILE_OBIS} "
+              f"(scalers {SCALER_PROFILE_OBIS}); set-model {a.name} --no-instant-profile to read registers")
     sort = conn.execute("SELECT coalesce(max(sort), -1) FROM model_objects WHERE model = %s",
                         (a.name,)).fetchone()[0]
     added = changed = 0
@@ -669,6 +692,37 @@ def cmd_set_object(conn, a):
                     (*vals, a.model, a.obis)).rowcount != 1:
         raise UsageError(f"no object {a.obis} in model {a.model}")
     print(f"model {a.model}: {a.obis} updated")
+
+
+def cmd_set_model(conn, a):
+    sets, vals = [], []
+    for col, val, off in (("instant_profile", a.instant_profile, a.no_instant_profile),
+                          ("scaler_profile", a.scaler_profile, a.no_scaler_profile)):
+        if off:
+            sets.append(f"{col} = NULL")
+        elif val:
+            check_obis(val)
+            sets.append(f"{col} = %s"); vals.append(val)
+    if a.manufacturer is not None:
+        sets.append("manufacturer = %s"); vals.append(a.manufacturer)
+    if a.description is not None:
+        sets.append("description = %s"); vals.append(a.description)
+    if not sets:
+        raise UsageError("nothing to change")
+    row = conn.execute(f"UPDATE meter_models SET {', '.join(sets)} WHERE model = %s "
+                       "RETURNING instant_profile, scaler_profile", (*vals, a.name)).fetchone()
+    if not row:
+        raise UsageError(f"no model {a.name}")
+    print(f"model {a.name} updated: instant reads "
+          + (f"through profile {row[0]}" + (f", scalers from {row[1]}" if row[1] else "") if row[0]
+             else "register by register"))
+
+
+def cmd_forget_layout(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    n = conn.execute("DELETE FROM meter_profile_columns WHERE meter_id = %s", (mid,)).rowcount
+    n2 = conn.execute("DELETE FROM meter_scalers WHERE meter_id = %s", (mid,)).rowcount
+    print(f"meter {a.serial}: {n} cached profile column list(s) and {n2} scaler(s) dropped")
 
 
 def cmd_status(conn, a):
@@ -876,7 +930,8 @@ AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model":
            "set-meter": "serial", "enqueue": "serial", "add-group": "name", "group-add": "name",
            "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
-           "revoke-token": "name", "learn-model": "name", "set-object": "model"}
+           "revoke-token": "name", "learn-model": "name", "set-object": "model",
+           "set-model": "name", "forget-layout": "serial"}
 SECRET_ARGS = {"secret", "password"}
 
 
@@ -959,6 +1014,19 @@ def build_parser():
     g.add_argument("--enable", dest="enabled", action="store_const", const=True)
     g.add_argument("--disable", dest="enabled", action="store_const", const=False)
     s.add_argument("--name", dest="label", help="display name")
+
+    s = sub.add_parser("set-model"); s.set_defaults(fn=cmd_set_model)
+    s.add_argument("name")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--instant-profile", metavar="OBIS", help="read instant values through this profile")
+    g.add_argument("--no-instant-profile", action="store_true", help="read instant values register by register")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--scaler-profile", metavar="OBIS", help="scalers of the instant profile's columns")
+    g.add_argument("--no-scaler-profile", action="store_true")
+    s.add_argument("--manufacturer"); s.add_argument("--description")
+
+    s = sub.add_parser("forget-layout"); s.set_defaults(fn=cmd_forget_layout)
+    s.add_argument("serial")
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")
