@@ -603,7 +603,7 @@ def cmd_objects(conn, a):
         cls = r["meter_class"] if r["meter_class"] is not None else r["model_class"]
         state = "" if r["model_enabled"] is None else ("enabled" if r["model_enabled"] else "disabled")
         out.append((r["obis"], cls, class_label(cls), r["status"], state,
-                    (r["model_name"] or r["description"] or "")[:60]))
+                    (r["model_name"] or object_name(r["description"] or ""))[:60]))
     print(f"meter {a.serial}, model {model}, object list read {read_at:%Y-%m-%d %H:%M}")
     table(out, ["obis", "class", "class_name", "status", "in_model", "name"])
 
