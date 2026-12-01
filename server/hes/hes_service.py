@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""HES service: schedules meter reads, runs them through the broker, stores results.
+
+  python hes/hes_service.py [--db URL] [--workers 20] [--once] ...
+
+One process with:
+  * a broker follower  - GET /devices, then the /events stream: which boards are
+                         online; a board coming online moves its overdue jobs first
+  * a scheduler        - every 60 s: instant job when the last one finished more
+                         than --instant-every ago; profile job once a day after
+                         --profile-at (+ a fixed per-meter offset in --profile-spread);
+                         requeues jobs stuck in 'running' longer than --job-timeout
+  * N worker threads   - claim a METER (all its due jobs), open one DLMS association
+                         through the broker router port, check the clock, run the
+                         jobs (clock -> instant -> profile), release
+
+Results: readings (value or value_text + unit as the meter reports it),
+load_profile (one row per capture period, upsert, gap-fill from the last stored
+row), clock_checks (meter - server drift), jobs.result.
+
+Retries: busy -> again in --busy-retry min, attempt not counted; offline / link
+error -> backoff --retry-base * 2^attempt (max 60 min), counted; association
+rejected -> failed at once; after max_attempts -> failed.
+
+--once: one scheduler pass, read the online boards, run every claimable job,
+exit (tests, cron). Settings can also come from the environment: HES_DB,
+HES_ROUTER, HES_BROKER_STATUS, HES_WORKERS, HES_METER_TZ.
+"""
+import argparse
+import http.client
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "dlms_worker"))
+
+from gurux_dlms import GXDateTime, GXDLMSException, GXReplyData  # noqa: E402
+from gurux_dlms.enums import ObjectType, Unit  # noqa: E402
+
+from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
+from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
+
+log = logging.getLogger("hes")
+
+SCHEMA_VERSION = 2
+DEFAULT_CLOCK = "0.0.1.0.0.255"
+REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
+UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
+         Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
+         Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
+JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "objects": 3}
+
+
+# ---------------- value helpers ----------------------------------------------
+
+def unit_text(obj):
+    """Unit of a register-like object as text (Wh, W, V ...), None when it has none."""
+    if obj.objectType not in REGISTERS:
+        return None
+    u = getattr(obj, "unit", None)
+    if u is None:
+        return None
+    try:
+        u = Unit(int(u))
+    except (TypeError, ValueError):
+        return str(u)
+    if u in (Unit.NONE, Unit.NO_UNIT):
+        return None
+    return UNITS.get(u, u.name)
+
+
+def split_value(v):
+    """DLMS value -> (number or None, text or None)."""
+    if v is None:
+        return None, None
+    if isinstance(v, bool):
+        return None, str(v).lower()
+    if isinstance(v, (int, float)):
+        return float(v), None
+    if isinstance(v, (bytes, bytearray)):
+        b = bytes(v)
+        return None, b.decode("ascii") if b and all(32 <= c < 127 for c in b) else b.hex()
+    return None, str(v)
+
+
+def round_scaled(x):
+    return round(x, 6) if isinstance(x, float) else x   # 2301 * 0.1 = 230.10000000000002
+
+
+class Service:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.tz = ZoneInfo(cfg.meter_tz)
+        rh, rp = cfg.router.rsplit(":", 1)
+        self.router = (rh, int(rp))
+        self.online = set()
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+        self.scalers = {}               # (meter_id, obis) -> (scaler, unit), read once per meter
+        self.host = socket.gethostname()
+
+    def connect_db(self):
+        return psycopg.connect(self.cfg.db, autocommit=True, row_factory=dict_row)
+
+    # ------------------------------------------------------------ time helpers
+    def meter_time(self, value):
+        """GXDateTime / datetime from the meter -> aware datetime in the meter's zone.
+        Meter clocks are local time; the deviation the meter sends is not trusted."""
+        dt = value.value if isinstance(value, GXDateTime) else value
+        if not isinstance(dt, datetime):
+            return None
+        return dt.replace(tzinfo=None).replace(tzinfo=self.tz)
+
+    def parse_param_time(self, text):
+        dt = datetime.fromisoformat(text)
+        return dt if dt.tzinfo else dt.replace(tzinfo=self.tz)
+
+    def local_naive(self, dt):
+        return dt.astimezone(self.tz).replace(tzinfo=None)
+
+    # ------------------------------------------------------------ broker state
+    def status_request(self, path, timeout=10):
+        u = urlparse(self.cfg.broker_status)
+        c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        c.request("GET", path)
+        return c, c.getresponse()
+
+    def fetch_devices(self):
+        c, r = self.status_request("/devices")
+        try:
+            data = json.loads(r.read())
+        finally:
+            c.close()
+        with self.lock:
+            self.online = {d["deviceId"] for d in data if d.get("online")}
+        return set(self.online)
+
+    def follow_broker(self):
+        """Keep self.online current from /events; reconnect when the stream drops."""
+        conn = None
+        while not self.stop.is_set():
+            c = None
+            try:
+                if conn is None or conn.closed:
+                    conn = self.connect_db()
+                online = self.fetch_devices()
+                log.info("broker: %d devices online", len(online))
+                for dev in online:          # anything may have come online while we were away
+                    self.bump(conn, dev)
+                c, r = self.status_request("/events", timeout=None)
+                while not self.stop.is_set():
+                    line = r.readline()
+                    if not line:
+                        raise ConnectionError("event stream closed")
+                    ev = json.loads(line)
+                    dev = ev.get("deviceId")
+                    if ev.get("type") == "device_online" and dev:
+                        with self.lock:
+                            self.online.add(dev)
+                        self.bump(conn, dev)
+                    elif ev.get("type") == "device_offline" and dev:
+                        with self.lock:
+                            self.online.discard(dev)
+            except Exception as e:
+                if self.stop.is_set():
+                    break
+                log.warning("broker status unavailable (%s), retry in 5 s", e)
+                with self.lock:
+                    self.online.clear()     # unknown: claim nothing rather than hammer offline meters
+                if conn is not None and conn.broken:
+                    conn = None
+                self.stop.wait(5)
+            finally:
+                if c is not None:
+                    c.close()
+
+    def bump(self, conn, device_id):
+        """Device online: its waiting jobs run now and first."""
+        n = conn.execute("""UPDATE jobs SET priority = 1, due_at = least(due_at, now())
+                            WHERE status = 'queued'
+                              AND meter_id IN (SELECT meter_id FROM meters WHERE device_id = %s)""",
+                         (device_id,)).rowcount
+        if n:
+            log.info("device %s online: %d job(s) moved up", device_id, n)
+            self.wake.set()
+
+    # ------------------------------------------------------------ scheduler
+    def schedule(self, conn):
+        c = self.cfg
+        instant = conn.execute(
+            """INSERT INTO jobs (meter_id, kind)
+               SELECT m.meter_id, 'instant' FROM meters m JOIN devices d USING (device_id)
+               WHERE m.enabled AND d.enabled
+                 AND EXISTS (SELECT 1 FROM model_objects o
+                             WHERE o.model = m.model AND o.read_group = 'instant' AND o.enabled)
+                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = 'instant'
+                                 AND j.status IN ('queued', 'running'))
+                 AND coalesce((SELECT max(j.finished_at) FROM jobs j
+                               WHERE j.meter_id = m.meter_id AND j.kind = 'instant'
+                                 AND j.finished_at IS NOT NULL), '-infinity')
+                     < now() - %(every)s * interval '1 minute'
+               ON CONFLICT DO NOTHING""", {"every": c.instant_every}).rowcount
+        profile = conn.execute(
+            """INSERT INTO jobs (meter_id, kind)
+               SELECT m.meter_id, 'profile'
+               FROM meters m JOIN devices d USING (device_id),
+                    LATERAL (SELECT ((date_trunc('day', now() AT TIME ZONE %(tz)s) + %(at)s::time
+                                      + make_interval(secs => (m.meter_id * 7919) %% %(spread)s))
+                                     AT TIME ZONE %(tz)s) AS slot) s
+               WHERE m.enabled AND d.enabled AND now() >= s.slot
+                 AND EXISTS (SELECT 1 FROM model_objects o
+                             WHERE o.model = m.model AND o.read_group = 'profile' AND o.enabled)
+                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = 'profile'
+                                 AND (j.created_at >= s.slot OR j.status IN ('queued', 'running')))
+               ON CONFLICT DO NOTHING""",
+            {"tz": c.meter_tz, "at": c.profile_at, "spread": max(1, int(c.profile_spread * 60))}).rowcount
+        stale = conn.execute(
+            """UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
+                              error = 'requeued: running longer than the job timeout'
+               WHERE status = 'running' AND started_at < now() - %s * interval '1 minute'""",
+            (c.job_timeout,)).rowcount
+        if instant or profile or stale:
+            log.info("scheduler: +%d instant, +%d profile, %d stale requeued", instant, profile, stale)
+            self.wake.set()
+        return instant, profile, stale
+
+    def requeue_own(self, conn):
+        n = conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
+                                           error = 'requeued: service restarted'
+                            WHERE status = 'running' AND locked_by LIKE %s""", (self.host + ":%",)).rowcount
+        if n:
+            log.info("requeued %d job(s) left running by an earlier run on %s", n, self.host)
+
+    # ------------------------------------------------------------ queue
+    def claim(self, conn, worker_id):
+        """Lock one online meter with due jobs and mark all of them running.
+        Returns a visit dict, None when nothing is claimable, or 'retry' on a lost race."""
+        with self.lock:
+            online = list(self.online)
+        if not online:
+            return None
+        with conn.transaction():
+            row = conn.execute(
+                """SELECT m.meter_id FROM meters m JOIN devices d USING (device_id)
+                   WHERE m.enabled AND d.enabled AND m.device_id = ANY(%s)
+                     AND EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id
+                                 AND j.status = 'queued' AND j.due_at <= now())
+                     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.status = 'running')
+                   ORDER BY (SELECT max(j.priority) FROM jobs j WHERE j.meter_id = m.meter_id
+                               AND j.status = 'queued' AND j.due_at <= now()) DESC,
+                            (SELECT min(j.due_at) FROM jobs j WHERE j.meter_id = m.meter_id
+                               AND j.status = 'queued' AND j.due_at <= now())
+                   LIMIT 1 FOR UPDATE OF m SKIP LOCKED""", (online,)).fetchone()
+            if not row:
+                return None
+            mid = row["meter_id"]
+            # New statement, new snapshot: a claim committed since the query above shows here.
+            if conn.execute("SELECT 1 FROM jobs WHERE meter_id = %s AND status = 'running'", (mid,)).fetchone():
+                return "retry"
+            jobs = conn.execute(
+                """UPDATE jobs SET status = 'running', locked_by = %s, started_at = now(), error = NULL
+                   WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
+                   RETURNING job_id, kind, params, attempts, max_attempts""", (worker_id, mid)).fetchall()
+            meter = conn.execute(
+                """SELECT meter_id, serial, model, device_id, client_sap, server_addr, auth, password
+                   FROM meters WHERE meter_id = %s""", (mid,)).fetchone()
+            objects = conn.execute(
+                """SELECT obis, class_id, name, read_group FROM model_objects
+                   WHERE model = %s AND enabled ORDER BY sort""", (meter["model"],)).fetchall()
+        jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
+        return {"meter": meter, "jobs": jobs, "objects": objects}
+
+    def finish(self, conn, job, status, result=None, error=None):
+        conn.execute("""UPDATE jobs SET status = %s, finished_at = now(), locked_by = NULL,
+                                        result = %s, error = %s WHERE job_id = %s""",
+                     (status, Jsonb(result) if result is not None else None, error, job["job_id"]))
+
+    def link_failed(self, conn, jobs, error):
+        """Offline / link error: back off (counted); failed after max_attempts."""
+        if not jobs:
+            return
+        conn.execute(
+            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s, priority = 0,
+                 status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
+                 finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
+                 due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
+                                        interval '60 minutes')
+               WHERE job_id = ANY(%s)""", (error, self.cfg.retry_base, [j["job_id"] for j in jobs]))
+
+    def requeue_busy(self, conn, jobs, error):
+        conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, error = %s,
+                                        due_at = now() + %s * interval '1 minute'
+                        WHERE job_id = ANY(%s)""", (error, self.cfg.busy_retry, [j["job_id"] for j in jobs]))
+
+    def fail_all(self, conn, jobs, error):
+        conn.execute("""UPDATE jobs SET status = 'failed', attempts = attempts + 1, finished_at = now(),
+                                        locked_by = NULL, error = %s WHERE job_id = ANY(%s)""",
+                     (error, [j["job_id"] for j in jobs]))
+
+    # ------------------------------------------------------------ one visit
+    def run_visit(self, conn, visit):
+        m, jobs, objects = visit["meter"], list(visit["jobs"]), visit["objects"]
+        tag = f"meter {m['serial']} ({m['device_id']})"
+        args = SimpleNamespace(host=self.router[0], port=self.router[1], device=m["device_id"],
+                               client=m["client_sap"], server=m["server_addr"], auth=m["auth"],
+                               password=m["password"], timeout=self.cfg.frame_timeout,
+                               trace=False, verbose=False)
+        w = ObisReader(args)
+        t0 = time.monotonic()
+        try:
+            w.connect()
+            w.open_association()
+        except DeviceUnavailable as e:
+            w.close()
+            if e.reason == "busy":
+                log.info("%s busy, retry in %s min", tag, self.cfg.busy_retry)
+                self.requeue_busy(conn, jobs, str(e))
+            else:
+                log.info("%s: %s", tag, e)
+                self.link_failed(conn, jobs, str(e))
+            return
+        except LinkError as e:
+            w.close()
+            log.warning("%s link error: %s", tag, e)
+            self.link_failed(conn, jobs, str(e))
+            return
+        except Exception as e:      # association rejected: wrong password, addresses ...
+            w.close()
+            log.warning("%s association failed: %s: %s", tag, type(e).__name__, e)
+            self.fail_all(conn, jobs, f"association: {type(e).__name__}: {e}")
+            return
+
+        summary = []
+        try:
+            drift = self.clock_check(conn, w, m, objects)
+            while jobs:
+                job = jobs[0]
+                t = time.monotonic()
+                if job["kind"] == "instant":
+                    result = self.read_instant(w, m, objects)
+                elif job["kind"] == "profile":
+                    result = self.read_profile(w, m, objects, job["params"] or {})
+                elif job["kind"] == "clock":
+                    result = {}
+                else:
+                    result = {"errors": {"job": f"kind {job['kind']} not supported by this service"}}
+                result["drift_s"] = drift
+                result["seconds"] = round(time.monotonic() - t, 1)
+                with conn.transaction():
+                    self.store(conn, m, job, result)
+                    self.finish(conn, job, "done", {k: v for k, v in result.items() if not k.startswith("_")},
+                                f"{len(result['errors'])} object(s) failed" if result.get("errors") else None)
+                summary.append(self.describe(job["kind"], result))
+                jobs.pop(0)
+        except LinkError as e:
+            log.warning("%s link lost after %.1f s: %s", tag, time.monotonic() - t0, e)
+            self.link_failed(conn, jobs, str(e))
+        except Exception as e:
+            log.exception("%s: unexpected error", tag)
+            self.link_failed(conn, jobs, f"{type(e).__name__}: {e}")
+        finally:
+            if w.sock:
+                w.release()
+            w.close()
+        if summary:
+            log.info("%s: %s, %.1f s", tag, ", ".join(summary), time.monotonic() - t0)
+
+    @staticmethod
+    def describe(kind, r):
+        if kind == "instant":
+            return f"instant {r['read']}/{r['read'] + len(r['errors'])}"
+        if kind == "profile":
+            return f"profile {r['rows']} new row(s)" + (f", {len(r['errors'])} failed" if r["errors"] else "")
+        d = r.get("drift_s")
+        return "clock " + (f"{d:+.0f} s" if d is not None else "?")
+
+    def clock_check(self, conn, w, m, objects):
+        obis = next((o["obis"] for o in objects if o["read_group"] == "clock"), DEFAULT_CLOCK)
+        e = Entry(obis, 8)
+        try:
+            value = w.read_attribute(e.obj, 2)
+        except GXDLMSException as ex:
+            log.info("meter %s: clock not readable: %s", m["serial"], ex)
+            return None
+        server = datetime.now(timezone.utc)
+        meter = self.meter_time(value)
+        if meter is None:
+            return None
+        drift = round((meter - server).total_seconds(), 1)
+        conn.execute("INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s) VALUES (%s, %s, %s, %s)"
+                     " ON CONFLICT DO NOTHING", (server, m["meter_id"], meter, drift))
+        return drift
+
+    def read_instant(self, w, m, objects):
+        ts = datetime.now(timezone.utc)
+        rows, errors = [], {}
+        for o in objects:
+            if o["read_group"] != "instant":
+                continue
+            try:
+                e = Entry(o["obis"], o["class_id"], o["name"])
+                v = None
+                for idx in READ_PLAN[e.type]:
+                    v = w.read_attribute(e.obj, idx)
+                num, text = split_value(round_scaled(v))
+                rows.append((ts, m["meter_id"], o["obis"], num, text, unit_text(e.obj)))
+            except LinkError:
+                raise
+            except GXDLMSException as ex:          # no access, undefined object ...
+                errors[o["obis"]] = str(ex)
+            except Exception as ex:                # parse error on one object: keep going
+                errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
+        return {"read": len(rows), "errors": errors, "_readings": rows}
+
+    def apply_scaler(self, w, meter_id, obj, co):
+        """Give a profile column's register its scaler / unit so the buffer comes back scaled."""
+        if co.attributeIndex != 2 or obj.objectType not in REGISTERS:
+            return
+        key = (meter_id, obj.logicalName)
+        if key not in self.scalers:
+            try:
+                w.read_attribute(obj, 4 if obj.objectType == ObjectType.DEMAND_REGISTER else 3)
+            except GXDLMSException:
+                return                              # leave the column unscaled
+            self.scalers[key] = (obj.scaler, obj.unit)
+        obj.scaler, obj.unit = self.scalers[key]
+
+    def read_profile(self, w, m, objects, params):
+        rows, errors = [], {}
+        now = datetime.now(timezone.utc)
+        for o in objects:
+            if o["read_group"] != "profile":
+                continue
+            try:
+                e = Entry(o["obis"], o["class_id"], o["name"])
+                w.read_attribute(e.obj, 3)                    # capture objects
+                cols = e.obj.captureObjects
+                if not cols or cols[0][0].objectType != ObjectType.CLOCK:
+                    raise ValueError("first capture object is not a clock")
+                for obj, co in cols[1:]:
+                    self.apply_scaler(w, m["meter_id"], obj, co)
+                if params.get("from"):
+                    start = self.parse_param_time(params["from"])
+                elif o["obis"] in m.get("_last", {}):
+                    start = m["_last"][o["obis"]]
+                else:
+                    start = now - timedelta(days=self.cfg.backfill_days)
+                end = self.parse_param_time(params["to"]) if params.get("to") else now
+                reply = GXReplyData()
+                w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
+                                                           self.local_naive(end)), reply)
+                w.client.updateValue(e.obj, 2, reply.value)
+                keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+                        for obj, co in cols]
+                units = {k: u for k, (obj, _) in zip(keys[1:], cols[1:]) if (u := unit_text(obj))}
+                for r in e.obj.buffer:
+                    ts = self.meter_time(r[0])
+                    if ts is None:
+                        continue
+                    vals = {}
+                    for k, v in zip(keys[1:], r[1:]):
+                        num, text = split_value(round_scaled(v))
+                        vals[k] = num if text is None else text
+                    rows.append((ts, m["meter_id"], o["obis"], vals, units))
+            except LinkError:
+                raise
+            except GXDLMSException as ex:
+                errors[o["obis"]] = str(ex)
+            except Exception as ex:
+                errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
+        return {"rows": len(rows), "errors": errors, "_profile": rows}
+
+    def store(self, conn, m, job, result):
+        with conn.cursor() as cur:
+            if result.get("_readings"):
+                cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)
+                                   VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""", result["_readings"])
+            if "_profile" in result:
+                new = 0
+                for ts, mid, obis, vals, units in result["_profile"]:
+                    new += cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
+                                          VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                       (ts, mid, obis, Jsonb(vals), Jsonb(units))).rowcount
+                result["rows_received"] = result["rows"]
+                result["rows"] = new
+
+    def last_profile_rows(self, conn, meter):
+        """Start of the next profile read per profile object: last stored capture + 1 s."""
+        rows = conn.execute("""SELECT profile_obis, max(ts) AS last FROM load_profile
+                               WHERE meter_id = %s GROUP BY profile_obis""", (meter["meter_id"],)).fetchall()
+        meter["_last"] = {r["profile_obis"]: r["last"] + timedelta(seconds=1) for r in rows}
+
+    # ------------------------------------------------------------ threads
+    def worker(self, n):
+        wid = f"{self.host}:{os.getpid()}:w{n}"
+        conn = None
+        while not self.stop.is_set():
+            try:
+                if conn is None or conn.closed:
+                    conn = self.connect_db()
+                visit = self.claim(conn, wid)
+                if visit == "retry":
+                    continue
+                if visit is None:
+                    if self.cfg.once:
+                        return
+                    if self.wake.wait(self.cfg.poll):
+                        self.wake.clear()
+                    continue
+                self.last_profile_rows(conn, visit["meter"])
+                self.run_visit(conn, visit)
+            except psycopg.Error as e:
+                log.error("worker %s: database error: %s", n, e)
+                if conn is not None:
+                    conn.close()
+                conn = None
+                self.stop.wait(5)
+        if conn is not None:
+            conn.close()
+
+    def scheduler(self):
+        conn = None
+        while not self.stop.is_set():
+            try:
+                if conn is None or conn.closed:
+                    conn = self.connect_db()
+                self.schedule(conn)
+            except psycopg.Error as e:
+                log.error("scheduler: database error: %s", e)
+                conn = None
+            self.stop.wait(self.cfg.schedule_every)
+
+    def check_schema(self):
+        with self.connect_db() as conn:
+            try:
+                v = conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()
+            except psycopg.errors.UndefinedTable:
+                v = None
+            if not v or int(v["value"]) < SCHEMA_VERSION:
+                raise SystemExit(f"database schema is older than v{SCHEMA_VERSION}: run hes/hes_cli.py init-db")
+            self.requeue_own(conn)
+
+    def run_once(self):
+        """One scheduler pass, then run every claimable job and return."""
+        self.check_schema()
+        with self.connect_db() as conn:
+            self.schedule(conn)
+        online = self.fetch_devices()
+        log.info("once: %d device(s) online", len(online))
+        threads = [threading.Thread(target=self.worker, args=(i,), daemon=True) for i in range(self.cfg.workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    def run(self):
+        self.check_schema()
+        threads = [threading.Thread(target=self.follow_broker, name="broker", daemon=True),
+                   threading.Thread(target=self.scheduler, name="scheduler", daemon=True)]
+        threads += [threading.Thread(target=self.worker, args=(i,), name=f"w{i}", daemon=True)
+                    for i in range(self.cfg.workers)]
+        for t in threads:
+            t.start()
+        log.info("HES service running: %d workers, router %s:%d, broker status %s",
+                 self.cfg.workers, *self.router, self.cfg.broker_status)
+        self.stop.wait()
+        log.info("stopping (sessions in progress are requeued at the next start)")
+        deadline = time.monotonic() + 10
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+
+
+def env(name, default):
+    v = os.environ.get(name)
+    return default if v in (None, "") else v
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--db", default=env("HES_DB", None), help="PostgreSQL URL (default $HES_DB)")
+    p.add_argument("--router", default=env("HES_ROUTER", "127.0.0.1:4100"), help="broker router host:port")
+    p.add_argument("--broker-status", default=env("HES_BROKER_STATUS", "http://127.0.0.1:4101"),
+                   help="broker status URL")
+    p.add_argument("--workers", type=int, default=int(env("HES_WORKERS", "20")), help="worker threads")
+    p.add_argument("--meter-tz", default=env("HES_METER_TZ", "Asia/Kolkata"), help="time zone of meter clocks")
+    p.add_argument("--instant-every", type=float, default=240, help="minutes between instant reads (240)")
+    p.add_argument("--profile-at", default="00:30", help="daily profile read time, meter zone (00:30)")
+    p.add_argument("--profile-spread", type=float, default=180,
+                   help="minutes over which profile reads are spread (180)")
+    p.add_argument("--backfill-days", type=float, default=2, help="first profile read goes back this far (2)")
+    p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
+    p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
+    p.add_argument("--retry-base", type=float, default=60, help="seconds, backoff = base * 2^attempt (60)")
+    p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
+    p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
+    p.add_argument("--poll", type=float, default=2, help="seconds an idle worker waits before looking again (2)")
+    p.add_argument("--once", action="store_true", help="one pass: schedule, run claimable jobs, exit")
+    p.add_argument("--log-level", default="INFO")
+    return p
+
+
+def main(argv=None):
+    cfg = build_parser().parse_args(argv)
+    logging.basicConfig(level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(threadName)s %(message)s")
+    if not cfg.db:
+        print("error: no database: pass --db URL or set HES_DB", file=sys.stderr)
+        return 2
+    svc = Service(cfg)
+    if cfg.once:
+        svc.run_once()
+        return 0
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: svc.stop.set())
+    svc.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

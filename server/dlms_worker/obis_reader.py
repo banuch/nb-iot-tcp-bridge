@@ -6,7 +6,7 @@ line echo skipped, segmentation / block transfer followed) and the Gurux
 library. The OBIS codes come from a JSON list and/or --obis on the command line:
 
   python obis_reader.py [--list obis_list.json] [--obis 1.0.32.7.0.255:3 ...]
-                        [--host 127.0.0.1] [--port 4059] [--client 32] [--server 1]
+                        [--host 127.0.0.1] [--port 4059 | --device ID] [--client 32] [--server 1]
                         [--auth low] [--password Hello] [--timeout 30]
                         [--from "2026-11-29 00:00"] [--to "2026-11-30 00:00"]
                         [--csv values.csv] [--json values.json] [--loop SECONDS] [--trace]
@@ -38,7 +38,7 @@ from datetime import datetime
 from gurux_dlms import GXDateTime, GXDLMSClient, GXDLMSException, GXReplyData
 from gurux_dlms.enums import ObjectType
 
-from dlms_worker import AUTH, DlmsWorker, LinkError, class_name, fmt_value
+from dlms_worker import AUTH, DlmsWorker, LinkError, class_name, fmt_value, resolve_port
 
 # Attributes read per class, in order; the last one is the value.
 READ_PLAN = {
@@ -192,7 +192,8 @@ def run_once(args, entries):
     stamp = datetime.now().isoformat(timespec="seconds")
     try:
         w.connect()
-        print(f"[{stamp}] connected to {args.host}:{args.port}  client {args.client} / server {args.server}")
+        print(f"[{stamp}] connected to {args.host}:{args.port}"
+              + (f" device {args.device}" if args.device else "") + f"  client {args.client} / server {args.server}")
         w.open_association()
         print(f"association open ({time.monotonic() - t0:.1f} s), reading {len(entries)} objects ...\n")
         w.read_all(entries, args.start, args.end)
@@ -224,7 +225,9 @@ def main():
     p.add_argument("--obis", action="append", metavar="OBIS[:CLASS[:NAME]]",
                    help="extra OBIS code to read (repeatable), class defaults to 3")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=4059, help="broker localPort of the meter")
+    p.add_argument("--port", type=int, help="broker port: the meter's localPort (default 4059), "
+                   "or the router port (default 4100) with --device")
+    p.add_argument("--device", help="device ID: connect through the broker router port")
     p.add_argument("--client", type=int, default=32, help="client SAP (32 = reading client)")
     p.add_argument("--server", type=int, default=1, help="server logical address")
     p.add_argument("--auth", choices=sorted(AUTH), default="low")
@@ -238,6 +241,7 @@ def main():
     p.add_argument("--verbose", action="store_true", help="print time per object on stderr")
     p.add_argument("--trace", action="store_true", help="print TX/RX frames as hex on stderr")
     args = p.parse_args()
+    resolve_port(args)
 
     try:
         entries = load_entries(args)

@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""End-to-end test for hes_service.py.
+
+Real bridge_broker.js + fake boards that dial in (HMAC) and act as the Gurux
+fake meter of dlms_worker/test_worker.py + the HES service against a scratch
+PostgreSQL database.
+
+  HES_TEST_DB=postgresql://postgres:PASSWORD@127.0.0.1:55432/hes_test python hes/test_hes_service.py
+
+HES_TEST_DB must point to an EMPTY scratch database: its tables are dropped.
+Without it the test is skipped.
+"""
+import contextlib
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(SERVER, "dlms_worker"))
+
+DB = os.environ.get("HES_TEST_DB")
+if not DB:
+    print("SKIP  HES service test (set HES_TEST_DB to an empty scratch database)")
+    sys.exit(0)
+
+import psycopg  # noqa: E402
+from gurux_dlms import GXDateTime  # noqa: E402
+from gurux_dlms.enums import Unit  # noqa: E402
+from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSRegister  # noqa: E402
+
+import hes_cli  # noqa: E402
+import hes_service  # noqa: E402
+from test_obis_reader import FakeProfile  # noqa: E402
+from test_worker import FakeMeter, serve_conn  # noqa: E402
+
+DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
+TZ = "Asia/Kolkata"
+SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 6)}
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    if not ok and detail:
+        print(f"      {detail}")
+
+
+# ---------------- fake meter with a 3-row profile ending ~now ------------------
+NOW_LOCAL = datetime.now(ZoneInfo(TZ)).replace(tzinfo=None, second=0, microsecond=0)
+P0 = NOW_LOCAL.replace(minute=NOW_LOCAL.minute // 15 * 15) - timedelta(minutes=45)
+
+
+def make_meter():
+    volt = GXDLMSRegister("1.0.32.7.0.255")
+    volt.scaler, volt.unit, volt.value = 0.1, Unit.VOLTAGE, 2305       # 230.5 V
+    clock = GXDLMSClock("0.0.1.0.0.255")
+    pg = FakeProfile("1.0.94.91.0.255")
+    pg.captureObjects.append((clock, GXDLMSCaptureObject(2, 0)))
+    pg.captureObjects.append((volt, GXDLMSCaptureObject(2, 0)))
+    pg.capturePeriod = 900
+    pg.profileEntries = 10
+    for i in range(3):
+        pg.buffer.append([GXDateTime(P0 + timedelta(minutes=15 * i)), 2300 + i])
+    pg.entriesInUse = len(pg.buffer)
+    meter = FakeMeter(extra=[volt, pg])
+    for it in meter.items:                   # meter clock 90 s behind the server
+        if it.logicalName == "0.0.1.0.0.255":
+            it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
+    return meter
+
+
+class Board:
+    """Fake NB-IoT board: dials in, answers the HMAC challenge, then is the meter
+    (mode 'meter') or drops the link at the first meter byte (mode 'drop')."""
+
+    def __init__(self, device_id, mode="meter"):
+        self.device_id, self.mode = device_id, mode
+        self.sock = socket.create_connection(("127.0.0.1", DEV_PORT))
+        f = self.sock.makefile("rb")
+        nonce = json.loads(f.readline())["nonce"]
+        sig = hmac.new(SECRETS[device_id].encode(), f"{device_id}|{nonce}".encode(), hashlib.sha256).hexdigest()
+        self.sock.sendall((json.dumps({"type": "BRIDGE_HELLO", "deviceId": device_id, "signature": sig}) + "\n").encode())
+        assert json.loads(f.readline())["status"] == "ok", device_id
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            if self.mode == "drop":
+                self.sock.recv(1)
+                self.sock.close()
+            else:
+                serve_conn(self.sock, False, make_meter)
+        except OSError:
+            pass
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+def cli(*argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        code = hes_cli.main(["--db", DB, *argv])
+    return code, out.getvalue()
+
+
+def wait_online(devices, timeout=5):
+    import urllib.request
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        data = json.load(urllib.request.urlopen(f"http://127.0.0.1:{STATUS_PORT}/devices"))
+        if {d["deviceId"] for d in data if d["online"]} >= set(devices):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def service(*extra):
+    cfg = hes_service.build_parser().parse_args([
+        "--db", DB, "--router", f"127.0.0.1:{ROUTER_PORT}", "--broker-status", f"http://127.0.0.1:{STATUS_PORT}",
+        "--workers", "4", "--meter-tz", TZ, "--retry-base", "0", "--busy-retry", "5", "--frame-timeout", "5",
+        "--profile-at", "00:00", "--profile-spread", "0.02", "--poll", "0.3", *extra])
+    return hes_service.Service(cfg)
+
+
+def q(conn, sql, *args):
+    return conn.execute(sql, args).fetchall()
+
+
+def jobs_of(conn, serial):
+    return {r[0]: r[1:] for r in q(conn, """SELECT j.kind, j.status, j.attempts, j.error, j.priority,
+                                                   j.due_at > now() + interval '4 minutes', j.result
+                                            FROM jobs j JOIN meters m USING (meter_id)
+                                            WHERE m.serial = %s ORDER BY j.job_id""", serial)}
+
+
+def main():
+    logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
+    with psycopg.connect(DB, autocommit=True) as c:
+        for t in ("jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+                  "meter_models", "devices", "schema_meta"):
+            c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
+
+    tmp = tempfile.mkdtemp()
+    devices_json = os.path.join(tmp, "devices.json")
+    with open(devices_json, "w") as f:
+        json.dump({d: {"secret": s} for d, s in SECRETS.items()}, f)
+    obis_list = os.path.join(tmp, "obis.json")
+    with open(obis_list, "w") as f:
+        json.dump([{"obis": "0.0.96.1.0.255", "class": 1, "name": "Serial"},
+                   {"obis": "0.0.1.0.0.255", "class": 8, "name": "Clock"},
+                   {"obis": "1.0.32.7.0.255", "class": 3, "name": "Voltage R"},
+                   {"obis": "1.0.1.8.5.255", "class": 3, "name": "Energy 5"},
+                   {"obis": "1.0.94.91.0.255", "class": 7, "name": "Profile"}], f)
+
+    assert cli("init-db")[0] == 0
+    assert cli("import-devices", devices_json)[0] == 0
+    assert cli("add-model", "FAKE", "--list", obis_list)[0] == 0
+    for i in range(1, 6):
+        pw = "wrong" if i == 2 else "Hello"
+        assert cli("add-meter", f"M{i}", "--model", "FAKE", "--device", f"DEV{i}", "--password", pw)[0] == 0
+
+    broker = subprocess.Popen(
+        ["node", os.path.join(SERVER, "bridge_broker.js"), devices_json],
+        env={**os.environ, "DEVICE_PORT": str(DEV_PORT), "DEVICE_HOST": "127.0.0.1", "ROUTER_PORT": str(ROUTER_PORT),
+             "STATUS_PORT": str(STATUS_PORT), "LOG_FRAMES": "0", "RELOAD_POLL_MS": "0"},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    boards = []
+    try:
+        time.sleep(0.8)
+        boards = [Board("DEV1"), Board("DEV2"), Board("DEV4", "drop"), Board("DEV5")]
+        wait_online(["DEV1", "DEV2", "DEV4", "DEV5"])
+        holder = socket.create_connection(("127.0.0.1", ROUTER_PORT))   # keeps DEV5 busy
+        holder.sendall(b'{"type":"OPEN","deviceId":"DEV5"}\n')
+        holder.recv(100)
+
+        # ---- first pass: schedule + run everything claimable
+        t0 = time.monotonic()
+        service("--once").run_once()
+        print(f"      first pass {time.monotonic() - t0:.1f} s")
+        conn = psycopg.connect(DB, autocommit=True)
+
+        j1 = jobs_of(conn, "M1")
+        check("scheduler created instant + profile jobs", set(j1) == {"instant", "profile"}, j1)
+        check("M1: both jobs done in one visit", all(v[0] == "done" for v in j1.values()), j1)
+        rd = {r[0]: r[1:] for r in q(conn, """SELECT obis, value, value_text, unit FROM readings r
+                                             JOIN meters m USING (meter_id) WHERE m.serial = 'M1'""")}
+        check("M1: register scaled, unit stored (230.5 V)", rd.get("1.0.32.7.0.255") == (230.5, None, "V"), rd)
+        check("M1: energy in meter units (5000 Wh)", rd.get("1.0.1.8.5.255") == (5000.0, None, "Wh"), rd)
+        check("M1: serial stored as text", rd.get("0.0.96.1.0.255") == (None, "9120944", None), rd)
+        check("M1: clock is not stored as a reading", "0.0.1.0.0.255" not in rd, rd)
+        clk = q(conn, "SELECT meter_time, drift_s FROM clock_checks c JOIN meters m USING (meter_id) WHERE m.serial='M1'")
+        check("M1: clock check stored, drift ~ -90 s", len(clk) == 1 and -120 < clk[0][1] < -85, clk)
+        lp = q(conn, """SELECT ts, vals, units FROM load_profile l JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' ORDER BY ts""")
+        want_ts = [(P0 + timedelta(minutes=15 * i)).replace(tzinfo=ZoneInfo(TZ)) for i in range(3)]
+        check("M1: 3 profile rows at meter-local times", [r[0] for r in lp] == want_ts, [r[0] for r in lp])
+        check("M1: profile column scaled with unit",
+              [r[1] for r in lp] == [{"1.0.32.7.0.255": v} for v in (230.0, 230.1, 230.2)]
+              and lp[0][2] == {"1.0.32.7.0.255": "V"}, lp)
+        res = j1["instant"][5]
+        check("M1: job result has counts, drift, duration",
+              res and res.get("read") == 3 and res.get("errors") == {} and "drift_s" in res and "seconds" in res, res)
+
+        j2 = jobs_of(conn, "M2")
+        check("M2 wrong password: failed at once, 1 attempt",
+              all(v[0] == "failed" and v[1] == 1 and v[2].startswith("association") for v in j2.values()), j2)
+        j3 = jobs_of(conn, "M3")
+        check("M3 offline board: jobs not claimed (queued, 0 attempts)",
+              set(j3) == {"instant", "profile"} and all(v[0] == "queued" and v[1] == 0 for v in j3.values()), j3)
+        j4 = jobs_of(conn, "M4")
+        check("M4 dropped link: backoff, failed after max_attempts (5)",
+              all(v[0] == "failed" and v[1] == 5 for v in j4.values()), j4)
+        j5 = jobs_of(conn, "M5")
+        check("M5 busy: requeued ~5 min later, attempt not counted",
+              all(v[0] == "queued" and v[1] == 0 and v[4] and "busy" in v[2] for v in j5.values()), j5)
+        holder.close()
+
+        # ---- gap-fill: a second profile read adds nothing
+        code, out = cli("enqueue", "M1", "profile")
+        service("--once").run_once()
+        j1 = jobs_of(conn, "M1")
+        n = q(conn, "SELECT count(*) FROM load_profile l JOIN meters m USING (meter_id) WHERE m.serial = 'M1'")[0][0]
+        check("gap-fill: second profile read done, no duplicate rows",
+              code == 0 and j1["profile"][0] == "done" and j1["profile"][5]["rows"] == 0 and n == 3, (out, j1, n))
+
+        # ---- exclusive claim: 8 workers race for one meter with two due jobs
+        cli("enqueue", "M1", "instant")
+        cli("enqueue", "M1", "profile")
+        svc = service()
+        svc.online = {"DEV1"}
+        got, barrier = [], threading.Barrier(8)
+
+        def racer(i):
+            with svc.connect_db() as c:
+                barrier.wait()
+                got.append(svc.claim(c, f"race:{i}"))
+        ts = [threading.Thread(target=racer, args=(i,)) for i in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        visits = [g for g in got if isinstance(g, dict)]
+        check("claim: one worker gets the meter, with both jobs",
+              len(visits) == 1 and sorted(j["kind"] for j in visits[0]["jobs"]) == ["instant", "profile"],
+              got)
+        conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE status = 'running'")
+
+        # ---- running service: board comes online -> its waiting jobs run first
+        svc = service()
+        th = threading.Thread(target=svc.run, daemon=True)
+        th.start()
+        time.sleep(1.5)
+        boards.append(Board("DEV3"))
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not all(v[0] == "done" for v in jobs_of(conn, "M3").values()):
+            time.sleep(0.3)
+        j3 = jobs_of(conn, "M3")
+        check("device online event: M3 jobs moved up and done",
+              all(v[0] == "done" and v[3] == 1 for v in j3.values()), j3)
+        svc.stop.set()
+        th.join(15)
+
+        code, out = cli("readings", "M1")
+        check("cli readings: kWh display, drift and profile summary",
+              code == 0 and "5.0" in out and "kWh" in out and "clock checked" in out
+              and "profile 1.0.94.91.0.255: 3 rows" in out, out)
+        code, out = cli("list", "jobs", "--meter", "M2")
+        check("cli list jobs", code == 0 and "failed" in out and "association" in out, out)
+        conn.close()
+    finally:
+        for b in boards:
+            b.close()
+        broker.terminate()
+        log = broker.communicate(timeout=10)[0]
+        if not all(results):
+            print("--- broker log (tail) ---\n" + "\n".join(log.splitlines()[-40:]))
+
+    ok = all(results)
+    print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

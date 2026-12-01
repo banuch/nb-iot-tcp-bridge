@@ -6,7 +6,7 @@ transparently over NB-IoT), opens an LN association with the Gurux library,
 reads the object list (0.0.40.0.0.255, class 15, attribute 2) and prints every
 object: OBIS code, interface class, version and description.
 
-  python dlms_worker.py [--host 127.0.0.1] [--port 4059] [--client 32] [--server 1]
+  python dlms_worker.py [--host 127.0.0.1] [--port 4059 | --device ID] [--client 32] [--server 1]
                         [--auth low] [--password Hello] [--timeout 30]
                         [--values] [--csv objects.csv] [--trace]
 
@@ -18,6 +18,7 @@ Exit code: 0 ok, 1 DLMS error, 2 connection error.
 """
 import argparse
 import csv
+import json
 import socket
 import sys
 import time
@@ -41,6 +42,17 @@ class LinkError(Exception):
     """TCP link to the broker failed or a frame timed out."""
 
 
+class DeviceUnavailable(LinkError):
+    """Broker router refused the OPEN: reason is unknown / offline / busy / bad_request."""
+    def __init__(self, device, reason):
+        super().__init__(f"device {device}: {reason}")
+        self.device, self.reason = device, reason
+
+
+ROUTER_PORT = 4100          # broker router port (all devices, OPEN by device ID)
+LEGACY_PORT = 4059          # default per-device legacy port
+
+
 class DlmsWorker:
     def __init__(self, args):
         self.args = args
@@ -52,11 +64,35 @@ class DlmsWorker:
 
     # ---------------------------------------------------------------- transport
     def connect(self):
+        """Connect to the broker. With args.device set, use the router port and OPEN that
+        device; otherwise the port is the device's legacy port (raw HDLC)."""
         try:
             self.sock = socket.create_connection((self.args.host, self.args.port), timeout=10)
         except OSError as e:
             raise LinkError(f"cannot connect to {self.args.host}:{self.args.port}: {e}") from e
         self.sock.settimeout(1.0)
+        device = getattr(self.args, "device", None)
+        if device:
+            self.open_device(device)
+
+    def open_device(self, device):
+        """Router handshake: OPEN line out, {"status":"ok"} line back."""
+        self.sock.sendall((json.dumps({"type": "OPEN", "deviceId": device}) + "\n").encode())
+        deadline = time.monotonic() + 15
+        buf = bytearray()
+        while b"\n" not in buf:
+            if len(buf) > 1024:
+                raise LinkError("bad router reply")
+            buf += self.recv(deadline)
+        line, rest = bytes(buf).split(b"\n", 1)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            raise LinkError(f"bad router reply {line[:80]!r}") from None
+        if msg.get("status") != "ok":
+            self.close()
+            raise DeviceUnavailable(device, msg.get("reason", "error"))
+        self.pending += rest            # bytes after the reply line belong to the meter
 
     def close(self):
         if self.sock:
@@ -171,6 +207,11 @@ def fmt_value(obj, value):
     return text
 
 
+def resolve_port(args):
+    if args.port is None:
+        args.port = ROUTER_PORT if args.device else LEGACY_PORT
+
+
 def class_name(obj):
     try:
         name = ObjectType(int(obj.objectType)).name
@@ -182,7 +223,9 @@ def class_name(obj):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=4059, help="broker localPort of the meter")
+    p.add_argument("--port", type=int, help="broker port: the meter's localPort (default 4059), "
+                   "or the router port (default 4100) with --device")
+    p.add_argument("--device", help="device ID: connect through the broker router port")
     p.add_argument("--client", type=int, default=32, help="client SAP (32 = reading client)")
     p.add_argument("--server", type=int, default=1, help="server logical address")
     p.add_argument("--auth", choices=sorted(AUTH), default="low")
@@ -192,12 +235,14 @@ def main():
     p.add_argument("--csv", help="write the object list to this CSV file")
     p.add_argument("--trace", action="store_true", help="print TX/RX frames as hex on stderr")
     args = p.parse_args()
+    resolve_port(args)
 
     w = DlmsWorker(args)
     t0 = time.monotonic()
     try:
         w.connect()
-        print(f"connected to {args.host}:{args.port}  client {args.client} / server {args.server}  auth {args.auth}")
+        print(f"connected to {args.host}:{args.port}" + (f" device {args.device}" if args.device else "")
+              + f"  client {args.client} / server {args.server}  auth {args.auth}")
         w.open_association()
         print(f"association open ({time.monotonic() - t0:.1f} s), reading object list 0.0.40.0.0.255 ...")
         objects = sorted(w.read_object_list(), key=lambda o: tuple(int(x) for x in o.logicalName.split(".")))
