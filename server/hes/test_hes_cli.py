@@ -120,7 +120,7 @@ else:
         check("import-devices", run("import-devices", p)[0] == 0)
 
     code, out, _ = run("list", "devices")
-    check("list devices shows boards and meter", code == 0 and "DEV9" in out and "9120944" in out and "(4 rows)" in out)
+    check("list devices shows boards and meter", code == 0 and "DEV9" in out and "9120944" in out and "(3 rows)" in out)
     code, out, _ = run("list", "objects", "--model", "AVON-3P")
     check("list objects", code == 0 and "1.0.99.1.0.255" in out and "(15 rows)" in out)
     code, out, _ = run("list", "models")
