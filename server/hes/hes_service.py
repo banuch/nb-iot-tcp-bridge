@@ -28,8 +28,9 @@ Trace: while meters.trace_until is in the future (hes_cli.py trace SERIAL), ever
 frame of the meter's sessions goes to meter_traces with its time, also for failed
 sessions; at most --trace-max-frames per visit, LLS password masked with '*'.
 Retention: every --prune-every hours, finished jobs older than --keep-jobs-days,
-events older than --keep-events-days and traces older than --keep-traces-days are
-deleted (0 = keep). Readings, profiles and clock checks are never pruned.
+events older than --keep-events-days, traces older than --keep-traces-days and
+audit rows older than --keep-audit-days are deleted (0 = keep). Readings, profiles
+and clock checks are never pruned.
 
 Retries: busy -> again in --busy-retry min, attempt not counted; offline / link
 error -> backoff --retry-base * 2^attempt (max 60 min), counted; association
@@ -70,7 +71,7 @@ from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -732,9 +733,14 @@ class Service:
         if c.keep_traces_days > 0:
             traces = conn.execute("DELETE FROM meter_traces WHERE ts < now() - %s * interval '1 day'",
                                   (c.keep_traces_days,)).rowcount
-        if jobs or events or traces:
-            log.info("retention: deleted %d finished job(s), %d event(s), %d trace frame(s)", jobs, events, traces)
-        return jobs, events, traces
+        audit = 0
+        if c.keep_audit_days > 0:
+            audit = conn.execute("DELETE FROM audit_log WHERE ts < now() - %s * interval '1 day'",
+                                 (c.keep_audit_days,)).rowcount
+        if jobs or events or traces or audit:
+            log.info("retention: deleted %d finished job(s), %d event(s), %d trace frame(s), %d audit row(s)",
+                     jobs, events, traces, audit)
+        return jobs, events, traces, audit
 
     def scheduler(self):
         conn = None
@@ -829,6 +835,8 @@ def build_parser():
                    help="frames stored per traced visit, the rest is counted only (5000)")
     p.add_argument("--keep-events-days", type=float, default=180,
                    help="delete meter events older than this (180, 0 = keep)")
+    p.add_argument("--keep-audit-days", type=float, default=365,
+                   help="delete audit log rows (CLI / API changes) older than this (365, 0 = keep)")
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
     p.add_argument("--once", action="store_true", help="one pass: schedule, prune, run claimable jobs, exit")
     p.add_argument("--log-level", default="INFO")

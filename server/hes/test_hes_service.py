@@ -156,7 +156,7 @@ def jobs_of(conn, serial):
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -337,7 +337,7 @@ def main():
                         VALUES (now() - interval '200 days', %s, 'busy', 'old')""", (mid,))
         before_jobs = q(conn, "SELECT count(*) FROM jobs")[0][0]
         before_ev = q(conn, "SELECT count(*) FROM meter_events")[0][0]
-        pj, pe, _ = service().prune(conn)
+        pj, pe, _, _ = service().prune(conn)
         check("retention: old job and old event deleted, recent kept",
               (pj, pe) == (1, 1) and q(conn, "SELECT count(*) FROM jobs")[0][0] == before_jobs - 1
               and q(conn, "SELECT count(*) FROM meter_events")[0][0] == before_ev - 1, (pj, pe))
@@ -462,7 +462,7 @@ def main():
                         SELECT ts - interval '8 days', meter_id, visit_id, job_id, seq, dir, frame
                         FROM meter_traces WHERE visit_id = %s""", (t1[0][0],))
         conn.execute("DELETE FROM meter_traces WHERE visit_id = %s AND ts > now() - interval '1 day'", (t1[0][0],))
-        _, _, pt = service().prune(conn)
+        _, _, pt, _ = service().prune(conn)
         check("retention: traces older than 7 days deleted", pt == len(t1) and len(tr("M1")) == 3, (pt, len(t1)))
 
         code, out = cli("readings", "M1")

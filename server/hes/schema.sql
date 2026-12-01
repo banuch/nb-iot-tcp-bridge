@@ -265,4 +265,40 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '5') ON CONFLICT (key) DO UPDATE SET value = '5';
+-- ---- v6: API tokens and audit log --------------------------------------------
+-- Tokens for hes_api.py, created with hes_cli.py add-token (shown once). Only the
+-- SHA-256 of the token is stored: it is 32 random bytes, so a slow hash adds nothing.
+-- Roles: viewer reads; operator also queues reads and traces; admin also reads the audit log.
+CREATE TABLE IF NOT EXISTS api_tokens (
+  token_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name         text NOT NULL UNIQUE CHECK (name ~ '^[A-Za-z0-9_.:-]{1,64}$'),
+  role         text NOT NULL CHECK (role IN ('viewer', 'operator', 'admin')),
+  token_hash   bytea NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+  created_by   text,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz,
+  last_used_at timestamptz,
+  revoked_at   timestamptz
+);
+
+-- Changes made by people (CLI and API), not by the service: the service's own
+-- record is jobs and meter_events. ok = false: the API refused the request.
+CREATE TABLE IF NOT EXISTS audit_log (
+  ts      timestamptz NOT NULL DEFAULT now(),
+  actor   text NOT NULL,                -- OS user (cli) or token name (api)
+  source  text NOT NULL CHECK (source IN ('cli', 'api')),
+  action  text NOT NULL,                -- CLI command or API action, e.g. enqueue, trace
+  target  text,                         -- meter serial, group, schedule, device, token
+  details jsonb,
+  ok      boolean NOT NULL DEFAULT true
+);
+CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts DESC);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM schema_meta WHERE key = 'timescaledb' AND value = 'on') THEN
+    PERFORM create_hypertable('audit_log', 'ts', if_not_exists => TRUE, migrate_data => TRUE);
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '6') ON CONFLICT (key) DO UPDATE SET value = '6';

@@ -17,7 +17,7 @@ Commands:
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
-  list devices|models|meters|objects|jobs|groups|schedules [--model NAME] [--meter SERIAL] [--status S]
+  list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
   enqueue SERIAL instant|profile|clock [--from T --to T]
                                              read a meter now (the HES service runs it)
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
@@ -46,12 +46,23 @@ Commands:
   import-devices devices.json                add / update boards from a broker devices.json
   export-devices [--out devices.json]        write the broker's devices.json (enabled
                                              boards only, atomic); the broker reloads it
+  add-token NAME --role viewer|operator|admin [--expires 90d]
+                                             API token for hes_api.py; printed once, only
+                                             its hash is stored
+  revoke-token NAME                          the token stops working at once
+  list tokens                                name, role, created, expires, last used, state
+  audit [--actor A] [--action X] [--target T] [--limit 50]
+                                             who changed what (CLI and API), newest first
+
+Every command that changes something is written to the audit log (actor = OS user);
+secrets and passwords are not.
 
 The broker stays database-free: it reads devices.json and reloads it when the
 file changes, so the DB can be down without dropping meters.
 """
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -162,6 +173,19 @@ def parse_at(text):
 def check_name(name, what):
     if not DEVICE_RE.match(name):
         raise UsageError(f"bad {what} name {name!r}: 1-64 of A-Z a-z 0-9 _ . : -")
+
+
+ROLES = ("viewer", "operator", "admin")
+TOKEN_PREFIX = "hes_"
+MAX_TRACE_HOURS = 72
+
+
+def new_token():
+    return TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode()).digest()
 
 
 def table(rows, headers):
@@ -287,7 +311,9 @@ def cmd_set_meter(conn, a):
 
 
 def cmd_list(conn, a):
-    if a.what == "devices":
+    if a.what == "tokens":
+        list_tokens(conn)
+    elif a.what == "devices":
         rows = conn.execute("""SELECT d.device_id, d.enabled, d.local_port, m.serial, d.notes
                                FROM devices d LEFT JOIN meters m USING (device_id)
                                ORDER BY d.device_id""").fetchall()
@@ -459,6 +485,37 @@ def os_user():
         return None
 
 
+def audit(conn, actor, source, action, target=None, details=None, ok=True):
+    conn.execute("INSERT INTO audit_log (actor, source, action, target, details, ok) VALUES (%s, %s, %s, %s, %s, %s)",
+                 (actor or "unknown", source, action, target,
+                  None if details is None else json.dumps(details, default=str), ok))
+
+
+def enqueue_job(conn, meter_id, kind, params, source, requested_by):
+    """Queue a read now. Returns the job id, or None when one is already running.
+    An already queued job of the kind is moved to now instead of adding a second one."""
+    row = conn.execute(
+        """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by)
+           VALUES (%s, %s, %s, 1, %s, %s)
+           ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
+           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params,
+                         source = EXCLUDED.source, requested_by = EXCLUDED.requested_by
+             WHERE jobs.status = 'queued'
+           RETURNING job_id""", (meter_id, kind, json.dumps(params), source, requested_by)).fetchone()
+    return row[0] if row else None
+
+
+def set_trace(conn, meter_id, hours):
+    """hours None: trace off. Returns trace_until (None when off)."""
+    if hours is None:
+        conn.execute("UPDATE meters SET trace_until = NULL WHERE meter_id = %s", (meter_id,))
+        return None
+    if not 0 < hours <= MAX_TRACE_HOURS:
+        raise UsageError(f"hours must be more than 0 and at most {MAX_TRACE_HOURS}")
+    return conn.execute("""UPDATE meters SET trace_until = now() + %s * interval '1 hour'
+                           WHERE meter_id = %s RETURNING trace_until""", (hours, meter_id)).fetchone()[0]
+
+
 def cmd_status(conn, a):
     rows = conn.execute(
         """SELECT serial, device_id,
@@ -474,21 +531,15 @@ def cmd_status(conn, a):
                  "trace_until"])
 
 
-MAX_TRACE_HOURS = 72
-
-
 def cmd_trace(conn, a):
     mid = meter_id_of(conn, a.serial)
     if a.off:
-        conn.execute("UPDATE meters SET trace_until = NULL WHERE meter_id = %s", (mid,))
+        set_trace(conn, mid, None)
         print(f"trace off for meter {a.serial}")
         return
-    if not 0 < a.hours <= MAX_TRACE_HOURS:
-        raise UsageError(f"--hours must be more than 0 and at most {MAX_TRACE_HOURS}")
-    until = conn.execute("""UPDATE meters SET trace_until = now() + %s * interval '1 hour'
-                            WHERE meter_id = %s RETURNING to_char(trace_until, 'YYYY-MM-DD HH24:MI:SS')""",
-                         (a.hours, mid)).fetchone()[0]
-    print(f"trace on for meter {a.serial} until {until}: the next sessions are stored (hes_cli.py traces {a.serial})")
+    until = set_trace(conn, mid, a.hours)
+    print(f"trace on for meter {a.serial} until {until:%Y-%m-%d %H:%M:%S}: the next sessions are stored "
+          f"(hes_cli.py traces {a.serial})")
 
 
 def cmd_traces(conn, a):
@@ -558,16 +609,9 @@ def cmd_enqueue(conn, a):
         params["to"] = a.end
     if params and a.kind != "profile":
         raise UsageError("--from / --to only apply to profile jobs")
-    row = conn.execute(
-        """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by)
-           VALUES (%s, %s, %s, 1, 'cli', %s)
-           ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
-           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params,
-                         source = EXCLUDED.source, requested_by = EXCLUDED.requested_by
-             WHERE jobs.status = 'queued'
-           RETURNING job_id""", (mid, a.kind, json.dumps(params), os_user())).fetchone()
-    if row:
-        print(f"job {row[0]}: {a.kind} for meter {a.serial} queued now")
+    job_id = enqueue_job(conn, mid, a.kind, params, "cli", os_user())
+    if job_id:
+        print(f"job {job_id}: {a.kind} for meter {a.serial} queued now")
     else:
         print(f"a {a.kind} job for meter {a.serial} is already running")
 
@@ -628,6 +672,70 @@ def cmd_export_devices(conn, a):
     print(f"{len(rows)} enabled devices written to {a.out}")
 
 
+def cmd_add_token(conn, a):
+    check_name(a.name, "token")
+    if conn.execute("SELECT 1 FROM api_tokens WHERE name = %s", (a.name,)).fetchone():
+        raise UsageError(f"token {a.name} exists (revoke it and add one with another name)")
+    expires = parse_duration(a.expires) if a.expires else None
+    token = new_token()
+    conn.execute("""INSERT INTO api_tokens (name, role, token_hash, created_by, expires_at)
+                    VALUES (%s, %s, %s, %s, now() + %s)""", (a.name, a.role, hash_token(token), os_user(), expires))
+    print(f"token {a.name} ({a.role})" + (f", expires in {fmt_duration(expires)}" if expires else ", no expiry"))
+    print(f"token: {token}")
+    print("shown only now: store it where the API client keeps its secrets")
+
+
+def cmd_revoke_token(conn, a):
+    if conn.execute("UPDATE api_tokens SET revoked_at = now() WHERE name = %s AND revoked_at IS NULL",
+                    (a.name,)).rowcount != 1:
+        raise UsageError(f"no active token {a.name}")
+    print(f"token {a.name} revoked")
+
+
+def list_tokens(conn):
+    rows = conn.execute(
+        """SELECT name, role, created_by, to_char(created_at, 'YYYY-MM-DD HH24:MI'),
+                  to_char(expires_at, 'YYYY-MM-DD HH24:MI'), to_char(last_used_at, 'YYYY-MM-DD HH24:MI'),
+                  CASE WHEN revoked_at IS NOT NULL THEN 'revoked'
+                       WHEN expires_at <= now() THEN 'expired' ELSE 'active' END
+           FROM api_tokens ORDER BY name""").fetchall()
+    table(rows, ["token", "role", "created_by", "created", "expires", "last_used", "state"])
+
+
+def cmd_audit(conn, a):
+    where, vals = [], []
+    for col, val in (("actor", a.actor), ("action", a.action), ("target", a.target)):
+        if val:
+            where.append(f"{col} = %s"); vals.append(val)
+    rows = conn.execute(
+        """SELECT to_char(ts, 'YYYY-MM-DD HH24:MI:SS'), source, actor, action, target,
+                  CASE WHEN ok THEN 'ok' ELSE 'refused' END, left(coalesce(details::text, ''), 80)
+           FROM audit_log""" + (" WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY ts DESC LIMIT %s", (*vals, a.limit)).fetchall()
+    table(rows, ["time", "source", "actor", "action", "target", "result", "details"])
+
+
+# Commands that change something: an audit_log row in the same transaction, so a
+# change and its audit row are committed together. Value: the argument naming the target.
+AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model": "name", "add-meter": "serial",
+           "set-meter": "serial", "enqueue": "serial", "add-group": "name", "group-add": "name",
+           "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name",
+           "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
+           "revoke-token": "name"}
+SECRET_ARGS = {"secret", "password"}
+
+
+def audit_details(a):
+    """The command's options without the connection, the target and any secret."""
+    target = AUDITED.get(a.cmd)
+    out = {}
+    for k, v in vars(a).items():
+        if k in ("fn", "db", "cmd", target) or v is None or v is False:
+            continue
+        out[k] = "***" if k in SECRET_ARGS else v
+    return out or None
+
+
 # ---------------- main -------------------------------------------------------
 
 def build_parser():
@@ -669,7 +777,8 @@ def build_parser():
             g.add_argument("--disable", dest="enabled", action="store_const", const=False)
 
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
-    s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs", "groups", "schedules"])
+    s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs", "groups", "schedules",
+                                      "tokens"])
     s.add_argument("--model")
     s.add_argument("--meter", help="jobs: meter serial"); s.add_argument("--status", help="jobs: status")
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
@@ -739,6 +848,17 @@ def build_parser():
     s = sub.add_parser("export-devices"); s.set_defaults(fn=cmd_export_devices)
     s.add_argument("--out", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                  "devices.json"))
+
+    s = sub.add_parser("add-token"); s.set_defaults(fn=cmd_add_token)
+    s.add_argument("name"); s.add_argument("--role", choices=ROLES, required=True)
+    s.add_argument("--expires", help="lifetime, e.g. 90d (default: no expiry)")
+    s = sub.add_parser("revoke-token"); s.set_defaults(fn=cmd_revoke_token)
+    s.add_argument("name")
+
+    s = sub.add_parser("audit"); s.set_defaults(fn=cmd_audit)
+    s.add_argument("--actor"); s.add_argument("--action", help="command / API action, e.g. enqueue")
+    s.add_argument("--target", help="meter serial, group, schedule, device or token")
+    s.add_argument("--limit", type=int, default=50, help="rows (default 50)")
     return p
 
 
@@ -747,6 +867,9 @@ def main(argv=None):
     try:
         with connect(a.db) as conn:   # one transaction; commits on success
             a.fn(conn, a)
+            if a.cmd in AUDITED:
+                target = AUDITED[a.cmd]
+                audit(conn, os_user(), "cli", a.cmd, getattr(a, target) if target else None, audit_details(a))
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
