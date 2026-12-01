@@ -9,34 +9,73 @@
 //    broker -> {"status":"ok"}\n            (or {"status":"error",...} + close)
 //  then raw bytes both ways.
 //
-//  DLMS clients (Gurux Director, dlms_worker, ...) connect to the device's
-//  local port from devices.json (e.g. 127.0.0.1:4059) and talk HDLC as if
-//  the meter were on a TCP serial server. One client per device at a time;
-//  a new client replaces the old one.
+//  DLMS clients reach a meter in one of two ways:
+//
+//  1. Router port (ROUTER_PORT, default 4100) -- one port for all devices:
+//       client -> {"type":"OPEN","deviceId":".."}\n
+//       broker -> {"status":"ok"}\n                then raw bytes both ways
+//              or {"status":"error","reason":"unknown|offline|busy|bad_request"}\n + close
+//     One session per device: while a client is attached, others get "busy".
+//
+//  2. Legacy per-device port (optional "localPort" in devices.json), e.g.
+//     127.0.0.1:4059 for Gurux Director. Raw HDLC from the first byte. The
+//     newest legacy client replaces an older legacy client (a dead manual
+//     session must not block the meter), but never a router session.
+//
+//  A client idle for CLIENT_IDLE_MS (no bytes either way) is closed, so a
+//  stale session cannot hold a device forever. When the device drops, its
+//  client is closed too.
+//
+//  Status (STATUS_PORT, default 4101, HTTP on CLIENT_HOST):
+//    GET /health   -> {"ok":true,...}
+//    GET /devices  -> [{deviceId, online, since, peer, lastSeen, session}, ...]
+//    GET /events   -> newline-delimited JSON stream of events:
+//                     device_online, device_offline, device_rejected,
+//                     session_open, session_close
 //
 //  Usage:  node bridge_broker.js [devices.json]
 //  Env:    DEVICE_PORT=5000  DEVICE_HOST=::  CLIENT_HOST=127.0.0.1
+//          ROUTER_PORT=4100  STATUS_PORT=4101  (0 disables either)
+//          CLIENT_IDLE_MS=300000  LOG_FRAMES=1 (0 = no per-frame hex log)
 // =============================================================================
 'use strict';
 const net = require('net');
+const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const DEVICE_PORT = parseInt(process.env.DEVICE_PORT || '5000', 10);
-const DEVICE_HOST = process.env.DEVICE_HOST || '::';
-const CLIENT_HOST = process.env.CLIENT_HOST || '127.0.0.1';
+const env = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d : process.env[k]);
+const DEVICE_PORT = parseInt(env('DEVICE_PORT', '5000'), 10);
+const DEVICE_HOST = env('DEVICE_HOST', '::');
+const CLIENT_HOST = env('CLIENT_HOST', '127.0.0.1');
+const ROUTER_PORT = parseInt(env('ROUTER_PORT', '4100'), 10);
+const STATUS_PORT = parseInt(env('STATUS_PORT', '4101'), 10);
+const CLIENT_IDLE_MS = parseInt(env('CLIENT_IDLE_MS', '300000'), 10);
+const LOG_FRAMES = env('LOG_FRAMES', '1') !== '0';
 const HELLO_TIMEOUT_MS = 30000;   // NB-IoT is slow; challenge -> hello can take seconds
+const OPEN_TIMEOUT_MS = 10000;    // router client must send OPEN promptly (it is local)
 const devicesFile = process.argv[2] || __dirname + '/devices.json';
 
-// devices.json: { "<deviceId>": { "secret": "...", "localPort": 4059 }, ... }
+// devices.json: { "<deviceId>": { "secret": "...", "localPort": 4059 }, ... }  (localPort optional)
 const devices = JSON.parse(fs.readFileSync(devicesFile, 'utf8'));
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const hex = (b, max = 64) => b.subarray(0, max).toString('hex').replace(/(..)/g, '$1 ').trim() + (b.length > max ? ' ...' : '');
 
-// deviceId -> { dev: socket|null, client: socket|null }
+// deviceId -> { dev, peer, since, lastSeen, client, session }
+//   session = { via: 'router'|'legacy', peer, since, up, down } while a client is attached
 const links = {};
-for (const id of Object.keys(devices)) links[id] = { dev: null, client: null };
+for (const id of Object.keys(devices)) {
+  links[id] = { dev: null, peer: null, since: null, lastSeen: null, client: null, session: null };
+}
+
+// ---------------- Events ----------------------------------------------------
+const listeners = new Set();
+function emit(type, fields) {
+  const ev = { ts: new Date().toISOString(), type, ...fields };
+  const line = JSON.stringify(ev) + '\n';
+  for (const res of listeners) res.write(line);
+}
 
 function safeEqualHex(a, b) {
   const x = Buffer.from(a || '', 'hex'), y = Buffer.from(b || '', 'hex');
@@ -65,23 +104,34 @@ net.createServer((sock) => {
     clearTimeout(helloTimer);
     let msg;
     try { msg = JSON.parse(line); } catch { msg = {}; }
-    const cfg = devices[msg.deviceId];
+    const cfg = Object.prototype.hasOwnProperty.call(devices, msg.deviceId) ? devices[msg.deviceId] : null;
     const want = cfg && crypto.createHmac('sha256', cfg.secret).update(`${msg.deviceId}|${nonce}`).digest('hex');
     if (msg.type !== 'BRIDGE_HELLO' || !cfg || !safeEqualHex(msg.signature, want)) {
       log(`device ${peer} rejected (id=${msg.deviceId})`);
+      emit('device_rejected', { deviceId: typeof msg.deviceId === 'string' ? msg.deviceId : null, peer });
       sock.end(JSON.stringify({ status: 'error', reason: 'auth' }) + '\n');
       return;
     }
     id = msg.deviceId;
     const link = links[id];
-    if (link.dev) { log(`device ${id}: replacing old connection`); link.dev.destroy(); }
+    if (link.dev) {
+      log(`device ${id}: replacing old connection`);
+      const old = link.dev;
+      link.dev = null;
+      old.destroy();
+      dropClient(id, 'device reconnected');
+    }
     link.dev = sock;
+    link.peer = peer;
+    link.since = link.lastSeen = new Date().toISOString();
     sock.write(JSON.stringify({ status: 'ok' }) + '\n');
-    log(`device ${id} online ${peer} -> clients on ${CLIENT_HOST}:${cfg.localPort}`);
+    log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : ''));
+    emit('device_online', { deviceId: id, peer });
     sock.removeListener('data', onHandshake);
     sock.on('data', (d) => {
-      log(`${id} meter->client ${d.length} B: ${hex(d)}`);
-      if (link.client) link.client.write(d);
+      link.lastSeen = new Date().toISOString();
+      if (LOG_FRAMES) log(`${id} meter->client ${d.length} B: ${hex(d)}`);
+      if (link.client) { link.client.write(d); link.session.down += d.length; }
       else log(`${id} no client connected - ${d.length} B dropped`);
     });
     if (rest.length) sock.emit('data', rest);
@@ -89,26 +139,126 @@ net.createServer((sock) => {
   sock.on('data', onHandshake);
   sock.on('close', () => {
     clearTimeout(helloTimer);
-    if (id && links[id].dev === sock) { links[id].dev = null; log(`device ${id} offline`); }
+    if (id && links[id].dev === sock) {
+      const link = links[id];
+      link.dev = null;
+      link.peer = link.since = null;
+      log(`device ${id} offline`);
+      emit('device_offline', { deviceId: id, peer });
+      dropClient(id, 'device offline');
+    }
   });
   sock.on('error', (e) => log(`device ${id || peer} error ${e.message}`));
 }).listen(DEVICE_PORT, DEVICE_HOST, () => log(`devices: listening on [${DEVICE_HOST}]:${DEVICE_PORT}`));
 
-// ---------------- Client side (one port per device) ------------------------
+// ---------------- Client sessions -------------------------------------------
+function dropClient(id, reason) {
+  const c = links[id].client;
+  if (c) { log(`${id}: closing client (${reason})`); c.destroy(); }
+}
+
+// Attach socket c (already past any OPEN line) as the device's client; `rest`
+// holds bytes that arrived after the OPEN line and go to the meter.
+function attachClient(id, c, via, rest) {
+  const link = links[id];
+  const peer = `[${c.remoteAddress}]:${c.remotePort}`;
+  const session = { via, peer, since: new Date().toISOString(), up: 0, down: 0 };
+  const started = Date.now();
+  link.client = c;
+  link.session = session;
+  c.setNoDelay(true);
+  if (CLIENT_IDLE_MS > 0) {
+    c.setTimeout(CLIENT_IDLE_MS, () => { log(`${id}: client idle ${CLIENT_IDLE_MS} ms - closing`); c.destroy(); });
+  }
+  log(`${id}: client connected via ${via} ${peer}`);
+  emit('session_open', { deviceId: id, via, peer });
+  const toMeter = (d) => {
+    if (LOG_FRAMES) log(`${id} client->meter ${d.length} B: ${hex(d)}`);
+    if (link.dev) { link.dev.write(d); session.up += d.length; }
+  };
+  c.on('data', toMeter);
+  c.on('close', () => {
+    if (link.client === c) { link.client = null; link.session = null; }
+    log(`${id}: client closed (${session.up} B up, ${session.down} B down)`);
+    emit('session_close', { deviceId: id, via, peer, up: session.up, down: session.down, ms: Date.now() - started });
+  });
+  c.on('error', () => {});
+  if (rest && rest.length) toMeter(rest);
+}
+
+// Router port: {"type":"OPEN","deviceId":".."}\n then raw bytes
+function routerReply(c, status, reason) {
+  c.end(JSON.stringify(reason ? { status, reason } : { status }) + '\n');
+}
+
+if (ROUTER_PORT > 0) net.createServer((c) => {
+  let buf = Buffer.alloc(0);
+  c.on('error', () => {});
+  const timer = setTimeout(() => routerReply(c, 'error', 'bad_request'), OPEN_TIMEOUT_MS);
+  const onOpen = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    const nl = buf.indexOf(0x0a);
+    if (nl < 0) {
+      if (buf.length > 1024) { clearTimeout(timer); c.removeListener('data', onOpen); routerReply(c, 'error', 'bad_request'); }
+      return;
+    }
+    clearTimeout(timer);
+    c.removeListener('data', onOpen);
+    let msg;
+    try { msg = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch { msg = {}; }
+    const id = msg && msg.deviceId;
+    if (!msg || msg.type !== 'OPEN' || typeof id !== 'string') return routerReply(c, 'error', 'bad_request');
+    if (!Object.prototype.hasOwnProperty.call(links, id)) return routerReply(c, 'error', 'unknown');
+    const link = links[id];
+    if (!link.dev) { log(`${id}: router client refused - device offline`); return routerReply(c, 'error', 'offline'); }
+    if (link.client) { log(`${id}: router client refused - busy (${link.session.via})`); return routerReply(c, 'error', 'busy'); }
+    c.write(JSON.stringify({ status: 'ok' }) + '\n');
+    attachClient(id, c, 'router', buf.subarray(nl + 1));
+  };
+  c.on('data', onOpen);
+}).listen(ROUTER_PORT, CLIENT_HOST, () => log(`router: DLMS clients on ${CLIENT_HOST}:${ROUTER_PORT}`));
+
+// Legacy: one port per device that has "localPort"
 for (const [id, cfg] of Object.entries(devices)) {
+  if (!cfg.localPort) continue;
   net.createServer((c) => {
     const link = links[id];
-    if (!link.dev) { log(`${id}: client refused - device offline`); c.end(); return; }
-    // Newest client wins: a dead/half-closed old client must not block the meter.
-    if (link.client) { log(`${id}: new client replaces old one`); link.client.destroy(); }
-    link.client = c;
-    c.setNoDelay(true);
-    log(`${id}: client connected`);
-    c.on('data', (d) => {
-      log(`${id} client->meter ${d.length} B: ${hex(d)}`);
-      if (link.dev) link.dev.write(d);
-    });
-    c.on('close', () => { if (link.client === c) link.client = null; log(`${id}: client closed`); });
     c.on('error', () => {});
-  }).listen(cfg.localPort, CLIENT_HOST, () => log(`${id}: DLMS clients on ${CLIENT_HOST}:${cfg.localPort}`));
+    if (!link.dev) { log(`${id}: client refused - device offline`); c.end(); return; }
+    if (link.client) {
+      if (link.session.via !== 'legacy') { log(`${id}: legacy client refused - busy (${link.session.via})`); c.end(); return; }
+      // Newest legacy client wins: a dead/half-closed old one must not block the meter.
+      log(`${id}: new client replaces old one`);
+      link.client.destroy();
+    }
+    attachClient(id, c, 'legacy');
+  }).listen(cfg.localPort, CLIENT_HOST, () => log(`${id}: legacy DLMS clients on ${CLIENT_HOST}:${cfg.localPort}`));
 }
+
+// ---------------- Status HTTP -----------------------------------------------
+function deviceStatus(id) {
+  const l = links[id];
+  return {
+    deviceId: id, online: !!l.dev, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
+    session: l.session ? { via: l.session.via, since: l.session.since } : null,
+  };
+}
+
+if (STATUS_PORT > 0) http.createServer((req, res) => {
+  const json = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+  if (req.method !== 'GET') return json(405, { error: 'method' });
+  const url = req.url.split('?')[0];
+  if (url === '/health') {
+    const all = Object.keys(links);
+    return json(200, { ok: true, devices: all.length, online: all.filter((id) => links[id].dev).length });
+  }
+  if (url === '/devices') return json(200, Object.keys(links).map(deviceStatus));
+  if (url === '/events') {
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-cache' });
+    res.write(JSON.stringify({ ts: new Date().toISOString(), type: 'hello' }) + '\n');
+    listeners.add(res);
+    req.on('close', () => listeners.delete(res));
+    return;
+  }
+  json(404, { error: 'not found' });
+}).listen(STATUS_PORT, CLIENT_HOST, () => log(`status: http://${CLIENT_HOST}:${STATUS_PORT}/devices`));

@@ -1,23 +1,30 @@
 #!/usr/bin/env node
-// Local test for bridge_broker.js: fake device (acts as meter) + DLMS client.
+// Local test for bridge_broker.js: fake devices (act as meters) + DLMS clients
+// on the legacy per-device port and on the router port, plus the status API.
 //   node test/test_broker.js   (or: npm test)
 'use strict';
 const net = require('net');
+const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const DEV_PORT = 14100, CLI_PORT = 14059;
+const DEV_PORT = 14100, CLI_PORT = 14059, ROUTER_PORT = 14101, STATUS_PORT = 14102, IDLE_MS = 1500;
 const cfgPath = path.join(os.tmpdir(), 'bridge_test_devices.json');
-fs.writeFileSync(cfgPath, JSON.stringify({ DEV1: { secret: 's3cret', localPort: CLI_PORT } }));
+fs.writeFileSync(cfgPath, JSON.stringify({
+  DEV1: { secret: 's3cret', localPort: CLI_PORT },
+  DEV2: { secret: 'other' },                       // router only, no legacy port
+}));
 
 const SNRM = Buffer.from('7EA00703419 35A647E'.replace(/ /g, ''), 'hex');
 const UA = Buffer.from('7EA020410373 3E9D818014050200800602008007040000000108040000 0001CE6A7E'.replace(/ /g, ''), 'hex');
 
 const broker = spawn(process.execPath, [path.join(__dirname, '..', 'bridge_broker.js'), cfgPath], {
-  env: { ...process.env, DEVICE_PORT: DEV_PORT, DEVICE_HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  env: { ...process.env, DEVICE_PORT: DEV_PORT, DEVICE_HOST: '127.0.0.1', ROUTER_PORT, STATUS_PORT,
+    CLIENT_IDLE_MS: IDLE_MS, LOG_FRAMES: '0' },
+  stdio: ['ignore', 'pipe', 'inherit'] });
 let brokerLog = '';
 broker.stdout.on('data', (d) => { brokerLog += d; });
 
@@ -25,7 +32,7 @@ const results = [];
 const check = (name, ok) => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function fakeDevice(secret, meterReply) {
+function fakeDevice(id, secret, meterReply) {
   return new Promise((resolve) => {
     const s = net.connect(DEV_PORT, '127.0.0.1');
     let buf = '', state = 'challenge';
@@ -39,38 +46,100 @@ function fakeDevice(secret, meterReply) {
       const line = buf.slice(0, buf.indexOf('\n')); buf = '';
       const m = JSON.parse(line);
       if (state === 'challenge') {
-        const sig = crypto.createHmac('sha256', secret).update(`DEV1|${m.nonce}`).digest('hex');
-        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: 'DEV1', signature: sig }) + '\n');
+        const sig = crypto.createHmac('sha256', secret).update(`${id}|${m.nonce}`).digest('hex');
+        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: id, signature: sig }) + '\n');
         state = 'hello';
       } else if (state === 'hello') {
         state = 'raw';
         resolve({ sock: s, status: m.status });
       }
     });
+    s.on('error', () => {});
     s.on('close', () => resolve({ sock: s, status: 'closed' }));
   });
 }
 
+// Router client: sends OPEN (optionally with payload in the same write) and
+// resolves with { status, reason, sock, data() } once the reply line arrives.
+function routerOpen(deviceId, payload, raw) {
+  return new Promise((resolve) => {
+    const c = net.connect(ROUTER_PORT, '127.0.0.1', () => {
+      const open = raw !== undefined ? Buffer.from(raw) : Buffer.from(JSON.stringify({ type: 'OPEN', deviceId }) + '\n');
+      c.write(payload ? Buffer.concat([open, payload]) : open);
+    });
+    let buf = Buffer.alloc(0), reply = null, closed = false;
+    c.on('error', () => {});
+    c.on('close', () => { closed = true; if (!reply) resolve({ status: 'closed', sock: c }); });
+    c.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (reply) return;
+      const nl = buf.indexOf(0x0a);
+      if (nl < 0) return;
+      reply = JSON.parse(buf.subarray(0, nl).toString());
+      buf = buf.subarray(nl + 1);
+      resolve({ ...reply, sock: c, data: () => buf, closed: () => closed });
+    });
+  });
+}
+
+const waitClose = (sock, ms) => new Promise((resolve) => {
+  if (sock.destroyed) return resolve(true);
+  sock.on('close', () => resolve(true));
+  setTimeout(() => resolve(false), ms);
+});
+
+function getJson(p) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: STATUS_PORT, path: p }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => resolve(JSON.parse(body)));
+    }).on('error', reject);
+  });
+}
+
+function eventStream() {
+  const events = [];
+  const req = http.get({ host: '127.0.0.1', port: STATUS_PORT, path: '/events' }, (res) => {
+    let buf = '';
+    res.on('data', (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) { events.push(JSON.parse(buf.slice(0, nl))); buf = buf.slice(nl + 1); }
+    });
+  });
+  req.on('error', () => {});
+  return { events, close: () => req.destroy() };
+}
+
 (async () => {
   await sleep(500);
+  const ev = eventStream();
+  await sleep(100);
 
-  const bad = await fakeDevice('wrong', UA);
+  // ---- router before the device is online
+  check('router: unknown device -> "unknown"', (await routerOpen('NOPE')).reason === 'unknown');
+  check('router: device offline -> "offline"', (await routerOpen('DEV1')).reason === 'offline');
+  check('router: garbage OPEN line -> "bad_request"', (await routerOpen(null, null, 'hello\n')).reason === 'bad_request');
+
+  // ---- device auth
+  const bad = await fakeDevice('DEV1', 'wrong', UA);
   check('wrong secret is rejected', bad.status === 'error');
   bad.sock.destroy();
 
-  const dev = await fakeDevice('s3cret', UA);
+  const dev = await fakeDevice('DEV1', 's3cret', UA);
   check('right secret is accepted', dev.status === 'ok');
   await sleep(100);
 
+  // ---- legacy port (unchanged behaviour)
   const reply = await new Promise((resolve) => {
     const c = net.connect(CLI_PORT, '127.0.0.1', () => c.write(SNRM));
     let got = Buffer.alloc(0);
     c.on('data', (d) => { got = Buffer.concat([got, d]); if (got.length >= UA.length) { c.end(); resolve(got); } });
     setTimeout(() => { c.destroy(); resolve(got); }, 2000);
   });
-  check('client SNRM reaches meter and UA comes back byte-identical', reply.equals(UA));
+  check('legacy: client SNRM reaches meter and UA comes back byte-identical', reply.equals(UA));
 
-  // binary safety: all 256 byte values round-trip device -> client
   const all = Buffer.from([...Array(256).keys()]);
   const echo = await new Promise((resolve) => {
     const c = net.connect(CLI_PORT, '127.0.0.1');
@@ -79,16 +148,70 @@ function fakeDevice(secret, meterReply) {
     c.on('connect', () => setTimeout(() => dev.sock.write(all), 100));
     setTimeout(() => { c.destroy(); resolve(got); }, 2000);
   });
-  check('all 256 byte values pass unchanged', echo.equals(all));
+  check('legacy: all 256 byte values pass unchanged', echo.equals(all));
+  await sleep(100);
 
+  const l1 = net.connect(CLI_PORT, '127.0.0.1'); l1.on('error', () => {});
+  await sleep(150);
+  const l2 = net.connect(CLI_PORT, '127.0.0.1'); l2.on('error', () => {});
+  check('legacy: newest legacy client replaces the older one', await waitClose(l1, 1000));
+  l2.destroy();
+  await sleep(150);
+
+  // ---- router session
+  const r1 = await routerOpen('DEV1', SNRM);          // SNRM in the same packet as OPEN
+  await sleep(300);
+  check('router: OPEN ok', r1.status === 'ok');
+  check('router: bytes after OPEN line reach meter, UA comes back byte-identical', r1.data().equals(UA));
+
+  check('router: second router client -> "busy"', (await routerOpen('DEV1')).reason === 'busy');
+  const lx = net.connect(CLI_PORT, '127.0.0.1'); lx.on('error', () => {});
+  check('legacy client cannot take over a router session', await waitClose(lx, 1000) && !r1.closed());
+
+  const st = await getJson('/devices');
+  const d1 = st.find((d) => d.deviceId === 'DEV1'), d2 = st.find((d) => d.deviceId === 'DEV2');
+  check('/devices: DEV1 online with router session, DEV2 offline',
+    d1 && d1.online && d1.session && d1.session.via === 'router' && d2 && !d2.online);
+  const h = await getJson('/health');
+  check('/health: 2 devices, 1 online', h.ok && h.devices === 2 && h.online === 1);
+
+  // ---- idle timeout frees the device
+  check(`router: idle client closed after ${IDLE_MS} ms`, await waitClose(r1.sock, IDLE_MS + 1500));
+  await sleep(100);
+  const r2 = await routerOpen('DEV1');
+  check('router: device free again after idle close', r2.status === 'ok');
+
+  // ---- device drop closes the client
   dev.sock.destroy();
+  check('device offline closes its client', await waitClose(r2.sock, 1000));
   await sleep(200);
+
   const refused = await new Promise((resolve) => {
     const c = net.connect(CLI_PORT, '127.0.0.1');
+    c.on('error', () => {});
     c.on('close', () => resolve(true));
     setTimeout(() => resolve(false), 1500);
   });
-  check('client refused while device offline', refused);
+  check('legacy: client refused while device offline', refused);
+
+  // ---- router-only device
+  const dev2 = await fakeDevice('DEV2', 'other', UA);
+  const r3 = await routerOpen('DEV2', SNRM);
+  await sleep(300);
+  check('router: device without localPort is reachable', r3.status === 'ok' && r3.data().equals(UA));
+  r3.sock.destroy();
+  dev2.sock.destroy();
+  await sleep(300);
+
+  // ---- events
+  const types = ev.events.map((e) => `${e.type}:${e.deviceId || ''}`);
+  const has = (t) => types.includes(t);
+  check('/events: online, offline, rejected, session open/close seen',
+    has('hello:') && has('device_online:DEV1') && has('device_offline:DEV1') && has('device_rejected:DEV1') &&
+    has('session_open:DEV1') && has('session_close:DEV1') && has('device_online:DEV2'));
+  const close = ev.events.find((e) => e.type === 'session_close' && e.via === 'router' && e.up > 0);
+  check('/events: session_close carries byte counts', !!close && close.up === SNRM.length && close.down === UA.length);
+  ev.close();
 
   broker.kill();
   const ok = results.every(Boolean);
