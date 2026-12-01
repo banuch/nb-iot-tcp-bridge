@@ -7,7 +7,7 @@ library. The OBIS codes come from a JSON list and/or --obis on the command line:
 
   python obis_reader.py [--list obis_list.json] [--obis 1.0.32.7.0.255:3 ...]
                         [--host 127.0.0.1] [--port 4059 | --device ID] [--client 32] [--server 1]
-                        [--auth low] [--password Hello] [--timeout 30]
+                        [--auth low] [--password Hello] [--timeout 30] [--first-timeout 90]
                         [--from "2026-11-29 00:00"] [--to "2026-11-30 00:00"]
                         [--csv values.csv] [--json values.json] [--loop SECONDS] [--trace]
 
@@ -233,6 +233,8 @@ def main():
     p.add_argument("--auth", choices=sorted(AUTH), default="low")
     p.add_argument("--password", default="Hello", help="LLS password")
     p.add_argument("--timeout", type=float, default=30, help="seconds to wait per frame (NB-IoT RTT is 1-10 s)")
+    p.add_argument("--first-timeout", type=float, default=90,
+                   help="seconds to wait for the meter's first frame: an idle NB-IoT radio is paged (90)")
     p.add_argument("--from", dest="start", type=parse_time, help="profile range start (local time)")
     p.add_argument("--to", dest="end", type=parse_time, help="profile range end (local time)")
     p.add_argument("--csv", help="append results to this CSV file")

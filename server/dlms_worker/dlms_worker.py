@@ -7,7 +7,7 @@ reads the object list (0.0.40.0.0.255, class 15, attribute 2) and prints every
 object: OBIS code, interface class, version and description.
 
   python dlms_worker.py [--host 127.0.0.1] [--port 4059 | --device ID] [--client 32] [--server 1]
-                        [--auth low] [--password Hello] [--timeout 30]
+                        [--auth low] [--password Hello] [--timeout 30] [--first-timeout 90]
                         [--values] [--csv objects.csv] [--trace]
 
 --values also reads the value of simple objects (Data, Register, Extended
@@ -61,6 +61,8 @@ class DlmsWorker:
             args.password if args.auth != "none" else None, InterfaceType.HDLC)
         self.sock = None
         self.pending = bytearray()      # bytes received but not yet handed to Gurux
+        self.got_reply = False          # no frame from the meter yet in this session
+        self.wait = args.timeout        # current per-frame wait, for error messages
 
     # ---------------------------------------------------------------- transport
     def connect(self):
@@ -78,7 +80,8 @@ class DlmsWorker:
     def open_device(self, device):
         """Router handshake: OPEN line out, {"status":"ok"} line back."""
         self.sock.sendall((json.dumps({"type": "OPEN", "deviceId": device}) + "\n").encode())
-        deadline = time.monotonic() + 15
+        self.wait = 15
+        deadline = time.monotonic() + self.wait
         buf = bytearray()
         while b"\n" not in buf:
             if len(buf) > 1024:
@@ -112,7 +115,13 @@ class DlmsWorker:
         data = bytes(data)
         self.trace("TX", data)
         self.sock.sendall(data)
-        deadline = time.monotonic() + self.args.timeout
+        # The first frame after silence waits for the idle NB-IoT radio to be paged
+        # (seen live: up to ~31 s), so it gets its own, longer timeout.
+        self.wait = self.args.timeout
+        first = getattr(self.args, "first_timeout", None)
+        if not self.got_reply and first:
+            self.wait = max(self.wait, first)
+        deadline = time.monotonic() + self.wait
         echo = data                     # the line may echo our own request back first
         rd = GXByteBuffer()
         notify = GXReplyData()
@@ -132,6 +141,7 @@ class DlmsWorker:
                 rd.set(bytes(self.pending))
                 self.pending.clear()
                 if self.client.getData(rd, reply, notify):
+                    self.got_reply = True
                     leftover = rd.size - rd.position      # bytes after the frame Gurux consumed
                     if leftover > 0:
                         self.pending += bytes(rd.subArray(rd.position, leftover))
@@ -143,7 +153,7 @@ class DlmsWorker:
     def recv(self, deadline):
         while True:
             if time.monotonic() > deadline:
-                raise LinkError(f"no reply within {self.args.timeout} s")
+                raise LinkError(f"no reply within {self.wait:g} s")
             try:
                 chunk = self.sock.recv(4096)
             except socket.timeout:
@@ -231,6 +241,8 @@ def main():
     p.add_argument("--auth", choices=sorted(AUTH), default="low")
     p.add_argument("--password", default="Hello", help="LLS password")
     p.add_argument("--timeout", type=float, default=30, help="seconds to wait per frame (NB-IoT RTT is 1-10 s)")
+    p.add_argument("--first-timeout", type=float, default=90,
+                   help="seconds to wait for the meter's first frame: an idle NB-IoT radio is paged (90)")
     p.add_argument("--values", action="store_true", help="also read values of simple objects")
     p.add_argument("--csv", help="write the object list to this CSV file")
     p.add_argument("--trace", action="store_true", help="print TX/RX frames as hex on stderr")

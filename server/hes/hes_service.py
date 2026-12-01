@@ -319,6 +319,7 @@ class Service:
         args = SimpleNamespace(host=self.router[0], port=self.router[1], device=m["device_id"],
                                client=m["client_sap"], server=m["server_addr"], auth=m["auth"],
                                password=m["password"], timeout=self.cfg.frame_timeout,
+                               first_timeout=self.cfg.first_frame_timeout,
                                trace=False, verbose=False)
         w = ObisReader(args)
         t0 = time.monotonic()
@@ -605,6 +606,9 @@ def build_parser():
     p.add_argument("--backfill-days", type=float, default=2, help="first profile read goes back this far (2)")
     p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
     p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
+    p.add_argument("--first-frame-timeout", type=float, default=90,
+                   help="seconds to wait for the meter's first frame of a session: the idle NB-IoT radio "
+                        "has to be paged first, seen live up to ~31 s (90)")
     p.add_argument("--retry-base", type=float, default=60, help="seconds, backoff = base * 2^attempt (60)")
     p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
     p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
