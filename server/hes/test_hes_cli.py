@@ -57,6 +57,28 @@ check("bad OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0
 check("OBIS part > 255 rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0.256"}]))
 check("duplicate OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.1.8.0.255"}] * 2))
 check("unsupported class rejected", raises(hes_cli.parse_obis_list, [{"obis": "0.0.40.0.0.255", "class": 15}]))
+check("durations parse: 30s 15m 4h 1d 1.5h",
+      [hes_cli.parse_duration(x).total_seconds() for x in ("30s", "15m", "4h", "1d", "1.5h")]
+      == [30, 900, 14400, 86400, 5400])
+check("bad durations rejected", all(raises(hes_cli.parse_duration, x) for x in ("4", "4w", "h", "-1h", "")))
+check("durations print compactly",
+      [hes_cli.fmt_duration(hes_cli.parse_duration(x)) for x in ("240m", "1d", "90s", "1.5h")]
+      == ["4h", "1d", "90s", "90m"])
+
+
+def argparse_rejects(*argv):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            hes_cli.build_parser().parse_args(list(argv))
+    except SystemExit:
+        return True
+    return False
+
+
+check("schedule target: --group and --meter together rejected",
+      argparse_rejects("add-schedule", "x", "--kind", "clock", "--every", "1h", "--group", "G", "--meter", "M"))
+check("add-schedule needs --kind and --every", argparse_rejects("add-schedule", "x", "--every", "1h")
+      and argparse_rejects("add-schedule", "x", "--kind", "clock"))
 check("bad device ID rejected", raises(hes_cli.check_device_id, "bad id!"))
 check("short secret rejected", raises(hes_cli.check_secret, "short"))
 check("devices.json shape (localPort only when set)",
@@ -77,7 +99,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_events", "jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -125,6 +147,39 @@ else:
     check("list objects", code == 0 and "1.0.99.1.0.255" in out and "(15 rows)" in out)
     code, out, _ = run("list", "models")
     check("list models counts objects and meters", code == 0 and "AVON-3P" in out)
+
+    code, out, _ = run("list", "schedules")
+    check("init-db seeds the two default schedules",
+          code == 0 and "instant-4h" in out and "after last" in out and "profile-daily" in out
+          and "00:30" in out and "3h" in out and "all meters" in out and "(2 rows)" in out)
+    check("add-group", run("add-group", "pilot", "--description", "first meters")[0] == 0)
+    check("duplicate group rejected", run("add-group", "pilot")[0] == 2)
+    code, out, _ = run("group-add", "pilot", "9120944")
+    check("group-add", code == 0 and "1 meter(s) added, 1 in the group" in out)
+    check("group-add unknown meter rejected", run("group-add", "pilot", "nope")[0] == 2)
+    check("add-schedule for a group", run("add-schedule", "pilot-clock", "--kind", "clock", "--every", "4h",
+                                          "--at", "00:00", "--spread", "30m", "--group", "pilot")[0] == 0)
+    check("spread >= every rejected", run("add-schedule", "bad1", "--kind", "clock", "--every", "1h",
+                                          "--at", "00:00", "--spread", "1h")[0] == 2)
+    check("spread without --at rejected", run("add-schedule", "bad2", "--kind", "clock", "--every", "1h",
+                                              "--spread", "5m")[0] == 2)
+    check("every under 1m rejected", run("add-schedule", "bad3", "--kind", "clock", "--every", "30s")[0] == 2)
+    check("set-schedule --no-at clears the spread", run("set-schedule", "pilot-clock", "--no-at")[0] == 0)
+    check("set-schedule with no change rejected", run("set-schedule", "pilot-clock", "--no-at")[0] == 2)
+    check("set-schedule --meter / --disable", run("set-schedule", "pilot-clock", "--meter", "9120944",
+                                                  "--disable")[0] == 0)
+    code, out, _ = run("list", "schedules")
+    check("list schedules shows target and state",
+          code == 0 and "meter 9120944" in out and "False" in out and "(3 rows)" in out)
+    code, out, _ = run("list", "groups")
+    check("list groups", code == 0 and "pilot" in out and "first meters" in out)
+    code, out, _ = run("group-remove", "pilot", "9120944")
+    check("group-remove", code == 0 and "1 meter(s) removed, 0 in the group" in out)
+    check("delete-schedule", run("delete-schedule", "instant-4h")[0] == 0
+          and run("delete-schedule", "instant-4h")[0] == 2)
+    run("init-db")
+    code, out, _ = run("list", "schedules")
+    check("init-db does not bring a deleted default back", "instant-4h" not in out and "profile-daily" in out)
 
     with psycopg.connect(DB) as c:
         mid = c.execute("SELECT meter_id FROM meters WHERE serial = '9120944'").fetchone()[0]

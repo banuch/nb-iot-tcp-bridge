@@ -138,7 +138,7 @@ def service(*extra):
     cfg = hes_service.build_parser().parse_args([
         "--db", DB, "--router", f"127.0.0.1:{ROUTER_PORT}", "--broker-status", f"http://127.0.0.1:{STATUS_PORT}",
         "--workers", "4", "--meter-tz", TZ, "--retry-base", "0", "--busy-retry", "5", "--frame-timeout", "5",
-        "--profile-at", "00:00", "--profile-spread", "0.02", "--poll", "0.3", "--drift-warn", "60", *extra])
+        "--poll", "0.3", "--drift-warn", "60", *extra])
     return hes_service.Service(cfg)
 
 
@@ -156,7 +156,7 @@ def jobs_of(conn, serial):
 def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_events", "jobs", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -174,6 +174,8 @@ def main():
 
     assert cli("init-db")[0] == 0
     assert cli("import-devices", devices_json)[0] == 0
+    # default schedules; profile slot at midnight with no spread so it is due now
+    assert cli("set-schedule", "profile-daily", "--at", "00:00", "--spread", "1s")[0] == 0
     assert cli("add-model", "FAKE", "--list", obis_list)[0] == 0
     for i in range(1, 7):
         pw = "wrong" if i == 2 else "Hello"
@@ -344,6 +346,66 @@ def main():
               code == 0 and "M2" in out and "association" in out and "\nM1 " not in out, out)
         code, out = cli("events", "M2")
         check("cli events: M2 association_failed", code == 0 and "association_failed" in out and "(1 rows)" in out, out)
+
+        # ---- schedules as data (scheduler only: no boards needed)
+        for i in (7, 8, 9):
+            assert cli("add-device", f"SD{i}", "--secret", "secret-sched")[0] == 0
+            assert cli("add-meter", f"S{i}", "--model", "FAKE", "--device", f"SD{i}")[0] == 0
+        for name in ("instant-4h", "profile-daily"):
+            assert cli("set-schedule", name, "--disable")[0] == 0
+        assert cli("add-group", "G1")[0] == 0
+        assert cli("group-add", "G1", "S7", "S8")[0] == 0
+        for argv in (("g1-instant", "--kind", "instant", "--every", "1h", "--group", "G1"),
+                     ("s9-clock", "--kind", "clock", "--every", "4h", "--at", "00:00", "--meter", "S9"),
+                     ("g1-instant-2h", "--kind", "instant", "--every", "2h", "--group", "G1"),   # overlaps
+                     ("off", "--kind", "profile", "--every", "1d", "--disable")):
+            assert cli("add-schedule", *argv)[0] == 0, argv
+        sv = service()
+        sconn = sv.connect_db()
+        sjobs = lambda: q(conn, """SELECT m.serial, j.kind, s.name, j.status FROM jobs j
+                                   JOIN meters m USING (meter_id) LEFT JOIN schedules s USING (schedule_id)
+                                   WHERE m.serial LIKE 'S_' ORDER BY j.job_id""")  # noqa: E731
+        created, _ = sv.schedule(sconn)
+        got = sjobs()
+        check("schedules: group target only its members, single-meter target, no overlap duplicates",
+              created == {"g1-instant": 2, "s9-clock": 1}
+              and sorted(g[:3] for g in got) == [("S7", "instant", "g1-instant"), ("S8", "instant", "g1-instant"),
+                                                 ("S9", "clock", "s9-clock")], (created, got))
+        check("schedules: disabled defaults and disabled schedule create nothing",
+              not q(conn, "SELECT 1 FROM jobs j JOIN meters m USING (meter_id) WHERE m.serial LIKE 'S_' "
+                          "AND j.kind = 'profile'"), got)
+        created, _ = sv.schedule(sconn)
+        check("schedules: second pass creates nothing (open jobs)", created == {}, created)
+        conn.execute("""UPDATE jobs SET status = 'done', finished_at = now()
+                        WHERE meter_id IN (SELECT meter_id FROM meters WHERE serial LIKE 'S_')""")
+        created, _ = sv.schedule(sconn)
+        check("schedules: done just now -> not due again", created == {}, created)
+        conn.execute("""UPDATE jobs SET finished_at = now() - interval '90 minutes'
+                        WHERE meter_id = (SELECT meter_id FROM meters WHERE serial = 'S7')""")
+        created, _ = sv.schedule(sconn)
+        check("schedules: 'every 1h after last' due again after 90 min, for S7 only",
+              created == {"g1-instant": 1}, created)
+        # fixed slots every 4 h from 00:00 local: a job created just before the current slot -> due
+        now_local = datetime.now(ZoneInfo(TZ)).replace(tzinfo=None)
+        slot = now_local.replace(hour=now_local.hour // 4 * 4, minute=0, second=0, microsecond=0)
+        slot = slot.replace(tzinfo=ZoneInfo(TZ))
+        s9 = "(SELECT meter_id FROM meters WHERE serial = 'S9')"
+        conn.execute(f"UPDATE jobs SET created_at = %s WHERE meter_id = {s9}", (slot - timedelta(minutes=1),))
+        created, _ = sv.schedule(sconn)
+        check("schedules: 'every 4h at 00:00' due again once the current slot has passed",
+              created == {"s9-clock": 1}, (created, slot))
+        conn.execute(f"UPDATE jobs SET status = 'done', finished_at = now(), created_at = %s WHERE meter_id = {s9}",
+                     (slot + timedelta(seconds=1),))
+        created, _ = sv.schedule(sconn)
+        check("schedules: job already created in the current slot -> not due", created == {}, created)
+        last = q(conn, "SELECT last_jobs, last_run_at IS NOT NULL FROM schedules WHERE name = 'g1-instant'")[0]
+        check("schedules: last_run_at / last_jobs recorded", last == (1, True), last)
+        n = q(conn, "SELECT count(*) FROM jobs j JOIN schedules s USING (schedule_id) WHERE s.name = 'g1-instant'")[0][0]
+        code, _ = cli("delete-schedule", "g1-instant")
+        kept = q(conn, """SELECT count(*) FROM jobs j JOIN meters m USING (meter_id)
+                          WHERE m.serial IN ('S7', 'S8') AND j.kind = 'instant' AND j.schedule_id IS NULL""")[0][0]
+        check("delete-schedule: its jobs are kept, schedule_id cleared", code == 0 and n == 3 and kept == 3, (n, kept))
+        sconn.close()
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",

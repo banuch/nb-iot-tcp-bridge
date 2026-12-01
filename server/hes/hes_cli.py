@@ -17,11 +17,23 @@ Commands:
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
-  list devices|models|meters|objects|jobs [--model NAME] [--meter SERIAL] [--status S]
+  list devices|models|meters|objects|jobs|groups|schedules [--model NAME] [--meter SERIAL] [--status S]
   enqueue SERIAL instant|profile|clock [--from T --to T]
                                              read a meter now (the HES service runs it)
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
+  add-group NAME [--description T]           meter group (schedule target)
+  group-add NAME SERIAL...                   add meters to a group
+  group-remove NAME SERIAL...                remove meters from a group
+  add-schedule NAME --kind instant|profile|clock --every 4h [--at 00:30] [--spread 3h]
+               [--group G | --meter SERIAL] [--priority N] [--disable]
+                                             without --at: due `every` after the meter's
+                                             last job of the kind finished; with --at:
+                                             fixed slots at, at+every, ... (meter time
+                                             zone), each meter at its own offset in
+                                             --spread. Durations: 30s 15m 4h 1d
+  set-schedule NAME [same options] [--no-at] [--all] [--enable|--disable]
+  delete-schedule NAME                       its past jobs keep their history
   status [--problems]                        per meter: online, last read, last error
                                              (--problems: offline, error or partial only)
   events [SERIAL] [--kind K] [--severity S] [--limit 50]
@@ -41,6 +53,7 @@ import re
 import secrets
 import sys
 import tempfile
+from datetime import time, timedelta
 
 OBIS_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -110,6 +123,40 @@ def check_device_id(device_id):
 def check_secret(secret):
     if len(secret) < 8:
         raise UsageError("secret must be at least 8 characters")
+
+
+DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhd])$")
+DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(text):
+    """'30s' / '15m' / '4h' / '1d' -> timedelta."""
+    m = DURATION_RE.match(text.strip().lower())
+    if not m:
+        raise UsageError(f"bad duration {text!r}: use a number and s, m, h or d (e.g. 15m, 4h, 1d)")
+    return timedelta(seconds=float(m.group(1)) * DURATION_UNITS[m.group(2)])
+
+
+def fmt_duration(td):
+    if td is None:
+        return None
+    s = int(td.total_seconds())
+    for unit in ("d", "h", "m"):
+        if s and s % DURATION_UNITS[unit] == 0:
+            return f"{s // DURATION_UNITS[unit]}{unit}"
+    return f"{s}s"
+
+
+def parse_at(text):
+    try:
+        return time.fromisoformat(text)
+    except ValueError:
+        raise UsageError(f"bad time {text!r}: use HH:MM") from None
+
+
+def check_name(name, what):
+    if not DEVICE_RE.match(name):
+        raise UsageError(f"bad {what} name {name!r}: 1-64 of A-Z a-z 0-9 _ . : -")
 
 
 def table(rows, headers):
@@ -265,6 +312,23 @@ def cmd_list(conn, a):
             + (" WHERE " + " AND ".join(where) if where else "")
             + " ORDER BY j.job_id DESC LIMIT %s", (*vals, a.limit)).fetchall()
         table(rows, ["job", "meter", "kind", "status", "prio", "tries", "due", "finished", "by", "error"])
+    elif a.what == "groups":
+        rows = conn.execute("""SELECT g.name, count(gm.meter_id),
+                                      (SELECT count(*) FROM schedules s WHERE s.group_id = g.group_id), g.description
+                               FROM meter_groups g LEFT JOIN meter_group_members gm USING (group_id)
+                               GROUP BY g.group_id ORDER BY g.name""").fetchall()
+        table(rows, ["group", "meters", "schedules", "description"])
+    elif a.what == "schedules":
+        rows = conn.execute(
+            """SELECT s.name, s.kind, s.every, to_char(s.at, 'HH24:MI'), s.spread,
+                      coalesce('group ' || g.name, 'meter ' || m.serial, 'all meters'), s.priority, s.enabled,
+                      to_char(s.last_run_at, 'YYYY-MM-DD HH24:MI'), s.last_jobs
+               FROM schedules s LEFT JOIN meter_groups g USING (group_id) LEFT JOIN meters m ON m.meter_id = s.meter_id
+               ORDER BY s.name""").fetchall()
+        rows = [(n, k, fmt_duration(e), at or "after last", fmt_duration(sp) if at else "", *rest)
+                for n, k, e, at, sp, *rest in rows]
+        table(rows, ["schedule", "kind", "every", "at", "spread", "target", "prio", "enabled",
+                     "last_run", "jobs"])
     else:  # objects
         q = "SELECT model, obis, class_id, read_group, enabled, name FROM model_objects"
         rows = conn.execute(q + (" WHERE model = %s" if a.model else "") + " ORDER BY model, sort",
@@ -277,6 +341,110 @@ def meter_id_of(conn, serial):
     if not row:
         raise UsageError(f"no meter {serial}")
     return row[0]
+
+
+def group_id_of(conn, name):
+    row = conn.execute("SELECT group_id FROM meter_groups WHERE name = %s", (name,)).fetchone()
+    if not row:
+        raise UsageError(f"no group {name}")
+    return row[0]
+
+
+def cmd_add_group(conn, a):
+    check_name(a.name, "group")
+    if conn.execute("SELECT 1 FROM meter_groups WHERE name = %s", (a.name,)).fetchone():
+        raise UsageError(f"group {a.name} exists")
+    conn.execute("INSERT INTO meter_groups (name, description) VALUES (%s, %s)", (a.name, a.description or ""))
+    print(f"group {a.name} added")
+
+
+def cmd_group_members(conn, a):
+    gid = group_id_of(conn, a.name)
+    mids = [meter_id_of(conn, s) for s in a.serials]
+    n = 0
+    for mid in mids:
+        if a.cmd == "group-add":
+            n += conn.execute("""INSERT INTO meter_group_members (group_id, meter_id) VALUES (%s, %s)
+                                 ON CONFLICT DO NOTHING""", (gid, mid)).rowcount
+        else:
+            n += conn.execute("DELETE FROM meter_group_members WHERE group_id = %s AND meter_id = %s",
+                              (gid, mid)).rowcount
+    total = conn.execute("SELECT count(*) FROM meter_group_members WHERE group_id = %s", (gid,)).fetchone()[0]
+    print(f"group {a.name}: {n} meter(s) {'added' if a.cmd == 'group-add' else 'removed'}, {total} in the group")
+
+
+def schedule_values(conn, a, cur):
+    """Apply the options to the current values (dict), validate, return the new dict."""
+    v = dict(cur)
+    if a.kind:
+        v["kind"] = a.kind
+    if a.every:
+        v["every"] = parse_duration(a.every)
+    if getattr(a, "no_at", False):
+        v["at"] = None
+        if not a.spread:
+            v["spread"] = timedelta(0)
+    if a.at:
+        v["at"] = parse_at(a.at)
+    if a.spread:
+        v["spread"] = parse_duration(a.spread)
+    if getattr(a, "all", False):
+        v["group_id"] = v["meter_id"] = None
+    if a.group:
+        v["group_id"], v["meter_id"] = group_id_of(conn, a.group), None
+    if a.meter:
+        v["group_id"], v["meter_id"] = None, meter_id_of(conn, a.meter)
+    if a.priority is not None:
+        v["priority"] = a.priority
+    if a.enabled is not None:
+        v["enabled"] = a.enabled
+    if not v.get("kind"):
+        raise UsageError("--kind is required")
+    if v.get("every") is None:
+        raise UsageError("--every is required")
+    if v["every"] < timedelta(minutes=1):
+        raise UsageError("--every must be at least 1m")
+    if v["at"] is None and v["spread"]:
+        raise UsageError("--spread needs --at (fixed slots)")
+    if v["spread"] >= v["every"]:
+        raise UsageError("--spread must be shorter than --every")
+    return v
+
+
+SCHEDULE_DEFAULTS = {"kind": None, "every": None, "at": None, "spread": timedelta(0), "group_id": None,
+                     "meter_id": None, "priority": 0, "enabled": True}
+SCHEDULE_COLS = list(SCHEDULE_DEFAULTS)
+
+
+def cmd_add_schedule(conn, a):
+    check_name(a.name, "schedule")
+    if conn.execute("SELECT 1 FROM schedules WHERE name = %s", (a.name,)).fetchone():
+        raise UsageError(f"schedule {a.name} exists (use set-schedule)")
+    v = schedule_values(conn, a, SCHEDULE_DEFAULTS)
+    conn.execute(f"""INSERT INTO schedules (name, {', '.join(SCHEDULE_COLS)})
+                     VALUES (%s, {', '.join(['%s'] * len(SCHEDULE_COLS))})""",
+                 (a.name, *(v[c] for c in SCHEDULE_COLS)))
+    print(f"schedule {a.name} added")
+
+
+def cmd_set_schedule(conn, a):
+    row = conn.execute(f"SELECT {', '.join(SCHEDULE_COLS)} FROM schedules WHERE name = %s",
+                       (a.name,)).fetchone()
+    if not row:
+        raise UsageError(f"no schedule {a.name}")
+    cur = dict(zip(SCHEDULE_COLS, row))
+    v = schedule_values(conn, a, cur)
+    if v == cur:
+        raise UsageError("nothing to change")
+    conn.execute(f"""UPDATE schedules SET {', '.join(f'{c} = %s' for c in SCHEDULE_COLS)}, updated_at = now()
+                     WHERE name = %s""", (*(v[c] for c in SCHEDULE_COLS), a.name))
+    print(f"schedule {a.name} updated")
+
+
+def cmd_delete_schedule(conn, a):
+    if conn.execute("DELETE FROM schedules WHERE name = %s", (a.name,)).rowcount != 1:
+        raise UsageError(f"no schedule {a.name}")
+    print(f"schedule {a.name} deleted")
 
 
 def os_user():
@@ -436,7 +604,8 @@ def build_parser():
             g.add_argument("--disable", dest="enabled", action="store_const", const=False)
 
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
-    s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs"]); s.add_argument("--model")
+    s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs", "groups", "schedules"])
+    s.add_argument("--model")
     s.add_argument("--meter", help="jobs: meter serial"); s.add_argument("--status", help="jobs: status")
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
 
@@ -447,6 +616,35 @@ def build_parser():
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")
+
+    s = sub.add_parser("add-group"); s.set_defaults(fn=cmd_add_group)
+    s.add_argument("name"); s.add_argument("--description")
+    for name in ("group-add", "group-remove"):
+        s = sub.add_parser(name); s.set_defaults(fn=cmd_group_members)
+        s.add_argument("name"); s.add_argument("serials", nargs="+", metavar="SERIAL")
+
+    for name, fn in (("add-schedule", cmd_add_schedule), ("set-schedule", cmd_set_schedule)):
+        s = sub.add_parser(name); s.set_defaults(fn=fn)
+        s.add_argument("name")
+        s.add_argument("--kind", choices=["instant", "profile", "clock"], required=(name == "add-schedule"))
+        s.add_argument("--every", required=(name == "add-schedule"), help="30s, 15m, 4h, 1d")
+        g = s.add_mutually_exclusive_group()
+        g.add_argument("--at", help="HH:MM, meter time zone: fixed slots at, at+every, ...")
+        if name == "set-schedule":
+            g.add_argument("--no-at", action="store_true", help="back to 'every after the last job'")
+        s.add_argument("--spread", help="fixed slots only: meters spread over this (e.g. 3h)")
+        g = s.add_mutually_exclusive_group()
+        g.add_argument("--group"); g.add_argument("--meter", help="meter serial")
+        if name == "set-schedule":
+            g.add_argument("--all", action="store_true", help="target all meters")
+        s.add_argument("--priority", type=int)
+        g = s.add_mutually_exclusive_group()
+        if name == "set-schedule":
+            g.add_argument("--enable", dest="enabled", action="store_const", const=True)
+        g.add_argument("--disable", dest="enabled", action="store_const", const=False)
+
+    s = sub.add_parser("delete-schedule"); s.set_defaults(fn=cmd_delete_schedule)
+    s.add_argument("name")
 
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     s.add_argument("--problems", action="store_true", help="offline / unknown link, error or partial read only")

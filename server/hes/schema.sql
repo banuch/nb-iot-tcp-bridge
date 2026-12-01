@@ -181,4 +181,63 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS batch_id uuid;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requested_by text;
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL;
 
-INSERT INTO schema_meta VALUES ('version', '3') ON CONFLICT (key) DO UPDATE SET value = '3';
+-- ---- v4: meter groups and schedules as data -----------------------------------
+CREATE TABLE IF NOT EXISTS meter_groups (
+  group_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text NOT NULL UNIQUE CHECK (name ~ '^[A-Za-z0-9_.:-]{1,64}$'),
+  description text NOT NULL DEFAULT '',
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS meter_group_members (
+  group_id bigint NOT NULL REFERENCES meter_groups ON DELETE CASCADE,
+  meter_id bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  PRIMARY KEY (group_id, meter_id)
+);
+CREATE INDEX IF NOT EXISTS meter_group_members_meter ON meter_group_members (meter_id);
+
+-- Two timing modes:
+--   at IS NULL : due when the meter's last job of this kind finished more than `every` ago
+--   at set     : fixed slots at `at`, `at + every`, ... in the meters' time zone, each meter
+--                at its own fixed offset within `spread`; due once the slot has passed and
+--                no job of this kind was created since.
+-- "Already done" is per meter and job kind, whatever created the job, so overlapping
+-- schedules never read a meter twice. Target: group_id, meter_id or neither (all meters).
+CREATE TABLE IF NOT EXISTS schedules (
+  schedule_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name        text NOT NULL UNIQUE CHECK (name ~ '^[A-Za-z0-9_.:-]{1,64}$'),
+  kind        text NOT NULL CHECK (kind IN ('instant', 'profile', 'clock')),
+  every       interval NOT NULL CHECK (every >= interval '1 minute'
+                                       AND date_part('month', every) = 0 AND date_part('year', every) = 0),
+  at          time,
+  spread      interval NOT NULL DEFAULT interval '0',
+  group_id    bigint REFERENCES meter_groups,           -- no cascade: a group in use cannot go
+  meter_id    bigint REFERENCES meters,
+  params      jsonb NOT NULL DEFAULT '{}',
+  priority    smallint NOT NULL DEFAULT 0,
+  enabled     boolean NOT NULL DEFAULT true,
+  last_run_at timestamptz,                               -- last pass that created jobs
+  last_jobs   integer,                                   -- jobs created by that pass
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(group_id, meter_id) <= 1),
+  CHECK (spread >= interval '0' AND spread < every),
+  CHECK (at IS NOT NULL OR spread = interval '0')
+);
+
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS schedule_id bigint REFERENCES schedules ON DELETE SET NULL;
+
+-- Default schedules = the rules hes_service used to have built in. Seeded once: an
+-- operator who deletes them does not get them back from the next init-db.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'schedules_seeded') THEN
+    INSERT INTO schedules (name, kind, every, at, spread) VALUES
+      ('instant-4h',    'instant', interval '4 hours', NULL,         interval '0'),
+      ('profile-daily', 'profile', interval '1 day',   time '00:30', interval '3 hours')
+    ON CONFLICT (name) DO NOTHING;
+    INSERT INTO schema_meta VALUES ('schedules_seeded', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '4') ON CONFLICT (key) DO UPDATE SET value = '4';
