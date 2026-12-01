@@ -6,10 +6,11 @@
 One process with:
   * a broker follower  - GET /devices, then the /events stream: which boards are
                          online; a board coming online moves its overdue jobs first
-  * a scheduler        - every 60 s: instant job when the last one finished more
-                         than --instant-every ago; profile job once a day after
-                         --profile-at (+ a fixed per-meter offset in --profile-spread);
-                         requeues jobs stuck in 'running' longer than --job-timeout
+  * a scheduler        - every 60 s: one bulk insert per enabled row of the schedules
+                         table (hes_cli.py add-schedule / list schedules; defaults:
+                         instant every 4 h after the last one, profile daily at 00:30
+                         spread over 3 h); requeues jobs stuck in 'running' longer
+                         than --job-timeout
   * N worker threads   - claim a METER (all its due jobs), open one DLMS association
                          through the broker router port, check the clock, run the
                          jobs (clock -> instant -> profile), release
@@ -66,7 +67,7 @@ from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -273,35 +274,15 @@ class Service:
     def schedule(self, conn):
         c = self.cfg
         batch = uuid.uuid4()        # one scheduler pass
-        instant = conn.execute(
-            """INSERT INTO jobs (meter_id, kind, source, batch_id, requested_by)
-               SELECT m.meter_id, 'instant', 'schedule', %(batch)s, 'scheduler'
-               FROM meters m JOIN devices d USING (device_id)
-               WHERE m.enabled AND d.enabled
-                 AND EXISTS (SELECT 1 FROM model_objects o
-                             WHERE o.model = m.model AND o.read_group = 'instant' AND o.enabled)
-                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = 'instant'
-                                 AND j.status IN ('queued', 'running'))
-                 AND coalesce((SELECT max(j.finished_at) FROM jobs j
-                               WHERE j.meter_id = m.meter_id AND j.kind = 'instant'
-                                 AND j.finished_at IS NOT NULL), '-infinity')
-                     < now() - %(every)s * interval '1 minute'
-               ON CONFLICT DO NOTHING""", {"every": c.instant_every, "batch": batch}).rowcount
-        profile = conn.execute(
-            """INSERT INTO jobs (meter_id, kind, source, batch_id, requested_by)
-               SELECT m.meter_id, 'profile', 'schedule', %(batch)s, 'scheduler'
-               FROM meters m JOIN devices d USING (device_id),
-                    LATERAL (SELECT ((date_trunc('day', now() AT TIME ZONE %(tz)s) + %(at)s::time
-                                      + make_interval(secs => (m.meter_id * 7919) %% %(spread)s))
-                                     AT TIME ZONE %(tz)s) AS slot) s
-               WHERE m.enabled AND d.enabled AND now() >= s.slot
-                 AND EXISTS (SELECT 1 FROM model_objects o
-                             WHERE o.model = m.model AND o.read_group = 'profile' AND o.enabled)
-                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = 'profile'
-                                 AND (j.created_at >= s.slot OR j.status IN ('queued', 'running')))
-               ON CONFLICT DO NOTHING""",
-            {"tz": c.meter_tz, "at": c.profile_at, "spread": max(1, int(c.profile_spread * 60)),
-             "batch": batch}).rowcount
+        created = {}
+        for s in conn.execute("""SELECT schedule_id, name, kind, every, at, spread, group_id, meter_id,
+                                        params, priority FROM schedules WHERE enabled
+                                 ORDER BY priority DESC, schedule_id""").fetchall():
+            n = self.run_schedule(conn, s, batch)
+            if n:
+                conn.execute("UPDATE schedules SET last_run_at = now(), last_jobs = %s WHERE schedule_id = %s",
+                             (n, s["schedule_id"]))
+                created[s["name"]] = n
         requeued = conn.execute(
             """UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
                               error = 'requeued: running longer than the job timeout'
@@ -312,10 +293,49 @@ class Service:
             self.event(conn, j["meter_id"], "job_requeued", "warning",
                        f"{j['kind']} job ran longer than {c.job_timeout:g} min, requeued", j["job_id"])
         stale = len(requeued)
-        if instant or profile or stale:
-            log.info("scheduler: +%d instant, +%d profile, %d stale requeued", instant, profile, stale)
+        if created or stale:
+            log.info("scheduler: %s, %d stale requeued",
+                     ", ".join(f"+{n} {name}" for name, n in created.items()) or "no new jobs", stale)
             self.wake.set()
-        return instant, profile, stale
+        return created, stale
+
+    def run_schedule(self, conn, s, batch):
+        """Jobs for one schedule row, in one statement. A meter gets one when it is a
+        target, enabled with an enabled board, its model has enabled objects for the
+        kind (clock: always), it has no open job of the kind, and it is due:
+          at NULL : its last job of the kind finished more than `every` ago
+          at set  : its current slot (at + k*every, meter time zone, + per-meter
+                    offset in `spread`) has passed and no job of the kind was created since."""
+        if s["at"] is None:
+            due_from, due = "", """coalesce((SELECT max(j.finished_at) FROM jobs j
+                                             WHERE j.meter_id = m.meter_id AND j.kind = %(kind)s
+                                               AND j.finished_at IS NOT NULL), '-infinity')
+                                   < now() - %(every)s"""
+        else:
+            due_from = """, LATERAL (SELECT (date_bin(%(every)s, now() AT TIME ZONE %(tz)s,
+                                                     timestamp '2000-01-01' + %(at)s::time)
+                                            + make_interval(secs => (m.meter_id * 7919) %% %(spread)s))
+                                           AT TIME ZONE %(tz)s AS slot) s"""
+            due = """now() >= s.slot AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id
+                                                     AND j.kind = %(kind)s AND j.created_at >= s.slot)"""
+        return conn.execute(
+            f"""INSERT INTO jobs (meter_id, kind, params, priority, source, batch_id, requested_by, schedule_id)
+                SELECT m.meter_id, %(kind)s, %(params)s, %(priority)s, 'schedule', %(batch)s, 'scheduler', %(sid)s
+                FROM meters m JOIN devices d USING (device_id){due_from}
+                WHERE m.enabled AND d.enabled
+                  AND (%(group)s::bigint IS NULL OR m.meter_id IN
+                       (SELECT meter_id FROM meter_group_members WHERE group_id = %(group)s))
+                  AND (%(meter)s::bigint IS NULL OR m.meter_id = %(meter)s)
+                  AND (%(kind)s = 'clock' OR EXISTS (SELECT 1 FROM model_objects o WHERE o.model = m.model
+                                                     AND o.read_group = %(kind)s AND o.enabled))
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = %(kind)s
+                                  AND j.status IN ('queued', 'running'))
+                  AND {due}
+                ON CONFLICT DO NOTHING""",
+            {"kind": s["kind"], "every": s["every"], "at": s["at"], "tz": self.cfg.meter_tz,
+             "spread": max(1, int(s["spread"].total_seconds())), "params": Jsonb(s["params"] or {}),
+             "priority": s["priority"], "batch": batch, "sid": s["schedule_id"],
+             "group": s["group_id"], "meter": s["meter_id"]}).rowcount
 
     def requeue_own(self, conn):
         n = conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
@@ -729,10 +749,6 @@ def build_parser():
                    help="broker status URL")
     p.add_argument("--workers", type=int, default=int(env("HES_WORKERS", "20")), help="worker threads")
     p.add_argument("--meter-tz", default=env("HES_METER_TZ", "Asia/Kolkata"), help="time zone of meter clocks")
-    p.add_argument("--instant-every", type=float, default=240, help="minutes between instant reads (240)")
-    p.add_argument("--profile-at", default="00:30", help="daily profile read time, meter zone (00:30)")
-    p.add_argument("--profile-spread", type=float, default=180,
-                   help="minutes over which profile reads are spread (180)")
     p.add_argument("--backfill-days", type=float, default=2, help="first profile read goes back this far (2)")
     p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
     p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
