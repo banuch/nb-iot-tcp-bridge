@@ -15,28 +15,15 @@ import tempfile
 import threading
 from datetime import datetime, timedelta
 
-from gurux_dlms import GXDateTime, GXDLMSClient
-from gurux_dlms.enums import DataType, Unit
-from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSProfileGeneric, GXDLMSRegister
+from gurux_dlms import GXDateTime
+from gurux_dlms.enums import Unit
+from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSRegister
 
 from test_worker import FakeMeter, check, serve
+from meter_sim import FakeProfile  # (test_worker puts sim/ on the path)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T0 = datetime(2026, 11, 29, 10, 0)
-
-
-class FakeProfile(GXDLMSProfileGeneric):
-    """Gurux Python server 1.0.x filters by range with `tm >= start >= 0`, which fails on
-    datetimes (meter answers "hardware fault"). Do the range filter here instead."""
-
-    def _GXDLMSProfileGeneric__getProfileGenericData(self, settings, e):
-        if e.selector != 1 or e.parameters is None or e.rowEndIndex != 0:
-            return self.getData(settings, e, self.buffer, None)
-        arr = e.parameters
-        start, end = (GXDLMSClient.changeType(arr[i], DataType.DATETIME).value.replace(tzinfo=None)
-                      for i in (1, 2))
-        table = [r for r in self.buffer if start <= r[0].value.replace(tzinfo=None) <= end]
-        return self.getData(settings, e, table, None)        # all columns
 
 
 def make_meter():

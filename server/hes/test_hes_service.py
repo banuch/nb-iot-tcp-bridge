@@ -30,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(SERVER, "dlms_worker"))
+sys.path.insert(0, os.path.join(SERVER, "sim"))
 
 DB = os.environ.get("HES_TEST_DB")
 if not DB:
@@ -43,8 +44,7 @@ from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXD
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
-from test_obis_reader import FakeProfile  # noqa: E402
-from test_worker import FakeMeter, serve_conn  # noqa: E402
+from meter_sim import FakeMeter, FakeProfile, serve_conn  # noqa: E402
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
