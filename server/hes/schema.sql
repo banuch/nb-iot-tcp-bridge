@@ -180,6 +180,7 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'unknown'
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS batch_id uuid;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS requested_by text;
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_batch ON jobs (batch_id) WHERE batch_id IS NOT NULL;
 
 -- ---- v4: meter groups and schedules as data -----------------------------------
 CREATE TABLE IF NOT EXISTS meter_groups (

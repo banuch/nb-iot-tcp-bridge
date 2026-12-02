@@ -316,16 +316,16 @@ const NAV = [
     ['billing', 'Billing data', 'file', null, 'viewer', 'The HES does not read the billing profile yet.'],
     ['load-survey', 'Load survey', 'chart', null, 'viewer', 'Per meter today: meter page → Load profile tab (chart, table, CSV).'],
     ['daily-profile', 'Daily load profile', 'calendar', null, 'viewer', 'The HES does not read the daily profile separately yet.'],
-    ['events', 'Tamper and event logs', 'alert', null, 'viewer', 'HES events per meter: meter page → Events tab. Meter tamper logs are not read yet.'],
+    ['events', 'Alarm centre (events)', 'alert', '#/events', 'viewer'],
     ['push', 'Meter push messages', 'bell', null, 'viewer', 'Meter push (DLMS notifications) is not supported by the HES yet.'],
   ]],
   ['Operations', [
-    ['on-demand', 'On-demand reading', 'play', null, 'operator', 'Available per meter today ("Read now" on the meter page); a meter/group screen comes with the operations update.'],
+    ['on-demand', 'On-demand reading', 'play', '#/reads', 'operator'],
     ['schedules', 'Scheduled polling', 'clock', '#/schedules', 'viewer'],
-    ['bulk', 'Bulk meter reading', 'copy', null, 'operator', 'Select meters in Meter inventory and use Read now today; group reads come with the operations update.'],
-    ['jobs', 'Command queue', 'queue', null, 'viewer', 'Jobs are in the API; the screen comes with the operations update.'],
-    ['sessions', 'Communication sessions', 'radio', null, 'operator', 'Per meter today: meter page → Communication tab. A fleet-wide session view comes with the diagnostics update.'],
-    ['failed', 'Failed readings', 'failed', null, 'viewer', 'Use Meter inventory → "Problems only" today.'],
+    ['bulk', 'Bulk meter reading', 'copy', '#/reads?mode=group', 'operator'],
+    ['jobs', 'Command queue', 'queue', '#/jobs', 'viewer'],
+    ['sessions', 'Communication sessions', 'radio', '#/sessions', 'operator'],
+    ['failed', 'Failed readings', 'failed', '#/failed', 'viewer'],
     ['firmware', 'Firmware management', 'upload', null, 'admin', 'Firmware upgrade is not supported by the HES.'],
   ]],
   ['Analytics', [
@@ -549,6 +549,13 @@ const ROUTES = [
   [/^#\/models\/([^/]+)$/, viewModel, 'models', s => s],
   [/^#\/devices\/?$/, viewDevices, 'devices'],
   [/^#\/audit\/?$/, viewAudit, 'audit'],
+  [/^#\/reads\/?$/, viewReads, 'on-demand'],
+  [/^#\/reads\/([0-9a-f-]{36})$/, viewBatch, 'on-demand', id => 'Batch ' + id.slice(0, 8)],
+  [/^#\/jobs\/?$/, () => viewJobs(), 'jobs'],
+  [/^#\/failed\/?$/, () => viewJobs({ status: 'failed' }), 'failed'],
+  [/^#\/events\/?$/, viewEvents, 'events'],
+  [/^#\/sessions\/?$/, viewSessions, 'sessions'],
+  [/^#\/sessions\/([^/]+)\/([0-9a-f-]{36})$/, viewSession, 'sessions', (sn, v) => sn + ' · ' + v.slice(0, 8)],
   [/^#\/planned\/([^/]+)$/, viewPlanned, null],
 ];
 
@@ -756,13 +763,13 @@ function hbars(rows, emptyText, cls = 'm-good') {
 }
 
 // One 100 % bar split into parts: [[class, label, value, href]]
-function splitBar(parts) {
+function splitBar(parts, unit = 'Meters') {
   const total = parts.reduce((a, p) => a + p[2], 0);
   const bar = h('div', { class: 'split' });
   parts.filter(p => p[2] > 0).forEach(([cls, label, v]) => {
     const seg = h('span', { class: 'split-seg ' + cls });
     seg.style.flexGrow = String(v);
-    seg.addEventListener('mousemove', e => showTip(e, label, [[cls, 'Meters', fmtNum(v)],
+    seg.addEventListener('mousemove', e => showTip(e, label, [[cls, unit, fmtNum(v)],
       [null, 'Share', fmtPct(total ? 100 * v / total : null)]]));
     seg.addEventListener('mouseleave', hideTip);
     bar.append(seg);
@@ -1036,7 +1043,7 @@ async function viewMeters() {
     const serials = [...selected];
     if (serials.length > 500) { toast('At most 500 meters per bulk read: select fewer.', 'error'); return; }
     if (!await ask(`Read ${serials.length} meter${serials.length === 1 ? '' : 's'} now?`,
-      `Queues a ${readKindLabel(bulkKind.value)} read for each selected meter` +
+      `Queues one ${readKindLabel(bulkKind.value)} read for each selected meter` +
       (bulkKind.value === 'profile' ? ' (from the last stored row to now)' : '') +
       '. Meters with this read already running are skipped.', { ok: 'Queue reads' })) return;
     run(bulkBtn, null, async () => {
@@ -1570,14 +1577,7 @@ async function meterComms(ctx) {
   function openVisit(v) {
     picked = v.visit_id;
     visitList.replaceChildren(visitTable());
-    frames.replaceChildren(h('div', { class: 'section-title' }, `Frames of session ${fmtTime(v.start)} (${v.frames})`),
-      pagedList(`/meters/${enc(serial)}/traces/${enc(v.visit_id)}`, {}, [
-        ['#', f => f.seq, 'num'], ['Time', f => String(f.ts).slice(11, 23)],
-        ['+ms', f => f.ms_since_previous ?? '', 'num'],
-        ['Dir', f => badge(f.dir === 'tx' ? 'HES → meter' : 'meter → HES', f.dir === 'tx' ? 'info plain' : 'plain')],
-        ['Bytes', f => f.bytes, 'num'], ['Job', f => f.job_id ?? '', 'num'],
-        ['Frame (hex)', f => h('span', { class: 'mono small' }, f.frame), 'details'],
-      ], 'No frames.'));
+    frames.replaceChildren(framesView(serial, v.visit_id, `Frames of session ${fmtTime(v.start)} (${v.frames})`));
   }
   const visitTable = () => table([
     ['Session start', v => h('button', { type: 'button', class: 'link' + (v.visit_id === picked ? ' strong' : ''), onclick: () => openVisit(v) }, fmtTime(v.start))],
@@ -1619,6 +1619,466 @@ const METER_TAB_VIEWS = {
   overview: meterOverview, instant: meterInstant, profile: meterProfile, events: meterEvents,
   settings: meterSettings, comms: meterComms, jobs: meterJobs, activity: meterActivity,
 };
+
+// ------------------------------------------------------------------ operations and diagnostics
+const isoAgo = ms => new Date(Date.now() - ms).toISOString();
+const RANGES = [['24h', '24 h', 86400000], ['7d', '7 days', 7 * 86400000], ['30d', '30 days', 30 * 86400000]];
+function rangeSeg(value, onPick) {
+  const seg = h('div', { class: 'seg sm', role: 'group', 'aria-label': 'Time range' });
+  const draw = v => seg.replaceChildren(...RANGES.map(([k, l]) => h('button', { type: 'button', 'aria-pressed': k === v ? 'true' : 'false',
+    onclick: () => { draw(k); onPick(k); } }, l)));
+  draw(value);
+  return seg;
+}
+const rangeMs = k => (RANGES.find(r => r[0] === k) || RANGES[0])[2];
+function plural(n, word) { return `${fmtNum(n)} ${word}${n === 1 ? '' : 's'}`; }
+function batchLink(id, text) { return id ? h('a', { href: '#/reads/' + id, class: 'mono small' }, text || id.slice(0, 8)) : ''; }
+function batchBar(b) {
+  return splitBar([['m-good', 'Done', b.done], ['m-bad', 'Failed', b.failed], ['m-warn', 'Running', b.running],
+    ['m-none', 'Queued', b.queued], ['m-cancel', 'Cancelled', b.cancelled]], 'Jobs');
+}
+function miniBar(b) {      // a compact progress bar for tables
+  const total = b.jobs || 0;
+  const bar = h('div', { class: 'split mini', title: `${b.done} done, ${b.failed} failed, ${b.running} running, ${b.queued} queued, ${b.cancelled} cancelled` });
+  [['m-good', b.done], ['m-bad', b.failed], ['m-warn', b.running], ['m-none', b.queued], ['m-cancel', b.cancelled]]
+    .filter(x => x[1] > 0).forEach(([cls, v]) => { const sg = h('span', { class: 'split-seg ' + cls }); sg.style.flexGrow = String(v); bar.append(sg); });
+  if (!total) bar.append(h('span', { class: 'split-seg m-none' }));
+  return bar;
+}
+function parseSerials(text) { return [...new Set(text.split(/[\s,;]+/).map(x => x.trim()).filter(Boolean))]; }
+function resultToast(r, verb = 'queued') {
+  const parts = [`${plural(r.queued.length, 'read')} ${verb}`];
+  if (r.running && r.running.length) parts.push(`${r.running.length} skipped (already running)`);
+  if (r.unknown && r.unknown.length) parts.push(`${r.unknown.length} unknown`);
+  if (r.not_retryable && r.not_retryable.length) parts.push(`${r.not_retryable.length} not failed or cancelled`);
+  toast(parts.join(', ') + '.' + (serviceOk ? '' : ' The HES service is not running: the reads wait until it runs.'),
+    r.queued.length ? 'ok' : 'info');
+}
+
+// ---- on-demand / bulk reading
+async function viewReads() {
+  if (!can('operator')) return empty('On-demand reads need the operator role.', '', 'lock');
+  const groups = await api('GET', '/groups?limit=1000');
+  let mode = routeQuery.get('mode') === 'list' ? 'list' : 'group';
+  const group = select([['', 'Choose a group…'], ...groups.items.map(g => [g.name, `${g.name} (${plural(g.meters, 'meter')})`])], routeQuery.get('group') || '');
+  const serials = h('textarea', { rows: 4, placeholder: 'Serials, separated by spaces, commas or new lines (at most 500)' });
+  const count = h('span', { class: 'muted small' });
+  serials.addEventListener('input', () => { const n = parseSerials(serials.value).length; count.textContent = n ? plural(n, 'meter') : ''; });
+  const kind = select(READ_KIND_OPTIONS, 'instant');
+  const groupRow = field('Group', group), listRow = h('div', { class: 'field' }, 'Meters', serials, count);
+  const modeSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Read what' });
+  const drawMode = () => {
+    modeSeg.replaceChildren(...[['group', 'A group'], ['list', 'A list of meters']].map(([k, l]) =>
+      h('button', { type: 'button', 'aria-pressed': k === mode ? 'true' : 'false', onclick: () => { mode = k; drawMode(); } }, l)));
+    groupRow.hidden = mode !== 'group';
+    listRow.hidden = mode !== 'list';
+  };
+  drawMode();
+  const box = msgBox();
+  const go_ = h('button', { type: 'submit', class: 'primary' }, icon('play', 'sm'), 'Read now');
+  const form = h('form', { class: 'panel', onsubmit: async e => {
+    e.preventDefault();
+    box.clear();
+    const body = { kind: kind.value };
+    let what;
+    if (mode === 'group') {
+      if (!group.value) { box.show('Choose a group.'); return; }
+      body.group = group.value;
+      const g = groups.items.find(x => x.name === group.value);
+      what = `all ${plural(g ? g.meters : 0, 'meter')} of group ${group.value}`;
+    } else {
+      body.serials = parseSerials(serials.value);
+      if (!body.serials.length) { box.show('Give at least one serial.'); return; }
+      what = plural(body.serials.length, 'meter');
+    }
+    if (!await ask(`Read ${what}?`, `Queues one ${readKindLabel(kind.value)} read for each meter` +
+      (kind.value === 'profile' ? ' (from the last stored row to now)' : '') + '. Meters with this read already running are skipped.',
+    { ok: 'Queue reads' })) return;
+    run(go_, box, async () => {
+      const r = await api('POST', '/jobs/bulk', body);
+      await checkService();
+      resultToast(r);
+      if (r.unknown.length) box.show('Unknown serials: ' + r.unknown.slice(0, 50).join(', ') + (r.unknown.length > 50 ? ' …' : ''));
+      if (r.batch_id) go('#/reads/' + r.batch_id);
+    });
+  } }, h('h2', {}, 'New read'), h('div', { class: 'row' }, modeSeg),
+  h('div', { class: 'row' }, groupRow, listRow, field('Read', kind)), h('div', { class: 'actions' }, go_), box);
+
+  const recentWrap = h('div', {}, skeleton());
+  async function loadRecent() {
+    const b = await api('GET', '/jobs/batches?source=api&limit=20');
+    recentWrap.replaceChildren(table([
+      ['Started', x => h('a', { href: '#/reads/' + x.batch_id }, fmtTime(x.created_at))], ['By', x => x.requested_by || ''],
+      ['Read', x => x.kinds.join(', ')], ['Jobs', x => x.jobs, 'num'], ['Progress', x => miniBar(x)],
+      ['Done', x => x.done, 'num'], ['Failed', x => x.failed, 'num'], ['Open', x => x.queued + x.running, 'num'],
+      ['Cancelled', x => x.cancelled, 'num'],
+    ], b.items, 'No bulk reads yet.'));
+  }
+  loadRecent().catch(e => recentWrap.replaceChildren(errorState(e.message, loadRecent)));
+  live(loadRecent);
+  return h('div', {},
+    pageHead('On-demand and bulk reading', { sub: 'Read a group or a list of meters now. Each request is one batch you can follow and cancel.' }),
+    form, h('div', { class: 'section-title' }, 'Recent bulk reads and retries'), recentWrap,
+    h('p', { class: 'muted small' }, 'Single meters: "Read now" on the meter page. Batches whose jobs were all pruned are no longer listed.'));
+}
+
+const QUEUE_JOB_COLUMNS = [
+  ['Job', x => x.job_id, 'num'], ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial), class: 'mono' }, x.serial)],
+  ['Kind', x => x.kind], ['Status', x => jobBadge(x.status)], ['Tries', x => `${x.attempts}/${x.max_attempts}`, 'num'],
+  ['Created', x => fmtTime(x.created_at)], ['Due', x => x.status === 'queued' ? fmtTime(x.due_at) : ''],
+  ['Started', x => fmtTime(x.started_at)], ['Finished', x => fmtTime(x.finished_at)],
+  ['Took s', x => x.started_at && x.finished_at ? ((Date.parse(x.finished_at) - Date.parse(x.started_at)) / 1000).toFixed(1) : '', 'num'],
+  ['By', x => h('span', {}, jobBy(x), x.batch_id && x.source === 'api' ? [' · ', batchLink(x.batch_id, 'batch')] : null)],
+  ['Error', x => x.error || '', 'wrap'],
+];
+
+// A job list with checkboxes (operator): cancel queued, retry failed / cancelled
+function jobTable(params, { emptyText = 'No jobs match.', onChange = null } = {}) {
+  const op = can('operator');
+  const selected = new Map();            // job_id -> status
+  let rows = [], list = null;
+  const allBox = h('input', { type: 'checkbox', 'aria-label': 'Select all loaded jobs', onchange: () => {
+    rows.forEach(j => allBox.checked ? selected.set(j.job_id, j.status) : selected.delete(j.job_id));
+    list.redraw(); bar();
+  } });
+  const nSel = h('strong');
+  const cancelBtn = h('button', { type: 'button', class: 'danger', onclick: async () => {
+    const ids = [...selected].filter(([, st]) => st === 'queued').map(([id]) => id);
+    if (!await ask(`Cancel ${plural(ids.length, 'queued job')}?`, 'Running and finished jobs are not touched.', { ok: 'Cancel jobs', danger: true })) return;
+    run(cancelBtn, null, async () => {
+      const r = await api('POST', '/jobs/cancel', { job_ids: ids });
+      toast(`${plural(r.cancelled.length, 'job')} cancelled` + (r.not_queued.length ? `, ${r.not_queued.length} had already started or finished` : '') + '.', 'ok');
+      done();
+    });
+  } }, 'Cancel queued');
+  const retryBtn = h('button', { type: 'button', class: 'primary', onclick: async () => {
+    const ids = [...selected].filter(([, st]) => st === 'failed' || st === 'cancelled').map(([id]) => id);
+    if (!await ask(`Retry ${plural(ids.length, 'job')}?`, 'Each is queued again with the same meter, kind and parameters, as one new batch.', { ok: 'Retry' })) return;
+    run(retryBtn, null, async () => {
+      const r = await api('POST', '/jobs/retry', { job_ids: ids });
+      await checkService();
+      resultToast(r, 'queued again');
+      done();
+    });
+  } }, icon('refresh', 'sm'), 'Retry');
+  const selBar = h('div', { class: 'bulk-bar', hidden: true }, h('span', {}, nSel, ' selected'), cancelBtn, retryBtn,
+    h('button', { type: 'button', class: 'link', onclick: () => { selected.clear(); list.redraw(); bar(); } }, 'Clear selection'));
+  function bar() {
+    const ids = [...selected.values()];
+    nSel.textContent = String(selected.size);
+    selBar.hidden = !selected.size;
+    const q = ids.filter(s => s === 'queued').length, r = ids.filter(s => s === 'failed' || s === 'cancelled').length;
+    cancelBtn.hidden = !q; retryBtn.hidden = !r;
+    cancelBtn.replaceChildren(`Cancel ${q} queued`);
+    retryBtn.replaceChildren(icon('refresh', 'sm'), `Retry ${r}`);
+    allBox.checked = rows.length > 0 && rows.every(j => selected.has(j.job_id));
+    allBox.indeterminate = !allBox.checked && rows.some(j => selected.has(j.job_id));
+  }
+  const cols = [op ? [allBox, j => h('input', { type: 'checkbox', checked: selected.has(j.job_id), 'aria-label': 'Select job ' + j.job_id,
+    onchange: e => { if (e.target.checked) selected.set(j.job_id, j.status); else selected.delete(j.job_id); bar(); } }), 'sel'] : null,
+  ...QUEUE_JOB_COLUMNS].filter(Boolean);
+  const wrap = h('div');
+  function load() {
+    selected.clear(); rows = [];
+    list = pagedList('/jobs', params(), cols, emptyText, { onRows: r => { rows = r; bar(); } });
+    wrap.replaceChildren(list);
+    bar();
+  }
+  function done() { load(); if (onChange) onChange(); }
+  load();
+  return {
+    node: h('div', {}, op ? selBar : null, wrap),
+    reload: load,
+    // reload only when the user is not busy with the list
+    quietReload() { if (!selected.size && list && !list.morePages()) load(); },
+  };
+}
+
+// ---- one batch
+async function viewBatch(id) {
+  const head = h('div', {}, skeleton());
+  let b = null;
+  const actions = h('div', { class: 'actions' });
+  const jt = jobTable(() => ({ batch: id }), { onChange: () => loadHead() });
+  async function loadHead() {
+    b = await api('GET', '/jobs/batches/' + enc(id));
+    const open = b.queued + b.running;
+    head.replaceChildren(h('dl', { class: 'kv' },
+      h('dt', {}, 'Started'), h('dd', {}, fmtTime(b.created_at), ' by ', b.requested_by || b.source),
+      h('dt', {}, 'Read'), h('dd', {}, b.kinds.join(', ')),
+      h('dt', {}, 'Jobs'), h('dd', {}, fmtNum(b.jobs), open ? h('span', { class: 'muted' }, ` · ${fmtNum(open)} still open`) : h('span', { class: 'ok' }, ' · all finished')),
+      h('dt', {}, 'Last finished'), h('dd', {}, fmtTime(b.last_finished_at) || h('span', { class: 'muted' }, '—'))),
+    h('div', { class: 'batch-bar' }, batchBar(b)));
+    actions.replaceChildren();
+    if (can('operator') && b.queued) {
+      const c = h('button', { type: 'button', class: 'danger', onclick: async () => {
+        if (!await ask(`Cancel ${plural(b.queued, 'queued job')} of this batch?`, 'Running jobs finish; finished ones are not touched.', { ok: 'Cancel queued', danger: true })) return;
+        run(c, null, async () => {
+          const r = await api('POST', '/jobs/cancel', { batch_id: id });
+          toast(`${plural(r.cancelled.length, 'job')} cancelled.`, 'ok');
+          await loadHead(); jt.reload();
+        });
+      } }, 'Cancel what is still queued');
+      actions.append(c);
+    }
+    if (can('operator') && b.failed) {
+      const r_ = h('button', { type: 'button', class: 'primary', onclick: async () => {
+        if (!await ask(`Retry ${plural(b.failed, 'failed job')}?`, 'They are queued again as one new batch.', { ok: 'Retry failed' })) return;
+        run(r_, null, async () => {
+          const failed = await api('GET', '/jobs' + qs({ batch: id, status: 'failed', limit: 5000 }));
+          const r = await api('POST', '/jobs/retry', { job_ids: failed.items.map(j => j.job_id) });
+          await checkService();
+          resultToast(r, 'queued again');
+          if (r.batch_id) go('#/reads/' + r.batch_id);
+        });
+      } }, icon('refresh', 'sm'), 'Retry failed');
+      actions.append(r_);
+    }
+    return open;
+  }
+  await loadHead();
+  live(async () => {
+    const wasOpen = b && b.queued + b.running;
+    const open = await loadHead();
+    if (wasOpen || open) jt.quietReload();
+  });
+  return h('div', {},
+    pageHead('Batch ' + id.slice(0, 8), { sub: 'One bulk read or retry, followed live at the header\'s auto-refresh rate.',
+      back: ['#/reads', 'On-demand and bulk reading'] }),
+    h('section', { class: 'panel' }, head, actions), h('div', { class: 'section-title' }, 'Jobs'), jt.node);
+}
+
+// ---- command queue / failed readings
+async function viewJobs(preset = {}) {
+  const [groups, schedules] = await Promise.all([api('GET', '/groups?limit=1000'), api('GET', '/schedules?limit=1000')]);
+  const rq = k => routeQuery.get(k) || preset[k] || '';
+  const status = select([['', 'Any status'], 'queued', 'running', 'done', 'failed', 'cancelled'], rq('status'));
+  const kind = select([['', 'Any kind'], ...READ_KIND_OPTIONS], rq('kind'));
+  const source = select([['', 'Any source'], ['schedule', 'Schedule'], ['api', 'API / page'], ['cli', 'CLI']], rq('source'));
+  const schedule = select([['', 'Any schedule'], ...schedules.items.map(s => s.name)], rq('schedule'));
+  const group = select([['', 'Any group'], ...groups.items.map(g => g.name)], rq('group'));
+  const serial = h('input', { type: 'search', placeholder: 'Exact serial', value: rq('serial') });
+  const from = h('input', { type: 'datetime-local', value: rq('from') }), to = h('input', { type: 'datetime-local', value: rq('to') });
+  const base = preset.status ? '#/failed' : '#/jobs';
+  const params = () => ({ status: status.value, kind: kind.value, source: source.value, schedule: schedule.value,
+    group: group.value, serial: serial.value.trim(), from: from.value, to: to.value });
+  const counts = h('div', { class: 'status-counts' });
+  async function loadCounts() {
+    const { status: _s, ...p } = params();
+    const c = await api('GET', '/jobs/counts' + qs(p));
+    counts.replaceChildren(...['queued', 'running', 'done', 'failed', 'cancelled'].map(st =>
+      h('button', { type: 'button', class: 'count-chip' + (status.value === st ? ' on' : ''), 'aria-pressed': status.value === st ? 'true' : 'false',
+        onclick: () => { status.value = status.value === st ? '' : st; refresh(); } }, jobBadge(st), h('b', {}, fmtNum(c[st])))));
+  }
+  const jt = jobTable(params, { onChange: () => loadCounts() });
+  function refresh() {
+    history.replaceState(null, '', base + qs(params()));
+    jt.reload();
+    loadCounts().catch(() => {});
+  }
+  [status, kind, source, schedule, group, serial, from, to].forEach(el => el.addEventListener('change', refresh));
+  loadCounts().catch(() => {});
+  live(async () => { await loadCounts(); jt.quietReload(); });
+  const exp = csvBtn(b => downloadCsv(b, '/jobs', params(), preset.status ? 'failed-jobs.csv' : 'jobs.csv'));
+  return h('div', {},
+    pageHead(preset.status === 'failed' ? 'Failed readings' : 'Command queue', {
+      sub: preset.status === 'failed'
+        ? 'Reads that failed after their attempts. Select them to retry.'
+        : 'Every read job: queued, running and finished. Click a count to filter by status.',
+      actions: [exp] }),
+    h('div', { class: 'panel toolbar' }, field('Status', status), field('Kind', kind), field('Source', source),
+      field('Schedule', schedule), field('Group', group), field('Meter', serial), field('Created from', from), field('Created to', to)),
+    counts, jt.node,
+    h('p', { class: 'muted small' }, 'Only queued jobs can be cancelled; the HES service drops finished jobs after a while, so old ones are no longer listed.'));
+}
+
+// ---- schedule statistics (on the schedules page)
+function scheduleStats() {
+  let range = '24h';
+  const out = h('div', {}, skeleton());
+  async function load() {
+    const d = await api('GET', '/stats/schedules' + qs({ from: isoAgo(rangeMs(range)) }));
+    out.replaceChildren(table([
+      ['Schedule', s => h('a', { href: '#/schedules/' + enc(s.name) }, s.name)], ['Profile', s => s.kind],
+      ['Status', s => s.enabled ? badge('Active', 'ok') : badge('Paused')],
+      ['Jobs', s => s.jobs ? h('a', { href: '#/jobs' + qs({ schedule: s.name, from: '' }) }, fmtNum(s.jobs)) : '0', 'num'],
+      ['Success', s => h('div', { class: 'rate-cell' }, h('span', { class: 'hbar-track' }, s.success_rate === null ? null
+        : (f => { f.style.width = s.success_rate + '%'; return f; })(h('span', { class: 'hbar-fill' }))), fmtPct(s.success_rate))],
+      ['Done', s => s.done, 'num'],
+      ['Failed', s => s.failed ? h('a', { href: '#/failed' + qs({ schedule: s.name }) }, fmtNum(s.failed)) : '0', 'num'],
+      ['Open', s => s.open, 'num'], ['Median s', s => s.median_s ?? '', 'num'],
+      ['Last pass', s => s.last_run_at ? `${fmtTime(s.last_run_at)} (${plural(s.last_jobs ?? 0, 'job')})` : h('span', { class: 'muted' }, 'never')],
+      ['Next slot', s => s.next_slot ? fmtTime(s.next_slot) : h('span', { class: 'muted' }, s.at ? '' : 'per meter, after its last read')],
+    ], d.items, 'No schedules yet.'));
+  }
+  const reload = () => load().catch(e => out.replaceChildren(errorState(e.message, reload)));
+  reload();
+  live(load);
+  return h('section', { class: 'panel' },
+    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'Performance'),
+      h('div', { class: 'muted small' }, 'Jobs each schedule created in the range. Success = done / (done + failed).')),
+    rangeSeg(range, k => { range = k; reload(); })), out);
+}
+
+// ---- alarm centre (HES events)
+async function viewEvents() {
+  const groups = await api('GET', '/groups?limit=1000');
+  let range = routeQuery.get('range') || '24h';
+  const sev = select([['', 'Any severity'], ['error', 'error'], ['warning', 'warning'], ['info', 'info']], routeQuery.get('severity') || '');
+  const kind = h('input', { type: 'search', list: 'event-kinds', placeholder: 'Any kind', value: routeQuery.get('kind') || '' });
+  const kinds = h('datalist', { id: 'event-kinds' });
+  const group = select([['', 'Any group'], ...groups.items.map(g => g.name)], routeQuery.get('group') || '');
+  const serial = h('input', { type: 'search', placeholder: 'Exact serial', value: routeQuery.get('serial') || '' });
+  const summary = h('div', {}, skeleton());
+  const list = h('div');
+  const params = () => ({ severity: sev.value, kind: kind.value.trim(), group: group.value, serial: serial.value.trim(),
+    from: isoAgo(rangeMs(range)) });
+  async function loadSummary() {
+    const d = await api('GET', '/stats/events' + qs({ from: isoAgo(rangeMs(range)) }));
+    kinds.replaceChildren(...d.by_kind.map(k => h('option', { value: k.kind })));
+    const sevCard = (s, cls, ic) => h('button', { type: 'button', class: 'sev ' + cls + (sev.value === s ? ' on' : ''),
+      'aria-pressed': sev.value === s ? 'true' : 'false', onclick: () => { sev.value = sev.value === s ? '' : s; refresh(); } },
+    icon(ic, 'sm'), s, h('b', {}, fmtNum(d.by_severity[s])));
+    summary.replaceChildren(h('div', { class: 'dash-grid' },
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'By severity'),
+        h('div', { class: 'sev-col' }, sevCard('error', 'm-bad', 'failed'), sevCard('warning', 'm-warn', 'alert'), sevCard('info', 'm-none', 'bell'))),
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'By kind'),
+        hbars(d.by_kind.slice(0, 8).map(k => [k.kind, k.events, [[null, 'Events', fmtNum(k.events)], [null, 'Meters', fmtNum(k.meters)],
+          [null, 'Errors', fmtNum(k.errors)]], '#/events' + qs({ kind: k.kind, range })]), 'No events in this range.')),
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'Meters with most errors'),
+        d.top_meters.length ? table([
+          ['Meter', m => h('a', { href: '#/meters/' + enc(m.serial) + '/events', class: 'mono' }, m.serial)],
+          ['Errors', m => m.errors, 'num'], ['Warnings', m => m.warnings, 'num'], ['Last', m => fmtTime(m.last_at)],
+        ], d.top_meters) : empty('No errors or warnings in this range.', '', 'check'))));
+  }
+  function refresh() {
+    history.replaceState(null, '', '#/events' + qs({ ...params(), from: '', range: range === '24h' ? '' : range }));
+    list.replaceChildren(pagedList('/events', params(), [
+      ['Time', e => fmtTime(e.ts)], ['Meter', e => h('a', { href: '#/meters/' + enc(e.serial) + '/events', class: 'mono' }, e.serial)],
+      ...EVENT_COLUMNS.slice(1)], 'No events match.'));
+    loadSummary().catch(e => summary.replaceChildren(errorState(e.message, refresh)));
+  }
+  [sev, kind, group, serial].forEach(el => el.addEventListener('change', refresh));
+  refresh();
+  live(loadSummary);
+  return h('div', {},
+    pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift, link changes.',
+      actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/events', params(), 'events.csv'))] }),
+    summary,
+    h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), kinds, field('Group', group), field('Meter', serial)),
+    list,
+    h('p', { class: 'muted small' }, 'Events are read-only here. Meter tamper logs (DLMS event profiles) are not read by the HES yet.'));
+}
+
+// ---- DLMS frame decoding (HDLC, IEC 62056-46) for the trace viewer
+const APDU = { 0x60: 'AARQ', 0x61: 'AARE', 0x62: 'RLRQ', 0x63: 'RLRE', 0xC0: 'GET.request', 0xC1: 'SET.request',
+  0xC3: 'ACTION.request', 0xC4: 'GET.response', 0xC5: 'SET.response', 0xC7: 'ACTION.response', 0xC2: 'EventNotification',
+  0x0F: 'DataNotification', 0xD8: 'ExceptionResponse', 0x0E: 'ConfirmedServiceError', 0xC8: 'glo-GET.request',
+  0xCC: 'glo-GET.response', 0xDB: 'general-glo-ciphering', 0x21: 'glo-InitiateRequest', 0x28: 'glo-InitiateResponse' };
+const APDU_SUB = { 0xC0: { 1: 'normal', 2: 'next block', 3: 'with list' }, 0xC4: { 1: 'normal', 2: 'data block', 3: 'with list' },
+  0xC1: { 1: 'normal', 2: 'first block', 3: 'with list' }, 0xC3: { 1: 'normal', 2: 'next block', 3: 'with list' } };
+const U_FRAMES = { 0x83: 'SNRM', 0x63: 'UA', 0x43: 'DISC', 0x0F: 'DM', 0x87: 'FRMR', 0x03: 'UI' };
+function hdlcAddr(bytes) {
+  const v = bytes.map(x => x >> 1);
+  if (v.length === 1) return String(v[0]);
+  if (v.length === 2) return `${v[0]}/${v[1]}`;
+  if (v.length === 4) return `${(v[0] << 7) | v[1]}/${(v[2] << 7) | v[3]}`;
+  return v.join('.');
+}
+function decodeFrame(hex) {
+  const b = (String(hex || '').match(/[0-9a-f]{2}/gi) || []).map(x => parseInt(x, 16));
+  if (!b.length) return { type: '', text: 'empty' };
+  if (b[0] !== 0x7E || b.length < 9) return { type: '?', text: b[0] === 0x00 && b[1] === 0x01 ? 'wrapper (not HDLC)' : 'not a complete HDLC frame' };
+  const fmt = (b[1] << 8) | b[2], len = fmt & 0x07FF, seg = !!(fmt & 0x0800);
+  let i = 3;
+  const addr = () => { const st = i; while (i < b.length - 1 && !(b[i] & 1)) i++; i++; return b.slice(st, i); };
+  const dest = addr(), src = addr();
+  const ctrl = b[i++];
+  let type, text;
+  if (!(ctrl & 1)) { type = 'I'; text = `I  N(S)=${(ctrl >> 1) & 7} N(R)=${(ctrl >> 5) & 7}`; }
+  else if ((ctrl & 3) === 1) { type = { 1: 'RR', 5: 'RNR' }[ctrl & 0x0F] || 'S'; text = `${type}  N(R)=${(ctrl >> 5) & 7}`; }
+  else { type = U_FRAMES[ctrl & 0xEF] || 'U'; text = type === 'U' ? `U 0x${ctrl.toString(16)}` : type; }
+  const notes = [];
+  if (ctrl & 0x10) notes.push('P/F');
+  if (seg) notes.push('segmented');
+  if (len !== b.length - 2) notes.push(`length ${len}, got ${b.length - 2}`);
+  if (b[b.length - 1] !== 0x7E) notes.push('no closing flag');
+  let apdu = null;
+  const infoStart = i + 2;                    // after HCS
+  if (b.length - 3 > infoStart) {
+    let k = infoStart;
+    if (b[k] === 0xE6 && (b[k + 1] === 0xE6 || b[k + 1] === 0xE7) && b[k + 2] === 0x00) k += 3;   // LLC
+    if (type === 'I' && k < b.length - 3) {
+      const tag = b[k], sub = APDU_SUB[tag] && APDU_SUB[tag][b[k + 1]];
+      apdu = APDU[tag] ? APDU[tag] + (sub ? ` (${sub})` : '') : (k === infoStart ? 'continued segment' : `APDU 0x${tag.toString(16)}`);
+    } else if (type === 'SNRM' || type === 'UA') apdu = 'link parameters';
+  }
+  return { type, text, apdu, notes, addr: `${hdlcAddr(dest)} ← ${hdlcAddr(src)}` };
+}
+
+// Frames of one traced session (decoded), with copy and CSV download
+function framesView(serial, visit, title) {
+  const copy = hex => {
+    if (!navigator.clipboard) { toast('Copying needs HTTPS or localhost.', 'error'); return; }
+    navigator.clipboard.writeText(hex).then(() => toast('Frame copied.', 'ok', 2000), () => toast('Could not copy.', 'error'));
+  };
+  const path = `/meters/${enc(serial)}/traces/${enc(visit)}`;
+  return h('div', {},
+    h('div', { class: 'panel-head frames-head' }, h('div', { class: 'section-title' }, title),
+      csvBtn(b => downloadCsv(b, path, {}, `trace-${serial}-${visit.slice(0, 8)}.csv`))),
+    pagedList(path, {}, [
+      ['#', f => f.seq, 'num'], ['Time', f => String(f.ts).slice(11, 23)],
+      ['+ms', f => f.ms_since_previous === null || f.ms_since_previous === undefined ? ''
+        : h('span', { class: f.ms_since_previous >= 5000 ? 'gap long' : f.ms_since_previous >= 1000 ? 'gap' : '',
+          title: f.ms_since_previous >= 5000 ? 'Long silence (radio paging, meter busy or a lost frame)' : null }, fmtNum(f.ms_since_previous)), 'num'],
+      ['Dir', f => badge(f.dir === 'tx' ? 'HES → meter' : f.dir === 'rx' ? 'meter → HES' : f.dir, f.dir === 'tx' ? 'info plain' : 'plain')],
+      ['Frame', f => { const d = decodeFrame(f.frame); return h('span', { class: 'frame-dec' },
+        h('b', { class: 'mono' }, d.text), d.apdu ? h('span', {}, ' · ', d.apdu) : null,
+        d.addr ? h('span', { class: 'muted small' }, '  ', d.addr) : null,
+        d.notes && d.notes.length ? h('span', { class: 'muted small' }, '  [' + d.notes.join(', ') + ']') : null); }, 'wrap'],
+      ['Bytes', f => f.bytes, 'num'], ['Job', f => f.job_id ?? '', 'num'],
+      ['Hex', f => h('span', { class: 'hex' }, h('span', { class: 'mono small' }, f.frame),
+        h('button', { type: 'button', class: 'icon-btn sm-btn', title: 'Copy hex', 'aria-label': 'Copy frame ' + f.seq,
+          onclick: () => copy(f.frame) }, icon('copy', 'sm'))), 'details'],
+    ], 'No frames.'),
+    h('p', { class: 'muted small' }, 'Frame types are decoded in this page from the HDLC header (addresses: to ← from); the data inside a message is not decoded. Gaps of 1 s or more are marked, 5 s or more in red.'));
+}
+
+// ---- communication sessions (all meters)
+async function viewSessions() {
+  if (!can('operator')) return empty('Frame traces need the operator role.', '', 'lock');
+  const serial = h('input', { type: 'search', placeholder: 'Exact serial', value: routeQuery.get('serial') || '' });
+  let range = routeQuery.get('range') || '7d';
+  const out = h('div', {}, skeleton());
+  async function load() {
+    history.replaceState(null, '', '#/sessions' + qs({ serial: serial.value.trim(), range: range === '7d' ? '' : range }));
+    const d = await api('GET', '/traces' + qs({ serial: serial.value.trim(), from: isoAgo(rangeMs(range)), limit: 200 }));
+    out.replaceChildren(table([
+      ['Session start', v => h('a', { href: `#/sessions/${enc(v.serial)}/${v.visit_id}` }, fmtTime(v.start))],
+      ['Meter', v => h('a', { href: '#/meters/' + enc(v.serial) + '/comms', class: 'mono' }, v.serial)],
+      ['Seconds', v => v.seconds, 'num'], ['Frames', v => v.frames, 'num'], ['Sent', v => v.tx, 'num'],
+      ['Received', v => v.rx, 'num'], ['Jobs', v => v.jobs, 'num'],
+    ], d.items, 'No traced sessions in this range. Turn a meter\'s trace on (meter page → Communication), then read it.'));
+  }
+  const reload = () => load().catch(e => out.replaceChildren(errorState(e.message, reload)));
+  serial.addEventListener('change', reload);
+  reload();
+  return h('div', {},
+    pageHead('Communication sessions', { sub: 'DLMS sessions stored while a meter\'s frame trace was on, newest first (at most 200).',
+      actions: [rangeSeg(range, k => { range = k; reload(); })] }),
+    h('div', { class: 'panel toolbar' }, field('Meter', serial)), out);
+}
+
+async function viewSession(serial, visit) {
+  if (!can('operator')) return empty('Frame traces need the operator role.', '', 'lock');
+  const visits = await api('GET', '/traces' + qs({ serial, limit: 1000 }));
+  const v = visits.items.find(x => x.visit_id === visit);
+  return h('div', {},
+    pageHead('Session ' + (v ? fmtTime(v.start) : visit.slice(0, 8)), { back: ['#/sessions', 'Communication sessions'],
+      sub: v ? `Meter ${serial} · ${v.seconds} s · ${v.frames} frames (${v.tx} sent, ${v.rx} received)` : 'Meter ' + serial }),
+    h('p', {}, h('a', { href: '#/meters/' + enc(serial) + '/comms' }, 'Meter ' + serial + ' → Communication')),
+    framesView(serial, visit, 'Frames'));
+}
 
 // ------------------------------------------------------------------ groups
 async function viewGroups() {
@@ -1707,6 +2167,7 @@ async function viewSchedules() {
       ['Status', s => s.enabled ? badge('Active', 'ok') : badge('Paused')],
       ['Last run', s => fmtTime(s.last_run_at)], ['Jobs queued', s => s.last_jobs ?? '', 'num'],
     ], data.items, 'No schedules yet.'),
+    data.items.length ? scheduleStats() : null,
     h('p', { class: 'muted small' }, 'Without a fixed time, a meter is due "every" after its last job of the kind ',
       'finished. With one, slots run at that time, time + every, … in the meter time zone, each meter at its own ',
       'offset within "spread".'));

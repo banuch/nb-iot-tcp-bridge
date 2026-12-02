@@ -57,7 +57,7 @@ from datetime import date, datetime, time, timedelta
 from time import monotonic
 from decimal import Decimal
 from typing import Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -512,7 +512,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     def stats_events(start: Optional[datetime] = Query(None, alias="from", description="default: 24 h ago"),
                      end: Optional[datetime] = Query(None, alias="to", description="default: now"),
                      _=Depends(viewer)):
-        """HES events from..to (at most 92 days) per severity and per kind (top 20)."""
+        """HES events from..to (at most 92 days) per severity, per kind (top 20) and the meters
+        with the most errors and warnings (top 10)."""
         def build():
             s, e = stats_range(start, end, timedelta(days=1), timedelta(days=92))
             with pool.connection() as conn:
@@ -525,11 +526,50 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                            count(*) FILTER (WHERE severity = 'info') AS info
                     FROM meter_events WHERE ts >= %s AND ts < %s
                     GROUP BY kind ORDER BY count(*) DESC, kind LIMIT 20""", (s, e))
+                top = dicts(conn, """
+                    SELECT m.serial, count(*) AS events,
+                           count(*) FILTER (WHERE x.severity = 'error') AS errors,
+                           count(*) FILTER (WHERE x.severity = 'warning') AS warnings, max(x.ts) AS last_at
+                    FROM meter_events x JOIN meters m USING (meter_id)
+                    WHERE x.ts >= %s AND x.ts < %s AND x.severity IN ('error', 'warning')
+                    GROUP BY m.serial ORDER BY count(*) FILTER (WHERE x.severity = 'error') DESC, count(*) DESC, m.serial
+                    LIMIT 10""", (s, e))
             by_sev = {x: 0 for x in ("error", "warning", "info")}
             by_sev.update({r["severity"]: r["events"] for r in sev})
             return {"from": cell(s.astimezone(zone)), "to": cell(e.astimezone(zone)), "by_severity": by_sev,
-                    "by_kind": kinds}
+                    "by_kind": kinds, "top_meters": top}
         return cached(("events", start, end), build)
+
+    @app.get("/stats/schedules")
+    def stats_schedules(start: Optional[datetime] = Query(None, alias="from", description="default: now - 24 h"),
+                        end: Optional[datetime] = Query(None, alias="to", description="default: now"),
+                        _=Depends(viewer)):
+        """Per schedule: jobs it created from..to by status, success rate, median duration of
+        the done ones, last pass and (schedules with `at`) the start of the next slot."""
+        def build():
+            s_, e_ = stats_range(start, end, timedelta(days=1), timedelta(days=92))
+            with pool.connection() as conn:
+                items = dicts(conn, """
+                    SELECT s.name, s.kind, s.enabled, s.every, s.at, s.spread, g.name AS "group", m.serial,
+                           s.last_run_at, s.last_jobs,
+                           CASE WHEN s.at IS NOT NULL THEN
+                             (date_bin(s.every, now() AT TIME ZONE %(tz)s, timestamp '2000-01-01' + s.at) + s.every)
+                               AT TIME ZONE %(tz)s END AS next_slot,
+                           count(j.job_id) AS jobs,
+                           count(j.job_id) FILTER (WHERE j.status = 'done') AS done,
+                           count(j.job_id) FILTER (WHERE j.status = 'failed') AS failed,
+                           count(j.job_id) FILTER (WHERE j.status = 'cancelled') AS cancelled,
+                           count(j.job_id) FILTER (WHERE j.status IN ('queued', 'running')) AS open,
+                           round((percentile_cont(0.5) WITHIN GROUP (
+                                    ORDER BY extract(epoch FROM j.finished_at - j.started_at))
+                                  FILTER (WHERE j.status = 'done' AND j.started_at IS NOT NULL))::numeric, 1) AS median_s
+                    FROM schedules s LEFT JOIN meter_groups g USING (group_id) LEFT JOIN meters m ON m.meter_id = s.meter_id
+                    LEFT JOIN jobs j ON j.schedule_id = s.schedule_id AND j.created_at >= %(s)s AND j.created_at < %(e)s
+                    GROUP BY s.schedule_id, g.name, m.serial ORDER BY s.name""", {"tz": tz, "s": s_, "e": e_})
+            for r in items:
+                r["success_rate"] = rate(r["done"], r["failed"])
+            return {"from": cell(s_.astimezone(zone)), "to": cell(e_.astimezone(zone)), "items": items}
+        return cached(("schedules", start, end), build)
 
     @app.get("/health")
     def health():
@@ -673,6 +713,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     @app.get("/events")
     def events(serial: Optional[str] = None, kind: Optional[str] = None,
                severity: Optional[str] = Query(None, pattern="^(info|warning|error)$"),
+               group: Optional[str] = Query(None, description="events of the group's meters (members now)"),
                start: Optional[datetime] = Query(None, alias="from"), end: Optional[datetime] = Query(None, alias="to"),
                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         where, vals = [], []
@@ -682,6 +723,9 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             where.append("e.kind = %s"); vals.append(kind)
         if severity:
             where.append("e.severity = %s"); vals.append(severity)
+        if group:
+            where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                    WHERE gm.meter_id = e.meter_id AND g.name = %s)"""); vals.append(group)
         time_range("e.ts", start, end, where, vals)
         return page("""SELECT e.ts, m.serial, e.severity, e.kind, e.message, e.job_id, e.data,
                               e.ts AS _k0, e.meter_id AS _k1, e.kind AS _k2, coalesce(e.job_id, 0) AS _k3
@@ -689,21 +733,83 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     [("e.ts", "timestamptz"), ("e.meter_id", "bigint"), ("e.kind", "text"),
                      ("coalesce(e.job_id, 0)", "bigint")], True, format, limit, cursor, "events")
 
-    @app.get("/jobs")
-    def jobs(serial: Optional[str] = None,
-             status: Optional[str] = Query(None, pattern="^(queued|running|done|failed|cancelled)$"),
-             kind: Optional[str] = None, source: Optional[str] = None,
-             format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+    JOBS_FROM = """FROM jobs j JOIN meters m USING (meter_id) LEFT JOIN schedules s ON s.schedule_id = j.schedule_id"""
+
+    def job_filter(serial, status, kind, source, batch, schedule, group, start, end):
         where, vals = [], []
-        for col, val in (("m.serial", serial), ("j.status", status), ("j.kind", kind), ("j.source", source)):
+        for col, val in (("m.serial", serial), ("j.status", status), ("j.kind", kind), ("j.source", source),
+                         ("j.batch_id", batch), ("s.name", schedule)):
             if val:
                 where.append(f"{col} = %s"); vals.append(val)
-        return page("""SELECT j.job_id, m.serial, j.kind, j.status, j.priority, j.attempts, j.max_attempts,
-                              j.created_at, j.due_at, j.started_at, j.finished_at, j.source, j.requested_by,
-                              s.name AS schedule, j.params, j.error, j.result, j.job_id AS _k0
-                       FROM jobs j JOIN meters m USING (meter_id)
-                       LEFT JOIN schedules s ON s.schedule_id = j.schedule_id""", where, vals,
+        if group:
+            where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                    WHERE gm.meter_id = j.meter_id AND g.name = %s)"""); vals.append(group)
+        time_range("j.created_at", start, end, where, vals)
+        return where, vals
+
+    JobStatus = Query(None, pattern="^(queued|running|done|failed|cancelled)$")
+    JobBatch = Query(None, description="jobs of one batch (a bulk read, a retry or a scheduler pass)")
+    JobSchedule = Query(None, description="jobs a schedule created")
+    JobGroup = Query(None, description="jobs of the group's meters (members now)")
+    JobFrom = Query(None, alias="from", description="created at or after")
+    JobTo = Query(None, alias="to", description="created before")
+
+    @app.get("/jobs")
+    def jobs(serial: Optional[str] = None, status: Optional[str] = JobStatus,
+             kind: Optional[str] = None, source: Optional[str] = None, batch: Optional[UUID] = JobBatch,
+             schedule: Optional[str] = JobSchedule, group: Optional[str] = JobGroup,
+             start: Optional[datetime] = JobFrom, end: Optional[datetime] = JobTo,
+             format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+        where, vals = job_filter(serial, status, kind, source, batch, schedule, group, start, end)
+        return page(f"""SELECT j.job_id, m.serial, j.kind, j.status, j.priority, j.attempts, j.max_attempts,
+                               j.created_at, j.due_at, j.started_at, j.finished_at, j.source, j.requested_by,
+                               s.name AS schedule, j.batch_id, j.params, j.error, j.result, j.job_id AS _k0
+                        {JOBS_FROM}""", where, vals,
                     [("j.job_id", "bigint")], True, format, limit, cursor, "jobs")
+
+    @app.get("/jobs/counts")
+    def job_counts(serial: Optional[str] = None, kind: Optional[str] = None, source: Optional[str] = None,
+                   batch: Optional[UUID] = JobBatch, schedule: Optional[str] = JobSchedule,
+                   group: Optional[str] = JobGroup, start: Optional[datetime] = JobFrom,
+                   end: Optional[datetime] = JobTo, _=Depends(viewer)):
+        """Jobs per status with the same filters as GET /jobs (status aside)."""
+        where, vals = job_filter(serial, None, kind, source, batch, schedule, group, start, end)
+        with pool.connection() as conn:
+            rows = conn.execute(f"SELECT j.status, count(*) {JOBS_FROM}"
+                                + (" WHERE " + " AND ".join(where) if where else "") + " GROUP BY j.status", vals).fetchall()
+        out = {x: 0 for x in ("queued", "running", "done", "failed", "cancelled")}
+        out.update(dict(rows))
+        return out
+
+    BATCH_COLS = """j.batch_id, min(j.created_at) AS created_at, max(j.finished_at) AS last_finished_at,
+                    min(j.source) AS source, min(j.requested_by) AS requested_by,
+                    array_agg(DISTINCT j.kind ORDER BY j.kind) AS kinds, count(*) AS jobs,
+                    count(*) FILTER (WHERE j.status = 'queued') AS queued,
+                    count(*) FILTER (WHERE j.status = 'running') AS running,
+                    count(*) FILTER (WHERE j.status = 'done') AS done,
+                    count(*) FILTER (WHERE j.status = 'failed') AS failed,
+                    count(*) FILTER (WHERE j.status = 'cancelled') AS cancelled"""
+
+    @app.get("/jobs/batches")
+    def job_batches(source: str = Query("api", pattern="^(api|schedule|cli|unknown)$"),
+                    requested_by: Optional[str] = None, limit: int = Query(20, ge=1, le=200), _=Depends(viewer)):
+        """Recent batches (bulk reads and retries; source=schedule: scheduler passes) with counts per status."""
+        where, vals = ["j.batch_id IS NOT NULL", "j.source = %s"], [source]
+        if requested_by:
+            where.append("j.requested_by = %s"); vals.append(requested_by)
+        with pool.connection() as conn:
+            items = dicts(conn, f"""SELECT {BATCH_COLS} FROM jobs j WHERE {' AND '.join(where)}
+                                   GROUP BY j.batch_id ORDER BY min(j.created_at) DESC LIMIT %s""", vals + [limit])
+        return {"items": items, "next": None}
+
+    @app.get("/jobs/batches/{batch_id}")
+    def job_batch(batch_id: UUID, _=Depends(viewer)):
+        """Counts per status of one batch (jobs pruned since are not counted)."""
+        with pool.connection() as conn:
+            rows = dicts(conn, f"SELECT {BATCH_COLS} FROM jobs j WHERE j.batch_id = %s GROUP BY j.batch_id", (batch_id,))
+        if not rows:
+            raise HTTPException(404, f"no jobs in batch {batch_id}")
+        return rows[0]
 
     @app.get("/meters/{serial}/objects")
     def meter_objects(serial: str, diff: bool = Query(False, description="only objects that differ from the model"),
@@ -823,36 +929,123 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             refuse(p, "enqueue", serial, details, 409, f"a {body.kind} read of meter {serial} is already running")
         return {"job_id": job_id, "serial": serial, "kind": body.kind, "status": "queued"}
 
-    BULK_MAX = 500
+    BULK_MAX, GROUP_MAX, JOB_IDS_MAX = 500, 5000, 5000
 
     class BulkJobRequest(BaseModel):
-        serials: list[str] = Field(description=f"meters to read (1..{BULK_MAX})")
+        serials: Optional[list[str]] = Field(None, description=f"meters to read (1..{BULK_MAX})")
+        group: Optional[str] = Field(None, description=f"or: every meter of this group (at most {GROUP_MAX})")
         kind: str = Field(description="instant, profile (after the last stored row), clock or objects")
 
     @app.post("/jobs/bulk", status_code=202)
     def queue_bulk(body: BulkJobRequest, p: Principal = Depends(require("operator", "enqueue"))):
-        """Queue one read per meter. Meters with that read already running are skipped."""
-        serials = list(dict.fromkeys(s for s in body.serials if s))  # unique, in order
-        details = {"kind": body.kind, "meters": len(serials)}
+        """Queue one read per meter (a list of serials, or a group), all in one new batch.
+        Meters with that read already running are skipped."""
+        details = {"kind": body.kind, **({"group": body.group} if body.group else {})}
+        if (body.serials is None) == (body.group is None):
+            refuse(p, "enqueue", body.group, details, 400, "give either serials or group")
         if body.kind not in READ_KINDS:
-            refuse(p, "enqueue", None, details, 400, f"kind must be one of {', '.join(READ_KINDS)}")
-        if not 1 <= len(serials) <= BULK_MAX:
-            refuse(p, "enqueue", None, details, 400, f"give 1..{BULK_MAX} serials")
+            refuse(p, "enqueue", body.group, details, 400, f"kind must be one of {', '.join(READ_KINDS)}")
         queued, running, unknown = [], [], []
+        batch = uuid4()
         with pool.connection() as conn:
-            ids = dict(conn.execute("SELECT serial, meter_id FROM meters WHERE serial = ANY(%s)", (serials,)).fetchall())
+            if body.group is not None:
+                g = conn.execute("SELECT group_id FROM meter_groups WHERE name = %s", (body.group,)).fetchone()
+                if not g:
+                    refuse(p, "enqueue", body.group, details, 404, f"no group {body.group}")
+                pairs = conn.execute("""SELECT m.serial, m.meter_id FROM meters m JOIN meter_group_members gm USING (meter_id)
+                                        WHERE gm.group_id = %s ORDER BY m.serial""", (g[0],)).fetchall()
+                if not pairs:
+                    refuse(p, "enqueue", body.group, details, 400, f"group {body.group} has no meters")
+                if len(pairs) > GROUP_MAX:
+                    refuse(p, "enqueue", body.group, details, 400, f"group has {len(pairs)} meters: at most {GROUP_MAX}")
+                serials, ids = [x[0] for x in pairs], dict(pairs)
+            else:
+                serials = list(dict.fromkeys(x for x in body.serials if x))  # unique, in order
+                if not 1 <= len(serials) <= BULK_MAX:
+                    refuse(p, "enqueue", None, {**details, "meters": len(serials)}, 400, f"give 1..{BULK_MAX} serials")
+                ids = dict(conn.execute("SELECT serial, meter_id FROM meters WHERE serial = ANY(%s)", (serials,)).fetchall())
             with conn.transaction():
-                for s in serials:
-                    if s not in ids:
-                        unknown.append(s)
+                for sn in serials:
+                    if sn not in ids:
+                        unknown.append(sn)
                         continue
-                    job_id = hes_cli.enqueue_job(conn, ids[s], body.kind, {}, "api", p.name)
+                    job_id = hes_cli.enqueue_job(conn, ids[sn], body.kind, {}, "api", p.name, batch)
                     if job_id:
-                        queued.append({"serial": s, "job_id": job_id})
-                        hes_cli.audit(conn, p.name, "api", "enqueue", s, {"kind": body.kind, "job_id": job_id, "bulk": True})
+                        queued.append({"serial": sn, "job_id": job_id})
+                        hes_cli.audit(conn, p.name, "api", "enqueue", sn,
+                                      {"kind": body.kind, "job_id": job_id, "bulk": True, "batch_id": str(batch),
+                                       **({"group": body.group} if body.group else {})})
                     else:
-                        running.append(s)
-        return {"kind": body.kind, "queued": queued, "running": running, "unknown": unknown}
+                        running.append(sn)
+        return {"kind": body.kind, "batch_id": str(batch) if queued else None, "group": body.group,
+                "queued": queued, "running": running, "unknown": unknown}
+
+    class JobsRequest(BaseModel):
+        job_ids: Optional[list[int]] = Field(None, description=f"1..{JOB_IDS_MAX} job ids")
+        batch_id: Optional[UUID] = Field(None, description="cancel only: every job of this batch")
+
+    def check_job_ids(p, action, body, allow_batch):
+        details = body.model_dump(mode="json", exclude_none=True)
+        if "job_ids" in details and len(details["job_ids"]) > 20:
+            details["job_ids"] = len(details["job_ids"])
+        if allow_batch and (body.job_ids is None) == (body.batch_id is None):
+            refuse(p, action, None, details, 400, "give either job_ids or batch_id")
+        if not allow_batch and (body.job_ids is None or body.batch_id is not None):
+            refuse(p, action, None, details, 400, "give job_ids")
+        if body.job_ids is not None and not 1 <= len(set(body.job_ids)) <= JOB_IDS_MAX:
+            refuse(p, action, None, details, 400, f"give 1..{JOB_IDS_MAX} job ids")
+
+    @app.post("/jobs/cancel")
+    def cancel_jobs(body: JobsRequest, p: Principal = Depends(require("operator", "cancel"))):
+        """Cancel queued jobs (by id, or every queued job of a batch). Running and finished
+        jobs are left as they are and listed in not_queued."""
+        check_job_ids(p, "cancel", body, True)
+        why = f"cancelled by {p.name}"
+        if body.batch_id:
+            cond, val = "j.batch_id = %s", body.batch_id
+        else:
+            cond, val = "j.job_id = ANY(%s)", sorted(set(body.job_ids))
+        with pool.connection() as conn, conn.transaction():
+            rows = conn.execute(f"""UPDATE jobs j SET status = 'cancelled', finished_at = now(), locked_by = NULL,
+                                                      error = %s
+                                    FROM meters m WHERE m.meter_id = j.meter_id AND {cond} AND j.status = 'queued'
+                                    RETURNING j.job_id, m.serial, j.kind""", (why, val)).fetchall()
+            done = {r[0] for r in rows}
+            others = conn.execute(f"SELECT j.job_id, j.status FROM jobs j WHERE {cond} AND NOT (j.job_id = ANY(%s::bigint[]))",
+                                  (val, list(done))).fetchall()
+            for job_id, serial, kind in rows:
+                hes_cli.audit(conn, p.name, "api", "cancel", serial,
+                              {"job_id": job_id, "kind": kind, **({"batch_id": str(body.batch_id)} if body.batch_id else {})})
+        found = done | {r[0] for r in others}
+        return {"cancelled": sorted(done),
+                "not_queued": [{"job_id": r[0], "status": r[1]} for r in sorted(others)],
+                "unknown": sorted(set(body.job_ids) - found) if body.job_ids else []}
+
+    @app.post("/jobs/retry", status_code=202)
+    def retry_jobs(body: JobsRequest, p: Principal = Depends(require("operator", "retry"))):
+        """Queue failed or cancelled jobs again (same meter, kind and parameters), in one new batch.
+        Others are listed in not_retryable; a read already running is listed in running."""
+        check_job_ids(p, "retry", body, False)
+        batch = uuid4()
+        queued, running = [], []
+        with pool.connection() as conn:
+            rows = conn.execute("""SELECT j.job_id, j.meter_id, m.serial, j.kind, j.params, j.status
+                                   FROM jobs j JOIN meters m USING (meter_id) WHERE j.job_id = ANY(%s)
+                                   ORDER BY j.job_id""", (sorted(set(body.job_ids)),)).fetchall()
+            bad = [{"job_id": r[0], "status": r[5]} for r in rows if r[5] not in ("failed", "cancelled")]
+            with conn.transaction():
+                for job_id, mid, serial, kind, params, status in rows:
+                    if status not in ("failed", "cancelled"):
+                        continue
+                    new_id = hes_cli.enqueue_job(conn, mid, kind, params or {}, "api", p.name, batch)
+                    if new_id:
+                        queued.append({"job_id": job_id, "new_job_id": new_id, "serial": serial})
+                        hes_cli.audit(conn, p.name, "api", "retry", serial,
+                                      {"job_id": job_id, "new_job_id": new_id, "kind": kind, "batch_id": str(batch)})
+                    else:
+                        running.append({"job_id": job_id, "serial": serial})
+        return {"batch_id": str(batch) if queued else None, "queued": queued, "running": running,
+                "not_retryable": bad, "unknown": sorted(set(body.job_ids) - {r[0] for r in rows})}
 
     @app.post("/meters/{serial}/trace")
     def trace(serial: str, body: TraceRequest, p: Principal = Depends(require("operator", "trace"))):
@@ -870,6 +1063,26 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             except hes_cli.UsageError as e:
                 refuse(p, "trace", serial, details, 400, str(e))
         return {"serial": serial, "trace_until": cell(until)}
+
+    @app.get("/traces")
+    def traces(serial: Optional[str] = None,
+               start: Optional[datetime] = Query(None, alias="from"), end: Optional[datetime] = Query(None, alias="to"),
+               limit: int = Query(100, ge=1, le=1000), _=Depends(require("operator"))):
+        """Traced sessions of all meters (or one), newest first."""
+        where, vals = [], []
+        if serial:
+            where.append("m.serial = %s"); vals.append(serial)
+        time_range("t.ts", start, end, where, vals)
+        cond = ("WHERE " + " AND ".join(where)) if where else ""
+        with pool.connection() as conn:
+            items = dicts(conn, f"""
+                SELECT t.visit_id, m.serial, min(t.ts) AS start, max(t.ts) AS "end",
+                       round(extract(epoch FROM max(t.ts) - min(t.ts))::numeric, 3) AS seconds, count(*) AS frames,
+                       count(*) FILTER (WHERE t.dir = 'tx') AS tx, count(*) FILTER (WHERE t.dir = 'rx') AS rx,
+                       count(DISTINCT t.job_id) AS jobs
+                FROM meter_traces t JOIN meters m USING (meter_id) {cond}
+                GROUP BY t.visit_id, m.serial ORDER BY min(t.ts) DESC LIMIT %s""", vals + [limit])
+        return {"items": items, "next": None}
 
     @app.get("/meters/{serial}/traces")
     def trace_visits(serial: str, limit: int = Query(50, ge=1, le=1000), _=Depends(require("operator"))):
