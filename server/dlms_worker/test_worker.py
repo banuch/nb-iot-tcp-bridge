@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline test for dlms_worker.py: a fake meter built on Gurux GXDLMSServer.
 
-The fake meter listens on a local TCP port, speaks HDLC with LLS "Hello",
+The fake meter (sim/meter_sim.py) listens on a local TCP port, speaks HDLC with LLS "Hello",
 optionally echoes each request back first (like the RS-232 line does), and
 holds enough objects that the object list needs HDLC segmentation at 128
 bytes. The worker is run against it as a subprocess.
@@ -16,79 +16,10 @@ import subprocess
 import sys
 import threading
 
-from gurux_dlms import GXDLMSServer, GXServerReply
-from gurux_dlms.enums import AccessMode, InterfaceType, MethodAccessMode, SourceDiagnostic, Unit
-from gurux_dlms.objects import (GXDLMSAssociationLogicalName, GXDLMSClock, GXDLMSData,
-                                GXDLMSRegister)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sim"))
+from meter_sim import PASSWORD, FakeMeter, Reply, answer, fcs16, hdlc_ua, serve_conn  # noqa: E402,F401
 
-from gurux_dlms.ValueEventArgs import ValueEventArgs
-
-# Gurux Python server 1.0.x reads e.isSkipMaxPduSize, but the field is skipMaxPduSize.
-if not hasattr(ValueEventArgs, "isSkipMaxPduSize"):
-    ValueEventArgs.isSkipMaxPduSize = property(lambda self: self.skipMaxPduSize)
-
-PASSWORD = "Hello"
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-class Reply(GXServerReply):
-    """GXServerReply with the accessors GXDLMSServer 1.0.x calls but does not define."""
-    def setReply(self, value): self.reply = value
-    def getConnectionInfo(self): return self.connectionInfo
-    def getCount(self): return self.count
-    def setCount(self, value): self.count = value
-
-
-class FakeMeter(GXDLMSServer):
-    def __init__(self, extra=()):
-        super().__init__(True, InterfaceType.HDLC)
-        assoc = GXDLMSAssociationLogicalName()
-        assoc.authenticationMechanismName.mechanismId = 1      # LLS
-        assoc.secret = PASSWORD.encode()
-        self.items.append(assoc)
-        sn = GXDLMSData("0.0.96.1.0.255")
-        sn.value = "9120944"
-        self.items.append(sn)
-        self.items.append(GXDLMSClock("0.0.1.0.0.255"))
-        for i in range(1, 31):                                 # 1.0.1.8.<i>.255 energy registers
-            r = GXDLMSRegister(f"1.0.1.8.{i}.255")
-            r.scaler, r.unit, r.value = 1, Unit.ACTIVE_ENERGY, 1000 * i
-            self.items.append(r)
-        for it in extra:                                       # objects added by other tests
-            self.items.append(it)
-        for it in self.items:           # fill it here: Gurux initialize() appends the whole list as one item
-            assoc.objectList.append(it)
-        self.initialize()
-
-    def onValidateAuthentication(self, authentication, password):
-        return SourceDiagnostic.NONE if bytes(password or b"") == PASSWORD.encode() \
-            else SourceDiagnostic.AUTHENTICATION_FAILURE
-
-    def isTarget(self, serverAddress, clientAddress):
-        return serverAddress == 1 and clientAddress == 32
-
-    def onGetAttributeAccess(self, arg):
-        return AccessMode.READ
-
-    def onGetMethodAccess(self, arg):
-        return MethodAccessMode.NO_ACCESS
-
-    def onFindObject(self, objectType, sn, ln):
-        return None
-
-    # Unused hooks.
-    def onPreGet(self, args): pass
-    def onPostGet(self, args): pass
-    def onPreRead(self, args): pass
-    def onPostRead(self, args=None): pass   # Gurux calls it with and without args
-    def notifyRead(self, args=None): pass   # called by Gurux GET handler, not defined by GXDLMSServer
-    def onPreWrite(self, args): pass
-    def onPostWrite(self, args): pass
-    def onPreAction(self, args): pass
-    def onPostAction(self, args): pass
-    def onConnected(self, connectionInfo): pass
-    def onInvalidConnection(self, connectionInfo): pass
-    def onDisconnected(self, connectionInfo): pass
 
 
 def serve(listener, echo, make_meter=FakeMeter, first_delay=0.0):
@@ -112,48 +43,6 @@ def serve_router(listener, reply, make_meter=FakeMeter):
         conn.close()
         return
     serve_conn(conn, False, make_meter, rest)
-
-
-def serve_conn(conn, echo, make_meter=FakeMeter, first=b"", first_delay=0.0):
-    """Act as the meter on conn. first_delay: hold the first reply that long, like an idle
-    NB-IoT radio that has to be paged before the request reaches the board."""
-    meter = make_meter()
-    with conn:
-        while True:
-            data, first = (first or conn.recv(4096)), b""
-            if not data:
-                return
-            if first_delay:
-                time.sleep(first_delay)
-                first_delay = 0.0
-            if echo:
-                conn.sendall(data)
-            sr = Reply(data)
-            meter.handleRequest(sr)
-            if len(data) > 5 and data[5] == 0x93:
-                # Gurux Python server 1.0.x sends the UA as an I-frame; answer the SNRM
-                # with a plain UA (no parameters = 128-byte defaults, like the Avon meter).
-                # It also advances its send counter while doing so: reset it.
-                meter.settings.resetFrameSequence()
-                meter.replyData.clear()
-                conn.sendall(hdlc_ua(data[4], data[3]))
-            elif sr.reply:
-                conn.sendall(bytes(sr.reply))
-
-
-def fcs16(buf):
-    f = 0xFFFF
-    for b in buf:
-        f ^= b
-        for _ in range(8):
-            f = (f >> 1) ^ 0x8408 if f & 1 else f >> 1
-    return ~f & 0xFFFF
-
-
-def hdlc_ua(dst, src):
-    body = bytes([0xA0, 0x07, dst, src, 0x73])
-    f = fcs16(body)
-    return b"\x7e" + body + bytes([f & 0xFF, f >> 8]) + b"\x7e"
 
 
 def run(echo, *extra):
