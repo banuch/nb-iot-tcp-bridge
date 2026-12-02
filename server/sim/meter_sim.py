@@ -8,7 +8,8 @@ load profile of a real AVON 3-phase meter. Values move with time: energy counter
 grow, block load rows exist up to the last 30-minute boundary, the clock runs.
 
 The link is made slow on purpose: every reply waits --rtt seconds (5.1 s measured on
-the live meter), so a visit takes as many seconds as on the real link.
+the live meter) and a visit's first reply --first-delay more (live: 7.4 s), so a visit
+takes as many seconds as on the real link.
 
   python sim/meter_sim.py --devices devices.json --broker 127.0.0.1:5100 --rtt 5.1
 
@@ -312,10 +313,15 @@ class AvonMeter(FakeMeter):
     def _column_object(self, obis, cls, fixed_registers=False):
         if obis in self.by_obis and not fixed_registers:
             return self.by_obis[obis]
+        # not in the object list (e.g. the block load channels): an object of the class
+        # the meter reports for the column
         if cls == 8:
             return self.by_obis.get(obis) or GXDLMSClock(obis)
-        r = GXDLMSRegister(obis)            # block load channels are not in the object list
-        return r
+        if cls == 1:
+            return GXDLMSData(obis)
+        if cls == 4:
+            return GXDLMSExtendedRegister(obis)
+        return GXDLMSRegister(obis)
 
     def _profile(self, obis, columns, fixed_registers=False):
         pg = self.by_obis.get(obis)
@@ -454,14 +460,15 @@ class Board(threading.Thread):
         self.stats.add("online")
         if self.meter is None:
             self.meter = self.meter_factory(self.device_id)
-        drop_after, muted, first = None, False, True
+        drop_after, muted, first = None, False, False
         try:
             while not self.stop.is_set():
                 data = s.recv(4096)
                 if not data:
                     return
-                if is_snrm(data):                  # a new visit
+                if is_snrm(data):                  # a new visit: the idle radio is paged first
                     self.stats.add("visits")
+                    first = True
                     self.meter.refresh()
                     muted, drop_after = False, None
                     if self.rng.random() < self.o.drop_rate:
@@ -508,7 +515,8 @@ def build_parser():
     p.add_argument("--fixture", default=FIXTURE, help="meter layout (sim/avon3p.json)")
     p.add_argument("--rtt", type=float, default=5.1, help="seconds before each reply (5.1, the live link)")
     p.add_argument("--jitter", type=float, default=0.3, help="+/- seconds on each reply (0.3)")
-    p.add_argument("--first-delay", type=float, default=0.0, help="extra seconds on a link's first reply")
+    p.add_argument("--first-delay", type=float, default=0.0,
+                   help="extra seconds on each visit's first reply (paging an idle radio; 2.3 live)")
     p.add_argument("--drop-rate", type=float, default=0.0, help="share of visits where the link drops")
     p.add_argument("--mute-rate", type=float, default=0.0, help="share of visits where the meter stays silent")
     p.add_argument("--offline", type=float, default=0.0, help="share of boards that never dial in")

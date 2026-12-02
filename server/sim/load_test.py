@@ -167,7 +167,8 @@ def start(a, tmp, devices):
     time.sleep(1.0)
     procs["sim"] = subprocess.Popen(
         [sys.executable, os.path.join(HERE, "meter_sim.py"), "--devices", devices, "--broker", f"127.0.0.1:{dev}",
-         "--rtt", str(a.rtt), "--jitter", str(a.jitter), "--drop-rate", str(a.drop_rate),
+         "--rtt", str(a.rtt), "--jitter", str(a.jitter), "--first-delay", str(a.first_delay),
+         "--drop-rate", str(a.drop_rate),
          "--mute-rate", str(a.mute_rate), "--offline", str(a.offline), "--ramp", str(min(30.0, a.meters * 0.05)),
          "--fixture", a.fixture, "--seed", str(a.seed), "--stats-every", "30"],
         stdout=logs["sim"], stderr=subprocess.STDOUT)
@@ -354,7 +355,8 @@ def extrapolate(a, cycles):
 
 def md_report(a, meta, cycles, ext):
     L = [f"# HES load test: {a.meters} simulated meters", "",
-         f"{meta['started']} on {meta['host']}. Round trip {a.rtt} s +/- {a.jitter}, {a.workers} workers, "
+         f"{meta['started']} on {meta['host']}. Round trip {a.rtt} s +/- {a.jitter} (first reply of a visit "
+         f"+{a.first_delay} s), {a.workers} workers, "
          f"jobs {a.kinds}, drop {a.drop_rate:.0%}, mute {a.mute_rate:.0%}, offline {a.offline:.0%}. "
          f"Boards online {meta['online']}/{a.meters}.", ""]
     hdr = ["", *[f"cycle {c['cycle']}" for c in cycles]]
@@ -403,6 +405,7 @@ def build_parser():
     p.add_argument("--workers", type=int, default=20)
     p.add_argument("--rtt", type=float, default=5.1)
     p.add_argument("--jitter", type=float, default=0.3)
+    p.add_argument("--first-delay", type=float, default=2.3, help="extra on a visit's first reply (2.3: live 7.4 s)")
     p.add_argument("--drop-rate", type=float, default=0.0)
     p.add_argument("--mute-rate", type=float, default=0.0)
     p.add_argument("--offline", type=float, default=0.0)
