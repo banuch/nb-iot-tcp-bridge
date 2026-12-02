@@ -975,8 +975,12 @@ def cmd_enqueue(conn, a):
         params["from"] = a.start
     if a.end:
         params["to"] = a.end
+    if a.profiles:
+        for o in a.profiles:
+            check_obis(o)
+        params["profiles"] = a.profiles
     if params and a.kind != "profile":
-        raise UsageError("--from / --to only apply to profile jobs")
+        raise UsageError("--from / --to / --profile only apply to profile jobs")
     job_id = enqueue_job(conn, mid, a.kind, params, "cli", os_user())
     if job_id:
         print(f"job {job_id}: {a.kind} for meter {a.serial} queued now")
@@ -1156,6 +1160,8 @@ def build_parser():
     s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects"])
     s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
     s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
+    s.add_argument("--profile", dest="profiles", action="append", metavar="OBIS",
+                   help="read only this profile (repeat for more; default: all of the model's)")
 
     s = sub.add_parser("objects"); s.set_defaults(fn=cmd_objects)
     s.add_argument("serial")

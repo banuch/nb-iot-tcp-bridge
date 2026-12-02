@@ -332,9 +332,9 @@ const NAV = [
   ]],
   ['Data acquisition', [
     ['instant', 'Instantaneous parameters', 'list', null, 'viewer', 'Per meter today: meter page → Instantaneous tab. A fleet-wide view is not available yet.'],
-    ['billing', 'Billing data', 'file', null, 'viewer', 'The HES does not read the billing profile yet.'],
+    ['billing', 'Billing data', 'file', '#/billing', 'viewer'],
     ['load-survey', 'Load survey', 'chart', null, 'viewer', 'Per meter today: meter page → Load profile tab (chart, table, CSV).'],
-    ['daily-profile', 'Daily load profile', 'calendar', null, 'viewer', 'The HES does not read the daily profile separately yet.'],
+    ['daily-profile', 'Daily load profile', 'calendar', '#/daily', 'viewer'],
     ['events', 'Alarm centre (events)', 'alert', '#/events', 'viewer'],
     ['push', 'Meter push messages', 'bell', null, 'viewer', 'Meter push (DLMS notifications) is not supported by the HES yet.'],
   ]],
@@ -573,6 +573,8 @@ const ROUTES = [
   [/^#\/jobs\/?$/, () => viewJobs(), 'jobs'],
   [/^#\/failed\/?$/, () => viewJobs({ status: 'failed' }), 'failed'],
   [/^#\/events\/?$/, viewEvents, 'events'],
+  [/^#\/billing\/?$/, viewBilling, 'billing'],
+  [/^#\/daily\/?$/, viewDaily, 'daily-profile'],
   [/^#\/sessions\/?$/, viewSessions, 'sessions'],
   [/^#\/sessions\/([^/]+)\/([0-9a-f-]{36})$/, viewSession, 'sessions', (sn, v) => sn + ' · ' + v.slice(0, 8)],
   [/^#\/planned\/([^/]+)$/, viewPlanned, null],
@@ -1217,6 +1219,7 @@ async function viewMeterNew() {
 // ---- meter detail: identity strip, "Read now", tabs loaded when opened
 const METER_TABS = [
   ['overview', 'Overview', 'viewer'], ['instant', 'Instantaneous', 'viewer'], ['profile', 'Load profile', 'viewer'],
+  ['billing', 'Billing', 'viewer'], ['daily', 'Daily', 'viewer'],
   ['events', 'Events', 'viewer'], ['settings', 'DLMS settings', 'viewer'], ['comms', 'Communication', 'operator'],
   ['jobs', 'Jobs', 'viewer'], ['activity', 'Activity', 'admin'],
 ];
@@ -1566,6 +1569,259 @@ async function meterProfile(ctx) {
     out);
 }
 
+// ------------------------------------------------------------------ billing and daily profiles
+const BILLING_OBIS = '1.0.98.1.0.255', DAILY_OBIS = '1.0.99.2.0.255';   // IS 15959
+const KILO = { Wh: 'kWh', W: 'kW', VAh: 'kVAh', VA: 'kVA', varh: 'kvarh', var: 'kvar' };
+// a stored value in display units: Wh -> kWh ...; [number or text, unit]
+function dispVal(v, unit) {
+  if (typeof v !== 'number') return [v, unit || ''];
+  return KILO[unit] ? [v / 1000, KILO[unit]] : [v, unit || ''];
+}
+const nf2 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+function fmtReg(row, key) {
+  const raw = row?.vals?.[key];
+  if (raw === null || raw === undefined) return '';
+  const [v, u] = dispVal(raw, row.units?.[key]);
+  return typeof v === 'number' ? nf2.format(v) + (u ? ' ' + u : '') : String(v);
+}
+// IS 15959 billing / daily channel names from the OBIS code
+const QTY_NAME = { 1: 'kWh import', 2: 'kWh export', 5: 'kvarh Q1', 6: 'kvarh Q2', 7: 'kvarh Q3', 8: 'kvarh Q4',
+  9: 'kVAh import', 10: 'kVAh export', 3: 'kvarh import', 4: 'kvarh export' };
+function chanName(key, names = {}) {
+  const [obis, attr] = key.split(':');
+  if (names[obis] && !attr) return names[obis];
+  const [a, , c, d, e] = obisParts(obis);
+  const zone = e ? ` zone ${e}` : '';
+  if (obis === '0.0.0.1.2.255') return 'Billing date';
+  if (obis === '0.0.94.91.13.255') return 'Power-on duration';
+  if (a === 1 && c === 13 && d === 0) return 'Average power factor';
+  if (a === 1 && d === 8 && QTY_NAME[c]) return QTY_NAME[c] + zone;
+  if (a === 1 && d === 6 && (c === 1 || c === 9)) return `MD ${c === 1 ? 'kW' : 'kVA'}${zone}${attr === '5' ? ' time' : ''}`;
+  if (obis.startsWith('0.0.96.99.') || obis.startsWith('0.1.96.99.')) return `Tariff setting ${obis}`;
+  return obis + (attr ? ':' + attr : '');
+}
+// consumption between consecutive rows (ascending) of one counter, in display units
+function deltas(rows, key) {
+  const out = [];
+  for (let i = 1; i < rows.length; i++) {
+    const a = rows[i - 1].vals?.[key], b = rows[i].vals?.[key];
+    if (typeof a !== 'number' || typeof b !== 'number') continue;
+    const [v, u] = dispVal(b - a, rows[i].units?.[key] || rows[i - 1].units?.[key]);
+    out.push({ row: rows[i], prev: rows[i - 1], v, unit: u });
+  }
+  return out;
+}
+// Single-series columns: items [{label, full, v}]
+function columnChart(items, name, unit) {
+  return chartBox(name, w => {
+    const H = 220, L = 52, R = 8, T = 10, B = 24, iw = w - L - R, ih = H - T - B;
+    const ticks = niceTicks(Math.max(1e-9, ...items.map(x => x.v)));
+    const top = ticks[ticks.length - 1], y = v => T + ih - (Math.max(0, v) / top) * ih;
+    const slot = iw / Math.max(1, items.length), bw = Math.max(2, Math.min(28, slot * 0.68));
+    const svg = s('svg', { viewBox: `0 0 ${w} ${H}`, width: w, height: H, class: 'viz' });
+    ticks.forEach(t => svg.append(s('line', { x1: L, x2: w - R, y1: y(t), y2: y(t), class: t ? 'grid' : 'axis-line' }),
+      s('text', { x: L - 6, y: y(t) + 4, class: 'tick', 'text-anchor': 'end' }, nf2.format(t))));
+    const every = Math.max(1, Math.ceil(52 / slot));
+    items.forEach((x, i) => {
+      const cx = L + slot * i + slot / 2;
+      if (i % every === 0) svg.append(s('text', { x: cx, y: H - 6, class: 'tick', 'text-anchor': 'middle' }, x.label));
+      const hh = Math.max(0, T + ih - y(x.v));
+      if (hh) svg.append(s('path', { d: barPath(cx - bw / 2, y(x.v), bw, hh, 3), class: x.cls || 'm-accent' }));
+      const hit = s('rect', { x: L + slot * i, y: T, width: slot, height: ih, class: 'hit' });
+      hit.addEventListener('mousemove', e => showTip(e, x.full, [[x.cls || 'm-accent', name, nf2.format(x.v) + (unit ? ' ' + unit : '')]]));
+      hit.addEventListener('mouseleave', hideTip);
+      svg.append(hit);
+    });
+    return svg;
+  });
+}
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// a billing row closes the period before its billing date: 2026-12-01 00:00 -> "Nov 2026"
+function periodLabel(ts) {
+  const y = Number(ts.slice(0, 4)), m = Number(ts.slice(5, 7)), d = Number(ts.slice(8, 10)), hm = ts.slice(11, 16);
+  if (d === 1 && hm === '00:00') return m === 1 ? `Dec ${y - 1}` : `${MONTHS[m - 2]} ${y}`;
+  return ts.slice(0, 10);
+}
+
+// --- tab: billing
+async function meterBilling(ctx) {
+  const { serial, m } = ctx;
+  const path = `/meters/${enc(serial)}/billing`;
+  const [hist, cur, objs] = await Promise.all([api('GET', path + qs({ limit: 36 })),
+    api('GET', path + '/current'), api('GET', `/models/${enc(m.model)}/objects?limit=10000`).catch(() => ({ items: [] }))]);
+  const names = Object.fromEntries(objs.items.map(o => [o.obis, o.name]));
+  const opRead = can('operator');
+  const readBtn = opRead ? h('button', { type: 'button', class: 'primary', title: 'Read new billing periods and the open period',
+    onclick: () => ctx.queueRead(readBtn, 'profile', { profiles: [BILLING_OBIS] }) }, icon('play', 'sm'), 'Read billing now') : null;
+  const rows = hist.items.slice().reverse();          // oldest first
+  const current = cur.current;
+  if (!rows.length && !current) {
+    return h('div', {}, empty('No billing data stored yet.',
+      opRead ? 'A billing read fetches the stored periods (about a year) from the meter.' :
+        'Billing periods appear after a profile read of the billing profile.'),
+    readBtn ? h('div', { class: 'actions' }, readBtn) : null);
+  }
+  const KWH = '1.0.1.8.0.255', KVAH = '1.0.9.8.0.255', MDW = '1.0.1.6.0.255', MDVA = '1.0.9.6.0.255', PF = '1.0.13.0.0.255';
+  const bars = deltas(current ? [...rows, current] : rows, KWH).map(d => ({
+    label: d.row === current ? 'Now' : periodLabel(d.row.ts).replace(/ \d{4}$/, ''),
+    full: d.row === current ? `Open period, so far (to ${fmtTime(d.row.ts)})` : `${periodLabel(d.row.ts)} (billing date ${fmtTime(d.row.ts)})`,
+    v: d.v, unit: d.unit, cls: d.row === current ? 'm-none' : 'm-accent' }));
+  const unit = bars[0]?.unit || 'kWh';
+  const mdCell = (r, k) => r.vals?.[k] === undefined ? '' : h('span', {}, fmtReg(r, k), r.vals[k + ':5'] ?
+    h('div', { class: 'muted small' }, fmtTime(r.vals[k + ':5'])) : null);
+  const pick = select([...(current ? [['current', 'Open period (so far)']] : []),
+    ...hist.items.map((r, i) => [String(i), `${periodLabel(r.ts)} · billing date ${fmtTime(r.ts)}`])], current ? 'current' : '0');
+  const detail = h('div');
+  function drawDetail() {
+    const r = pick.value === 'current' ? current : hist.items[Number(pick.value)];
+    const keys = Object.keys(r.vals || {}).filter(k => !k.endsWith(':5'));
+    const grp = { energy: [], md: [], other: [] };
+    for (const k of keys) {
+      const [, , , d] = obisParts(k);
+      (k.startsWith('1.') && d === 8 ? grp.energy : k.startsWith('1.') && d === 6 ? grp.md : grp.other).push(k);
+    }
+    const kv = list => h('dl', { class: 'kv' }, list.flatMap(k => [h('dt', { title: k }, chanName(k, names)),
+      h('dd', {}, fmtReg(r, k), r.vals[k + ':5'] !== undefined ? h('span', { class: 'muted small' },
+        r.vals[k + ':5'] ? ' at ' + fmtTime(r.vals[k + ':5']) : ' (no demand)') : null)]));
+    detail.replaceChildren(...[h('div', { class: 'grid-2' },
+      panel('Energy', kv(grp.energy)), panel('Maximum demand', kv(grp.md))),
+    grp.other.length ? panel('Other', kv(grp.other)) : null,
+    h('p', { class: 'muted small' }, r === current
+      ? `Running values of the open period as of ${fmtTime(r.ts)} (meter time), read ${fmtTime(r.received_at)}.`
+      : `Billing date ${fmtTime(r.ts)} (meter time), network time ${fmtTime(r.ts_net)}.`)].filter(Boolean));
+  }
+  pick.addEventListener('change', drawDetail);
+  drawDetail();
+  const exp = csvBtn(b => downloadCsv(b, path, {}, `billing-${serial}.csv`));
+  return h('div', {},
+    h('div', { class: 'panel toolbar' }, h('span', { class: 'muted small' },
+      `${hist.items.length} closed period${hist.items.length === 1 ? '' : 's'}`,
+      current ? ` · open period read ${fmtTime(current.received_at)}` : ''),
+    h('div', { class: 'toolbar-end' }, readBtn, exp)),
+    bars.length ? h('section', { class: 'panel' }, h('div', { class: 'card-head' },
+      h('div', {}, h('h2', {}, 'Consumption per billing period'), h('div', { class: 'muted small' }, unit + ' import, from the kWh register'))),
+    legend([['m-accent', 'Closed period'], ...(current ? [['m-none', 'Open period so far']] : [])]),
+    columnChart(bars, 'Consumption', unit)) : null,
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Billing periods')),
+      table([
+        ['Period', r => periodLabel(r.ts)], ['Billing date', r => fmtTime(r.ts)],
+        ['kWh import', r => fmtReg(r, KWH), 'num'], ['kVAh import', r => fmtReg(r, KVAH), 'num'],
+        ['MD kW', r => mdCell(r, MDW), 'num'], ['MD kVA', r => mdCell(r, MDVA), 'num'],
+        ['Avg PF', r => fmtReg(r, PF), 'num'],
+        ['Clock', r => r.time_src && r.time_src !== 'session' ? badge(r.time_src, TIME_SRC[r.time_src]?.[1] || '') : ''],
+      ], hist.items, 'No closed billing period stored yet.')),
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'All values'), field('Period', pick)), detail));
+}
+
+// --- tab: daily
+async function meterDaily(ctx) {
+  const { serial } = ctx;
+  const path = `/meters/${enc(serial)}/daily`;
+  const d = await api('GET', path + qs({ limit: 62 }));
+  const opRead = can('operator');
+  const readBtn = opRead ? h('button', { type: 'button', class: 'primary', title: 'Read new daily snapshots',
+    onclick: () => ctx.queueRead(readBtn, 'profile', { profiles: [DAILY_OBIS] }) }, icon('play', 'sm'), 'Read daily now') : null;
+  if (!d.items.length) {
+    return h('div', {}, empty('No daily snapshots stored yet.', opRead ? 'A daily read fetches the stored days (about 45).' : ''),
+      readBtn ? h('div', { class: 'actions' }, readBtn) : null);
+  }
+  const rows = d.items.slice().reverse();
+  const keys = [...new Set(rows.flatMap(r => Object.keys(r.vals || {})))];
+  const main = keys.includes('1.0.1.8.0.255') ? '1.0.1.8.0.255' : keys[0];
+  const dl = deltas(rows, main);
+  const unit = dl[0]?.unit || '';
+  const byTs = new Map(dl.map(x => [x.row.ts, x]));
+  const exp = csvBtn(b => downloadCsv(b, path, {}, `daily-${serial}.csv`));
+  return h('div', {},
+    h('div', { class: 'panel toolbar' }, h('span', { class: 'muted small' }, `${rows.length} daily snapshots (midnight, meter time)`),
+      h('div', { class: 'toolbar-end' }, readBtn, exp)),
+    dl.length ? h('section', { class: 'panel' }, h('div', { class: 'card-head' },
+      h('div', {}, h('h2', {}, 'Consumption per day'), h('div', { class: 'muted small' },
+        `${chanName(main)}: difference between two midnight snapshots`))),
+    columnChart(dl.map(x => ({ label: x.prev.ts.slice(5, 10), full: `${x.prev.ts.slice(0, 10)} (to ${fmtTime(x.row.ts)})`, v: x.v })),
+      'Consumption', unit)) : null,
+    table([
+      ['Snapshot', r => fmtTime(r.ts)],
+      ...keys.map(k => [chanName(k), r => fmtReg(r, k), 'num']),
+      ['Day before', r => byTs.has(r.ts) ? nf2.format(byTs.get(r.ts).v) + ' ' + unit : '', 'num'],
+      ['Clock', r => r.time_src && r.time_src !== 'session' ? badge(r.time_src, TIME_SRC[r.time_src]?.[1] || '') : ''],
+    ], d.items));
+}
+
+// --- fleet pages: one row per meter for a month (billing) or a day (daily)
+function fleetPage({ title, sub, path, obis, keyParam, keyInput, columns, file }) {
+  return async function () {
+    const [groups, models] = await Promise.all([api('GET', '/groups?limit=10000'), api('GET', '/models?limit=10000')]);
+    const rq = k => routeQuery.get(k) || '';
+    if (rq(keyParam)) keyInput.value = rq(keyParam);
+    const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], rq('group'));
+    const model = select([['', 'All models'], ...models.items.map(x => x.model)], rq('model'));
+    const status = select([['', 'All meters'], ['false', 'With data'], ['true', 'Missing']], rq('missing'));
+    const params = () => ({ [keyParam]: keyInput.value, group: group.value, model: model.value, missing: status.value });
+    const listWrap = h('div');
+    const box = msgBox();
+    function refresh() {
+      history.replaceState(null, '', location.hash.split('?')[0] + qs(params()));
+      listWrap.replaceChildren(keyInput.value ? pagedList(path, params(), columns, 'No meters match these filters.')
+        : empty('Pick a ' + keyParam + '.'));
+    }
+    [keyInput, group, model, status].forEach(el => el.addEventListener('change', refresh));
+    let readMissing = null;
+    if (can('operator')) {
+      readMissing = h('button', { type: 'button', title: 'Queue a read of this profile for every meter without data (at most 500)',
+        onclick: () => run(readMissing, box, async () => {
+          const miss = await api('GET', path + qs({ ...params(), missing: 'true', limit: 500 }));
+          const serials = miss.items.map(x => x.serial);
+          if (!serials.length) { toast('No meter is missing data.', 'info'); return; }
+          if (!await ask(`Read ${serials.length} meter${serials.length === 1 ? '' : 's'}?`,
+            `Queues a read of ${obis} for each meter without data${miss.next ? ' (the first 500)' : ''}.`, { ok: 'Queue reads' })) return;
+          const r = await api('POST', '/jobs/bulk', { serials, kind: 'profile', profiles: [obis] });
+          await checkService();
+          toast(`${r.queued.length} read${r.queued.length === 1 ? '' : 's'} queued` +
+            (r.running.length ? `, ${r.running.length} already running` : '') + '.' +
+            (serviceOk ? '' : ' The HES service is not running: the reads wait until it runs.'), r.queued.length ? 'ok' : 'info');
+        }) }, icon('play', 'sm'), 'Read missing meters');
+    }
+    const exp = csvBtn(b => downloadCsv(b, path, params(), `${file}-${keyInput.value}.csv`));
+    refresh();
+    return h('div', {},
+      pageHead(title, { sub, actions: [readMissing, exp] }),
+      h('div', { class: 'panel toolbar' }, field(keyParam === 'month' ? 'Billing month' : 'Day', keyInput),
+        field('Group', group), field('Model', model), field('Data', status)),
+      box, listWrap);
+  };
+}
+const fleetCols = (extra) => [
+  ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial) + '/' + extra.tab, class: 'mono' }, x.serial)],
+  ['Model', x => x.model], ['Location', x => x.location || ''],
+  [extra.when, x => x.missing ? badge('missing', 'warn') : fmtTime(x.ts)],
+  ...extra.cols,
+  ['Clock', x => x.time_src && x.time_src !== 'session' ? badge(x.time_src, TIME_SRC[x.time_src]?.[1] || '') : ''],
+];
+function thisMonth() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
+function today() { const d = new Date(); return `${thisMonth()}-${String(d.getDate()).padStart(2, '0')}`; }
+function viewBilling() {
+  return fleetPage({
+    title: 'Billing data', path: '/billing', obis: BILLING_OBIS, keyParam: 'month', file: 'billing',
+    sub: 'Each meter\'s billing row of the month: the period closed on that month\'s billing date (meter time).',
+    keyInput: h('input', { type: 'month', value: thisMonth(), required: true }),
+    columns: fleetCols({ tab: 'billing', when: 'Billing date', cols: [
+      ['Period', x => x.missing ? '' : periodLabel(x.ts)],
+      ['kWh import', x => fmtReg(x, '1.0.1.8.0.255'), 'num'], ['kVAh import', x => fmtReg(x, '1.0.9.8.0.255'), 'num'],
+      ['MD kW', x => fmtReg(x, '1.0.1.6.0.255'), 'num'], ['MD kVA', x => fmtReg(x, '1.0.9.6.0.255'), 'num'],
+      ['Avg PF', x => fmtReg(x, '1.0.13.0.0.255'), 'num']] }),
+  })();
+}
+function viewDaily() {
+  return fleetPage({
+    title: 'Daily load profile', path: '/daily', obis: DAILY_OBIS, keyParam: 'date', file: 'daily',
+    sub: 'Each meter\'s daily snapshot (midnight, meter time) of the day.',
+    keyInput: h('input', { type: 'date', value: today(), required: true }),
+    columns: fleetCols({ tab: 'daily', when: 'Snapshot', cols: [
+      ['kWh import', x => fmtReg(x, '1.0.1.8.0.255'), 'num'], ['kVAh import', x => fmtReg(x, '1.0.9.8.0.255'), 'num']] }),
+  })();
+}
+
 // --- tab: events
 function meterEvents(ctx) {
   const sev = select([['', 'Any severity'], ['error', 'error'], ['warning', 'warning'], ['info', 'info']], '');
@@ -1687,7 +1943,8 @@ function meterActivity(ctx) {
 }
 
 const METER_TAB_VIEWS = {
-  overview: meterOverview, instant: meterInstant, profile: meterProfile, events: meterEvents,
+  overview: meterOverview, instant: meterInstant, profile: meterProfile, billing: meterBilling, daily: meterDaily,
+  events: meterEvents,
   settings: meterSettings, comms: meterComms, jobs: meterJobs, activity: meterActivity,
 };
 
@@ -2033,7 +2290,7 @@ async function viewEvents() {
   refresh();
   live(loadSummary);
   return h('div', {},
-    pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift and jumps, link changes.',
+    pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift and jumps, billing periods, link changes.',
       actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/events', params(), 'events.csv'))] }),
     summary,
     h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), kinds, field('Group', group), field('Meter', serial)),

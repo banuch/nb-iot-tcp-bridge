@@ -84,7 +84,7 @@ from hes_cli import SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -93,6 +93,7 @@ UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Un
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "objects": 3}
 # IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
 # scaler_profile). Block load verified on the AVON meter; the others are the standard's.
+DAILY_PROFILE = "1.0.99.2."                                  # IS 15959 daily load profile
 SCALER_PROFILES = {"1.0.99.1.0.255": "1.0.94.91.4.255",      # block load
                    "1.0.99.2.0.255": "1.0.94.91.5.255",      # daily load
                    "1.0.98.1.0.255": "1.0.94.91.6.255"}      # billing
@@ -153,6 +154,21 @@ class TraceRecorder:
         self.frames.append((datetime.now(timezone.utc), self.job_id, tag.lower(), redact(bytes(data), self.secret)))
 
 
+def octet_time(b):
+    """12-byte DLMS date-time octet string -> naive datetime, None when unset or invalid."""
+    b = bytes(b)
+    if len(b) != 12:
+        return None
+    year, month, day, hour, minute, sec = (b[0] << 8) | b[1], b[2], b[3], b[5], b[6], b[7]
+    if year in (0, 0xFFFF) or month in (0, 0xFF) or day in (0, 0xFF):
+        return None
+    try:
+        return datetime(year, month, day, 0 if hour == 0xFF else hour, 0 if minute == 0xFF else minute,
+                        0 if sec == 0xFF else sec)
+    except ValueError:
+        return None
+
+
 def round_scaled(x):
     return round(x, 6) if isinstance(x, float) else x   # 2301 * 0.1 = 230.10000000000002
 
@@ -187,6 +203,20 @@ class Service:
         Meter clocks are local time; the deviation the meter sends is not trusted."""
         dt = value.value if isinstance(value, GXDateTime) else value
         if not isinstance(dt, datetime):
+            return None
+        return dt.replace(tzinfo=None).replace(tzinfo=self.tz)
+
+    def cell_time(self, value):
+        """A time cell of a profile (clock, billing date register, maximum demand time):
+        aware datetime in the meter's zone, None when unset (zeros) or not a time."""
+        if isinstance(value, (bytes, bytearray)):
+            dt = octet_time(value)
+        else:
+            try:
+                dt = value.value if isinstance(value, GXDateTime) else value
+            except Exception:
+                return None
+        if not isinstance(dt, datetime) or dt.year < 2000:
             return None
         return dt.replace(tzinfo=None).replace(tzinfo=self.tz)
 
@@ -595,7 +625,8 @@ class Service:
             via = f" via {r['via']}" if r.get("via") else ""
             return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}"
         if kind == "profile":
-            return f"profile {r['rows']} new row(s)" + (f", {len(r['errors'])} failed" if r["errors"] else "")
+            return (f"profile {r['rows']} new row(s)" + (", current billing values" if r.get("current") else "")
+                    + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         if kind == "objects":
             return f"objects {r['objects']} ({r['readable']} readable)"
         d = r.get("drift_s")
@@ -834,8 +865,8 @@ class Service:
     def profile_scalers(self, w, m, pg):
         """Scalers for the profile's register columns: cache, then its scaler profile (once
         per visit), then one read per register still missing."""
-        need = [o for o, co in pg.captureObjects
-                if co.attributeIndex == 2 and o.objectType in REGISTERS and not self.known_scaler(m, o)]
+        need = [o for i, (o, co) in enumerate(pg.captureObjects)      # column 0 is the time: no scaler
+                if i and co.attributeIndex == 2 and o.objectType in REGISTERS and not self.known_scaler(m, o)]
         sp = self.scaler_profile_of(m, pg.logicalName)
         tried = m.setdefault("_scaler_profiles_read", set())
         if need and sp and sp not in tried:
@@ -909,11 +940,21 @@ class Service:
         return self.read_instant(w, m, objects)
 
     def read_profile(self, w, m, objects, params):
-        rows, errors = [], {}
+        """Rows of the model's profiles (or of params["profiles"]) from the last stored row
+        (or params from / to) to now. The first column is the row time: the clock, or for a
+        billing profile the billing date register. A billing profile's newest row, stamped
+        with about the meter's current time, is the open period: returned apart (_current).
+        _billing: billing profiles that had stored periods before (their new rows are news)."""
+        rows, errors, current, billing = [], {}, [], set()
         now = datetime.now(timezone.utc)
+        wanted = set(params.get("profiles") or [])
+        clk = m.get("_clock") or {}
+        meter_now = now + timedelta(seconds=clk.get("drift") or 0)
         for o in objects:
             # the model's instantaneous profile is read by instant jobs already
             if o["read_group"] != "profile" or o["obis"] == m.get("instant_profile"):
+                continue
+            if wanted and o["obis"] not in wanted:
                 continue
             try:
                 if params.get("from"):
@@ -921,15 +962,21 @@ class Service:
                 elif o["obis"] in m.get("_last", {}):
                     start = m["_last"][o["obis"]]
                 else:
-                    start = now - timedelta(days=self.cfg.backfill_days)
+                    start = None          # first read: depends on the profile (below)
                 end = self.parse_param_time(params["to"]) if params.get("to") else now
                 for attempt in (0, 1):
                     e = Entry(o["obis"], o["class_id"], o["name"])
                     fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)   # capture objects (cached)
                     cols = e.obj.captureObjects
-                    if not cols or cols[0][0].objectType != ObjectType.CLOCK:
-                        raise ValueError("first capture object is not a clock")
+                    if not cols or cols[0][0].objectType not in (ObjectType.CLOCK, ObjectType.REGISTER, ObjectType.DATA):
+                        raise ValueError("first capture object is not a clock or a date register")
                     self.profile_scalers(w, m, e.obj)
+                    if start is None:
+                        # billing: all stored periods (about a year); daily: --daily-backfill-days
+                        days = (400 if cols[0][0].objectType != ObjectType.CLOCK
+                                else self.cfg.daily_backfill_days if o["obis"].startswith(DAILY_PROFILE)
+                                else self.cfg.backfill_days)
+                        start = now - timedelta(days=days)
                     reply = GXReplyData()
                     w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
                                                                self.local_naive(end)), reply)
@@ -946,22 +993,34 @@ class Service:
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 units = {k: u for k, (obj, _) in zip(keys[1:], cols[1:]) if (u := unit_text(obj))}
+                is_billing = cols[0][0].objectType != ObjectType.CLOCK
+                got = []
                 for r in e.obj.buffer:
-                    ts = self.meter_time(r[0])
+                    ts = self.cell_time(r[0])
                     if ts is None:
                         continue
                     vals = {}
-                    for k, v in zip(keys[1:], r[1:]):
+                    for k, v, (obj, co) in zip(keys[1:], r[1:], cols[1:]):
+                        if isinstance(v, GXDateTime) or (co.attributeIndex == 5 and obj.objectType in REGISTERS):
+                            t = self.cell_time(v)     # maximum demand time; unset (zeros) -> null
+                            vals[k] = t.isoformat() if t else None
+                            continue
                         num, text = split_value(round_scaled(v))
                         vals[k] = num if text is None else text
-                    rows.append((ts, m["meter_id"], o["obis"], vals, units))
+                    got.append((ts, m["meter_id"], o["obis"], vals, units))
+                if is_billing and o["obis"] in m.get("_last", {}):
+                    billing.add(o["obis"])            # periods stored before: a new row is a new period
+                if is_billing:
+                    if got and got[-1][0] >= meter_now - timedelta(minutes=15) and not params.get("to"):
+                        current.append(got.pop())
+                rows.extend(got)
             except LinkError:
                 raise
             except GXDLMSException as ex:
                 errors[o["obis"]] = str(ex)
             except Exception as ex:
                 errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
-        return {"rows": len(rows), "errors": errors, "_profile": rows}
+        return {"rows": len(rows), "errors": errors, "_profile": rows, "_current": current, "_billing": billing}
 
     def store(self, conn, m, job, result):
         if "_objects" in result:
@@ -973,14 +1032,31 @@ class Service:
             if "_profile" in result:
                 new = 0
                 clk = m.get("_clock") or {"drift": None, "src": "none", "jump_after": None}
+                closed = []
                 for ts, mid, obis, vals, units in result["_profile"]:
                     ts_net, drift, src = self.network_time(ts, clk)
-                    new += cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units,
-                                                                    ts_net, drift_s, time_src)
-                                          VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
-                                       (ts, mid, obis, Jsonb(vals), Jsonb(units), ts_net, drift, src)).rowcount
+                    n = cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units,
+                                                                 ts_net, drift_s, time_src)
+                                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                    (ts, mid, obis, Jsonb(vals), Jsonb(units), ts_net, drift, src)).rowcount
+                    new += n
+                    if n and obis in result.get("_billing", ()):
+                        closed.append((obis, ts))
+                for ts, mid, obis, vals, units in result.get("_current", []):
+                    ts_net = self.network_time(ts, clk)[0]
+                    cur.execute("""INSERT INTO billing_current (meter_id, profile_obis, ts, ts_net, vals, units)
+                                   VALUES (%s, %s, %s, %s, %s, %s)
+                                   ON CONFLICT (meter_id, profile_obis) DO UPDATE SET ts = EXCLUDED.ts,
+                                     ts_net = EXCLUDED.ts_net, vals = EXCLUDED.vals, units = EXCLUDED.units,
+                                     received_at = now()""", (mid, obis, ts, ts_net, Jsonb(vals), Jsonb(units)))
+                if closed:
+                    for obis, ts in closed:
+                        self.event(conn, m["meter_id"], "billing_period", "info",
+                                   f"billing period closed {self.local_naive(ts):%Y-%m-%d %H:%M} ({obis})",
+                                   job.get("job_id"), {"profile": obis, "billing_date": ts.isoformat()})
                 result["rows_received"] = result["rows"]
                 result["rows"] = new
+                result["current"] = len(result.get("_current", []))
 
     @staticmethod
     def network_time(ts, clk):
@@ -1152,6 +1228,8 @@ def build_parser():
     p.add_argument("--workers", type=int, default=int(env("HES_WORKERS", "20")), help="worker threads")
     p.add_argument("--meter-tz", default=env("HES_METER_TZ", "Asia/Kolkata"), help="time zone of meter clocks")
     p.add_argument("--backfill-days", type=float, default=2, help="first profile read goes back this far (2)")
+    p.add_argument("--daily-backfill-days", type=float, default=45,
+                   help="first daily profile read goes back this far (45; billing: all stored periods)")
     p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
     p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
     p.add_argument("--first-frame-timeout", type=float, default=90,

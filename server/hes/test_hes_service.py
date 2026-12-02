@@ -50,6 +50,7 @@ from meter_sim import FakeMeter, FakeProfile, serve_conn  # noqa: E402
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
 BLOCK, BLOCK_SCALERS = "1.0.99.1.0.255", "1.0.94.91.4.255"      # IS 15959 block load + its scalers
+DAILY, BILLING = "1.0.99.2.0.255", "1.0.98.1.0.255"              # IS 15959 daily load, billing
 TZ = "Asia/Kolkata"
 SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 8)}
 results = []
@@ -91,6 +92,59 @@ def block_load_objects():
     return [bl, sc]
 
 
+def octets(dt):
+    """DLMS date-time octet string, as the AVON billing date register sends it."""
+    return bytes([dt.year >> 8, dt.year & 0xFF, dt.month, dt.day, 0xFF, dt.hour, dt.minute, dt.second,
+                  0xFF, 0x80, 0x00, 0x00])
+
+
+def month_start(k):
+    d = NOW_LOCAL.replace(day=1, hour=0, minute=0)
+    for _ in range(k):
+        d = (d - timedelta(days=1)).replace(day=1)
+    return d
+
+
+# closed billing periods [billing date, kWh TOD 1, MD W, MD time]; the test adds one later
+BILLING_ROWS = [[month_start(k), 1000 + 100 * (3 - k), 3600 + k, month_start(k) + timedelta(days=5, hours=19)]
+                for k in (2, 1)]
+BILL_PROFILES = []          # the billing profiles of the test meters, to add a period to
+
+
+def daily_billing_objects():
+    """Daily load (clock + kVAh) and billing (billing date register first, a register, a
+    maximum demand with its time). The billing profile also returns the open period's
+    running values, stamped with the meter's current time, when read up to now."""
+    clock = GXDLMSClock("0.0.1.0.0.255")
+    vah = GXDLMSRegister("1.0.9.8.0.255")
+    vah.scaler, vah.unit, vah.value = 1, Unit.APPARENT_ENERGY, 0
+    daily = FakeProfile(DAILY)
+    for o in (clock, vah):
+        daily.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
+    daily.capturePeriod, daily.profileEntries = 86400, 45
+    midnight = NOW_LOCAL.replace(hour=0, minute=0)
+    for k in (3, 2, 1):
+        daily.buffer.append([GXDateTime(midnight - timedelta(days=k)), 2449000 + 100 * (3 - k)])
+    daily.entriesInUse = len(daily.buffer)
+
+    bdate = GXDLMSRegister("0.0.0.1.2.255")
+    bdate.getDataType = lambda index: DataType.OCTET_STRING if index == 2 else DataType.NONE
+    tod1 = GXDLMSRegister("1.0.1.8.1.255")
+    tod1.scaler, tod1.unit, tod1.value = 1, Unit.ACTIVE_ENERGY, 0
+    md = GXDLMSExtendedRegister("1.0.1.6.0.255")
+    md.scaler, md.unit, md.value = 1, Unit.ACTIVE_POWER, 0
+    bill = FakeProfile(BILLING)
+    for o, attr in ((bdate, 2), (tod1, 2), (md, 2), (md, 5)):
+        bill.captureObjects.append((o, GXDLMSCaptureObject(attr, 0)))
+    bill.capturePeriod, bill.profileEntries = 0, 12
+    bill.buffer[:] = [[octets(d), e, w, GXDateTime(t)] for d, e, w, t in BILLING_ROWS]
+    bill.entriesInUse = len(bill.buffer)
+    meter_now = datetime.now(ZoneInfo(TZ)).replace(tzinfo=None, microsecond=0) - timedelta(seconds=90)
+    BILL_PROFILES.append(bill)
+    bill.current_row = lambda: [octets(meter_now), 1400, 3100, GXDateTime(meter_now - timedelta(hours=2))]
+    return [vah, daily, bdate, tod1, md, bill]
+
+
 def make_meter_bl():
     return make_meter(block=True)
 
@@ -124,7 +178,8 @@ def make_meter(block=False):
         scal.captureObjects.append((obj, GXDLMSCaptureObject(3, 0)))
     scal.buffer.append([[-1, 35], [1, 30]])
     scal.entriesInUse, scal.profileEntries = 1, 1
-    meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal] + (block_load_objects() if block else []))
+    meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal]
+                      + (block_load_objects() + daily_billing_objects() if block else []))
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
             it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
@@ -209,7 +264,7 @@ def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -729,6 +784,60 @@ def main():
         check("after the visit the link is released", not s1.linked and
               q(conn, """SELECT j.status FROM jobs j JOIN meters m USING (meter_id) WHERE m.serial = 'M7'
                          AND j.kind = 'instant' ORDER BY j.job_id DESC LIMIT 1""")[0][0] == "done", s1.linked)
+
+        # ---- daily and billing profiles
+        conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
+                        ('FAKE-BL', %s, 7, 'Daily load', 'profile'), ('FAKE-BL', %s, 7, 'Billing', 'profile')""",
+                     (DAILY, BILLING))
+        n_block = q(conn, "SELECT count(*) FROM load_profile WHERE profile_obis = %s", BLOCK)[0][0]
+        code, out = cli("enqueue", "M7", "instant", "--profile", DAILY)
+        check("cli enqueue --profile: profile jobs only", code != 0 and "only apply to profile" in out, out)
+        cli("enqueue", "M7", "profile", "--profile", DAILY, "--profile", BILLING)
+        service("--once").run_once()
+        p3 = pjobs()[-1]
+        rows = lambda obis: q(conn, """SELECT ts, vals, units, time_src FROM load_profile l JOIN meters m USING (meter_id)
+                                        WHERE m.serial = 'M7' AND profile_obis = %s ORDER BY ts""", obis)  # noqa: E731
+        d, b = rows(DAILY), rows(BILLING)
+        tz = ZoneInfo(TZ)
+        check("--profile: only the listed profiles read (block load untouched)",
+              p3[1] == "done" and q(conn, "SELECT count(*) FROM load_profile WHERE profile_obis = %s", BLOCK)[0][0]
+              == n_block, p3)
+        check("daily profile: first read goes back past --backfill-days (3 midnights), kVAh with unit",
+              len(d) == 3 and d[-1][1] == {"1.0.9.8.0.255": 2449200.0} and d[-1][2] == {"1.0.9.8.0.255": "VAh"}
+              and d[-1][0] == NOW_LOCAL.replace(hour=0, minute=0, tzinfo=tz) - timedelta(days=1), d)
+        check("billing: billing date register is the row time, all closed periods stored",
+              [r[0] for r in b] == [BILLING_ROWS[0][0].replace(tzinfo=tz), BILLING_ROWS[1][0].replace(tzinfo=tz)]
+              and all(r[3] == "session" for r in b), b)
+        md_t = (BILLING_ROWS[1][3]).replace(tzinfo=tz).isoformat()
+        check("billing values: energy, maximum demand and its time (ISO), units",
+              b[-1][1] == {"1.0.1.8.1.255": 1200.0,
+                           "1.0.1.6.0.255": 3601.0, "1.0.1.6.0.255:5": md_t}
+              and b[-1][2].get("1.0.1.8.1.255") == "Wh" and b[-1][2].get("1.0.1.6.0.255") == "W", b[-1])
+        cur = q(conn, """SELECT c.ts, c.ts_net, c.vals FROM billing_current c JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M7' AND c.profile_obis = %s""", BILLING)
+        check("billing: the open period's row kept apart in billing_current, network time from the clock check",
+              len(cur) == 1 and cur[0][2]["1.0.1.8.1.255"] == 1400.0 and p3[2]["current"] == 1
+              and 80 < (cur[0][1] - cur[0][0]).total_seconds() < 120, (cur, p3[2]))
+        bev = lambda: q(conn, """SELECT e.data FROM meter_events e JOIN meters m USING (meter_id)
+                                 WHERE m.serial = 'M7' AND e.kind = 'billing_period' ORDER BY e.ts""")  # noqa: E731
+        check("billing: first read of the history is no billing_period event", bev() == [], bev())
+        for bp in BILL_PROFILES:
+            bp.buffer.append([octets(month_start(0)), 1300, 3500, GXDateTime(month_start(0) + timedelta(hours=7))])
+        cli("enqueue", "M7", "profile", "--profile", BILLING)
+        service("--once").run_once()
+        p4, b2, ev = pjobs()[-1], rows(BILLING), bev()
+        check("billing: next read from the last stored period gets only the new one, and a billing_period event",
+              p4[1] == "done" and p4[2]["rows"] == 1 and len(b2) == 3 and len(ev) == 1
+              and ev[0][0]["billing_date"] == month_start(0).replace(tzinfo=tz).isoformat(), (p4, ev))
+        check("billing_current replaced, still one row",
+              q(conn, """SELECT count(*) FROM billing_current c JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M7'""")[0][0] == 1)
+        sv = service()
+        check("cell_time: octets, zeros, GXDateTime, before 2000",
+              sv.cell_time(octets(datetime(2026, 11, 1))) == datetime(2026, 11, 1, tzinfo=tz)
+              and sv.cell_time(bytes(12)) is None and sv.cell_time(b"\xff" * 12) is None
+              and sv.cell_time(GXDateTime(datetime(2026, 1, 2, 3, 4))) == datetime(2026, 1, 2, 3, 4, tzinfo=tz)
+              and sv.cell_time(GXDateTime(datetime(1999, 1, 1))) is None and sv.cell_time("x") is None)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
