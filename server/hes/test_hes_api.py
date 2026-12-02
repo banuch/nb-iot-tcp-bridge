@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 10", r.status_code == 200 and r.json() == {"ok": True, "schema": 10}, r.text)
+    check("health: no token needed, schema 11", r.status_code == 200 and r.json() == {"ok": True, "schema": 11}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -957,6 +957,65 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["A1", "B2"], "kind": "profile", "profiles": [BILL]})
     bp = [x[0] for x in q(conn, "SELECT params FROM jobs WHERE batch_id = %s", r.json()["batch_id"])]
     check("bulk read with profiles", r.status_code == 202 and bp == [{"profiles": [BILL]}] * 2, (r.text, bp))
+
+    # ---------------------------------------------------------------- meter event logs
+    VLOG, PLOG = "0.0.99.98.0.255", "0.0.99.98.2.255"
+    for ts, log, code, vals in (("2026-11-20 10:00+05:30", VLOG, 1, {"1.0.32.7.0.255": 0.0}),
+                                ("2026-11-20 12:00+05:30", VLOG, 2, {"1.0.32.7.0.255": 231.5}),
+                                ("2026-11-28 09:00+05:30", VLOG, 57, {}),          # CT open, never restored
+                                ("2026-12-01 01:40+05:30", PLOG, 101, {}),
+                                ("2026-12-01 11:50+05:30", PLOG, 102, {}),
+                                ("2026-12-02 01:00+05:30", PLOG, 101, {}),         # still out
+                                ("2026-12-02 02:00+05:30", PLOG, 999, {})):        # unknown code
+        conn.execute("""INSERT INTO meter_log (meter_id, log_obis, ts, code, ts_net, drift_s, time_src, vals)
+                        VALUES (%s, %s, %s, %s, %s::timestamptz + interval '20 s', -20, 'session', %s)""",
+                     (a1, log, ts, code, ts, json.dumps(vals)))
+    r = client.get("/meters/A1/logs", headers=H(VIEW))
+    lg = r.json()["items"]
+    check("meter logs: newest first, names from event_codes, unknown code named",
+          [x["code"] for x in lg] == [999, 101, 102, 101, 57, 2, 1] and lg[0]["name"] == "code 999"
+          and lg[4]["name"] == "R-phase CT open" and lg[4]["category"] == "current" and lg[4]["action"] == "occurred"
+          and lg[4]["severity"] == "warning" and lg[5]["vals"] == {"1.0.32.7.0.255": 231.5}, lg)
+    r = client.get("/meters/A1/logs", headers=H(VIEW), params={"category": "voltage"})
+    check("meter logs ?category", [x["code"] for x in r.json()["items"]] == [2, 1], r.text)
+    r = client.get("/meters/A1/logs", headers=H(VIEW), params={"log": PLOG, "from": "2026-12-01T12:00"})
+    check("meter logs ?log&from", [x["code"] for x in r.json()["items"]] == [999, 101], r.text)
+    paged, _n = all_pages(client, "/meters/A1/logs", VIEW, limit=2)
+    check("meter logs: paging by 2 gives every row once", len(paged) == 7, paged)
+    op = client.get("/meters/A1/logs/open", headers=H(VIEW)).json()
+    check("open conditions: CT open and the ongoing power failure, voltage restored",
+          sorted(x["code"] for x in op["open"]) == [57, 101] and op["events"] == 7
+          and next(x for x in op["open"] if x["code"] == 57)["severity"] == "warning", op)
+    ou = client.get("/meters/A1/logs/outages", headers=H(VIEW)).json()
+    check("outages: failure paired with restoration, minutes; ongoing one open",
+          ou["count"] == 2 and ou["items"][0]["ongoing"] and ou["items"][0]["end"] is None
+          and ou["items"][1]["minutes"] == 610.0 and ou["minutes"] == 610.0, ou)
+    r = client.get("/logs", headers=H(VIEW), params={"severity": "warning"})
+    check("fleet logs ?severity=warning: tamper-type codes",
+          [(x["serial"], x["code"]) for x in r.json()["items"]] == [("A1", 57), ("A1", 1)], r.text)
+    r = client.get("/logs", headers=H(VIEW), params={"format": "csv", "code": 101})
+    lines = r.text.splitlines()
+    check("fleet logs csv", lines[0].startswith("ts,ts_net,time_src,serial,log_obis,code,name") and len(lines) == 3, r.text)
+    st = client.get("/stats/logs", headers=H(VIEW), params={"from": "2026-11-01", "to": "2026-12-03"}).json()
+    cats = {x["category"]: x["events"] for x in st["by_category"]}
+    check("stats/logs: per category, per code, open conditions",
+          cats == {"voltage": 2, "current": 1, "power": 3, "unknown": 1}
+          and st["by_code"][0]["code"] == 101 and st["by_code"][0]["events"] == 2
+          and sorted((x["code"], x["meters"]) for x in st["open"]) == [(57, 1), (101, 1)], st)
+    r = client.get("/event-codes", headers=H(VIEW))
+    check("event codes list", any(x["code"] == 251 and x["name"] == "Cover open" for x in r.json()["items"]), r.text[:200])
+    check("meter logs: unknown meter 404", client.get("/meters/NOPE/logs", headers=H(VIEW)).status_code == 404)
+
+    conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
+    r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "events", "profiles": [PLOG]})
+    jp = q(conn, "SELECT kind, params FROM jobs WHERE job_id = %s", r.json()["job_id"])[0]
+    check("events read of one log", r.status_code == 202 and jp == ("events", {"profiles": [PLOG]}), (r.text, jp))
+    check("events read: from / to 400",
+          client.post("/meters/A1/jobs", headers=H(OPER),
+                      json={"kind": "events", "from": "2026-12-01T00:00"}).status_code == 400)
+    conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
+    r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["A1", "B2"], "kind": "events"})
+    check("bulk events read", r.status_code == 202 and len(r.json()["queued"]) == 2, r.text)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

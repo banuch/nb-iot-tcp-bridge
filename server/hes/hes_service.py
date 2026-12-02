@@ -30,6 +30,10 @@ its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the regist
 (instant_profile_failed event). Profile column lists and register scalers are
 cached per meter in the database (meter_profile_columns, meter_scalers) and read
 again after --layout-max-age-days, after an objects job or hes_cli.py forget-layout.
+Event logs: an 'events' job (default schedule events-6h) reads the model's IS 15959
+event logs (0.0.99.98.x, read group 'events') whole into meter_log, skipping rows
+already stored; a new event whose code has an alarm severity (event_codes) raises a
+meter_alarm event, except on the first read of a log (its history).
 Objects: an 'objects' job (hes_cli.py enqueue SERIAL objects) reads the association
 object list into meter_objects (all classes); objects that differ from the meter's
 model raise a model_mismatch event. hes_cli.py learn-model builds a model from it.
@@ -84,19 +88,22 @@ from hes_cli import SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
-JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "objects": 3}
+JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "objects": 4}
 # IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
 # scaler_profile). Block load verified on the AVON meter; the others are the standard's.
 DAILY_PROFILE = "1.0.99.2."                                  # IS 15959 daily load profile
 SCALER_PROFILES = {"1.0.99.1.0.255": "1.0.94.91.4.255",      # block load
                    "1.0.99.2.0.255": "1.0.94.91.5.255",      # daily load
-                   "1.0.98.1.0.255": "1.0.94.91.6.255"}      # billing
+                   "1.0.98.1.0.255": "1.0.94.91.6.255",      # billing
+                   **{f"0.0.99.98.{i}.255": "1.0.94.91.7.255" for i in range(7)}}   # event logs
+EVENT_CODE = "0.0.96.11."                                    # event code column of an event log
+ALARM_MAX = 20            # more new alarm events in one read: one summary event instead
 
 
 # ---------------- value helpers ----------------------------------------------
@@ -588,6 +595,8 @@ class Service:
                     result = self.read_profile(w, m, objects, job["params"] or {})
                 elif job["kind"] == "clock":
                     result = {}
+                elif job["kind"] == "events":
+                    result = self.read_events(w, m, objects, job["params"] or {})
                 elif job["kind"] == "objects":
                     result = self.read_objects(w)
                 else:
@@ -629,6 +638,9 @@ class Service:
                     + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         if kind == "objects":
             return f"objects {r['objects']} ({r['readable']} readable)"
+        if kind == "events":
+            return (f"events {r['events']} new" + (f", {r['alarms']} alarm(s)" if r.get("alarms") else "")
+                    + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         d = r.get("drift_s")
         return "clock " + (f"{d:+.0f} s" if d is not None else "?")
 
@@ -1022,9 +1034,128 @@ class Service:
                 errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
         return {"rows": len(rows), "errors": errors, "_profile": rows, "_current": current, "_billing": billing}
 
+    def read_events(self, w, m, objects, params):
+        """The model's event logs (or params["profiles"]), each read whole: the AVON meter
+        ignores the dates of a range read, and a log holds at most a few hundred entries.
+        Column 0 is the event time, the 0.0.96.11.x column the event code, the others the
+        values the meter captured with the event (scaled with the event scaler profile)."""
+        rows, errors, logs, detail = [], {}, [], {}
+        wanted = set(params.get("profiles") or [])
+        for o in objects:
+            if o["read_group"] != "events" or (wanted and o["obis"] not in wanted):
+                continue
+            try:
+                for attempt in (0, 1):
+                    e = Entry(o["obis"], o["class_id"], o["name"])
+                    fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)
+                    cols = e.obj.captureObjects
+                    if not cols or cols[0][0].objectType != ObjectType.CLOCK:
+                        raise ValueError("first capture object is not the clock")
+                    self.profile_scalers(w, m, e.obj)
+                    try:
+                        w.read_attribute(e.obj, 2)
+                        ok = all(len(r) == len(cols) for r in e.obj.buffer)
+                    except (LinkError, GXDLMSException):
+                        raise
+                    except Exception:
+                        if fresh:
+                            raise
+                        ok = False              # parsed with stale cached columns: read them again
+                    if ok or fresh:
+                        break
+                    log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
+                keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+                        for obj, co in cols]
+                ci = next((i for i, (obj, _) in enumerate(cols) if obj.logicalName.startswith(EVENT_CODE)), 1)
+                if ci >= len(cols):
+                    raise ValueError("no event code column")
+                units = {k: u for i, (k, (obj, _)) in enumerate(zip(keys, cols))
+                         if i not in (0, ci) and (u := unit_text(obj))}
+                for r in e.obj.buffer:
+                    ts, code = self.cell_time(r[0]), r[ci]
+                    if ts is None or isinstance(code, bool) or not isinstance(code, int):
+                        continue
+                    vals = {}
+                    for i, (k, v) in enumerate(zip(keys, r)):
+                        if i in (0, ci):
+                            continue
+                        num, text = split_value(round_scaled(v))
+                        vals[k] = num if text is None else text
+                    rows.append((ts, o["obis"], int(code), vals, units))
+                logs.append(o["obis"])
+                # the meter's own entry count (attribute 7), next to the rows it sent: the AVON
+                # meter's count does not always match, kept in the job result to compare
+                try:
+                    in_use = w.read_attribute(e.obj, 7)
+                except GXDLMSException:
+                    in_use = None
+                detail[o["obis"]] = {"rows": len(e.obj.buffer), "entries_in_use": in_use}
+            except LinkError:
+                raise
+            except GXDLMSException as ex:
+                errors[o["obis"]] = str(ex)
+            except Exception as ex:
+                errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
+        return {"events": len(rows), "logs": detail, "errors": errors, "_log": rows, "_logs": logs}
+
+    def store_events(self, conn, m, job, result):
+        """New event log rows into meter_log; meter_alarm events for the new rows of logs
+        that had rows stored before (a first read is history, not news)."""
+        mid, rows = m["meter_id"], result["_log"]
+        clk = m.get("_clock") or {"drift": None, "src": "none", "jump_after": None}
+        new = []
+        if rows:
+            known = {r["log_obis"] for r in conn.execute(
+                """SELECT o AS log_obis FROM unnest(%s::text[]) o
+                   WHERE EXISTS (SELECT 1 FROM meter_log WHERE meter_id = %s AND log_obis = o)""",
+                (result["_logs"], mid))}
+            have = {(r["log_obis"], r["ts"], r["code"]) for r in conn.execute(
+                """SELECT log_obis, ts, code FROM meter_log
+                   WHERE meter_id = %s AND log_obis = ANY(%s) AND ts >= %s""",
+                (mid, result["_logs"], min(r[0] for r in rows)))}
+            seen = set()
+            for ts, obis, code, vals, units in rows:
+                if (obis, ts, code) in have or (obis, ts, code) in seen:
+                    continue
+                seen.add((obis, ts, code))
+                new.append((ts, obis, code, vals, units))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """INSERT INTO meter_log (meter_id, log_obis, ts, code, ts_net, drift_s, time_src, vals, units)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                    [(mid, obis, ts, code, *self.network_time(ts, clk), Jsonb(vals), Jsonb(units))
+                     for ts, obis, code, vals, units in new])
+            codes = {r["code"]: r for r in conn.execute(
+                "SELECT code, name, action, alarm FROM event_codes WHERE alarm IS NOT NULL")}
+            alarms = sorted((r for r in new if r[1] in known and r[2] in codes), key=lambda r: r[0])
+            rank = {"info": 0, "warning": 1, "error": 2}
+            if len(alarms) > ALARM_MAX:
+                counts = {}
+                for r in alarms:
+                    c = codes[r[2]]
+                    label = c["name"] + (f" {c['action']}" if c["action"] else "")
+                    counts[label] = counts.get(label, 0) + 1
+                worst = max((codes[r[2]]["alarm"] for r in alarms), key=rank.get)
+                self.event(conn, mid, "meter_alarm", worst,
+                           f"{len(alarms)} new meter events: " + ", ".join(f"{n} x {k}" for k, n in counts.items()),
+                           job.get("job_id"), {"events": len(alarms), "counts": counts})
+            else:
+                for ts, obis, code, vals, _units in alarms:
+                    c = codes[code]
+                    self.event(conn, mid, "meter_alarm", c["alarm"],
+                               c["name"] + (f" {c['action']}" if c["action"] else "")
+                               + f" at {self.local_naive(ts):%Y-%m-%d %H:%M:%S} (meter time)",
+                               job.get("job_id"), {"log": obis, "code": code, "ts": ts.isoformat(),
+                                                   "ts_net": self.network_time(ts, clk)[0].isoformat()})
+            result["alarms"] = len(alarms)
+        result["events_received"] = result["events"]
+        result["events"] = len(new)
+
     def store(self, conn, m, job, result):
         if "_objects" in result:
             self.store_objects(conn, m, job, result)
+        if "_log" in result:
+            self.store_events(conn, m, job, result)
         with conn.cursor() as cur:
             if result.get("_readings"):
                 cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)

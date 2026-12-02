@@ -387,4 +387,118 @@ CREATE TABLE IF NOT EXISTS billing_current (
   PRIMARY KEY (meter_id, profile_obis)
 );
 
-INSERT INTO schema_meta VALUES ('version', '10') ON CONFLICT (key) DO UPDATE SET value = '10';
+-- ---- v11: the meter's own event logs ----------------------------------------------
+-- IS 15959 event logs (0.0.99.98.0..6.255: voltage, current, power, transaction, other,
+-- non-roll-over, control) are read whole by 'events' jobs (the AVON meter ignores the
+-- dates of a range read) into meter_log; rows already stored are skipped. meter_events
+-- keeps the HES's own events; a new tamper / supply event raises a meter_alarm there.
+ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+  CHECK (kind IN ('instant', 'profile', 'clock', 'objects', 'events'));
+ALTER TABLE schedules DROP CONSTRAINT IF EXISTS schedules_kind_check;
+ALTER TABLE schedules ADD CONSTRAINT schedules_kind_check
+  CHECK (kind IN ('instant', 'profile', 'clock', 'events'));
+ALTER TABLE model_objects DROP CONSTRAINT IF EXISTS model_objects_read_group_check;
+ALTER TABLE model_objects ADD CONSTRAINT model_objects_read_group_check
+  CHECK (read_group IN ('instant', 'profile', 'clock', 'events'));
+UPDATE model_objects SET read_group = 'events'
+  WHERE class_id = 7 AND obis LIKE '0.0.99.98.%' AND read_group = 'profile';
+
+CREATE TABLE IF NOT EXISTS meter_log (
+  meter_id    bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  log_obis    text NOT NULL,                  -- 0.0.99.98.x.255
+  ts          timestamptz NOT NULL,           -- meter time of the event
+  code        integer NOT NULL,               -- event code (event_codes)
+  ts_net      timestamptz NOT NULL,           -- network time (see load_profile)
+  drift_s     real,
+  time_src    text NOT NULL DEFAULT 'none',
+  vals        jsonb NOT NULL DEFAULT '{}',    -- values the meter captured with the event
+  units       jsonb NOT NULL DEFAULT '{}',
+  received_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (meter_id, log_obis, ts, code)
+);
+CREATE INDEX IF NOT EXISTS meter_log_meter_ts ON meter_log (meter_id, ts DESC);
+CREATE INDEX IF NOT EXISTS meter_log_ts ON meter_log (ts DESC);
+CREATE INDEX IF NOT EXISTS meter_log_code ON meter_log (code, ts DESC);
+
+-- Event code names (IS 15959; a code missing here shows as "code N"). action: what the
+-- code marks of a condition (occurred / restored; pair = the other code) or NULL for a
+-- one-off. alarm: a newly read event with this code raises a meter_alarm event of this
+-- severity (NULL: none). init-db only adds missing codes: edited rows are kept.
+CREATE TABLE IF NOT EXISTS event_codes (
+  code     integer PRIMARY KEY,
+  category text NOT NULL CHECK (category IN ('voltage', 'current', 'power', 'transaction', 'other',
+                                             'non_rollover', 'control')),
+  name     text NOT NULL,
+  action   text CHECK (action IN ('occurred', 'restored')),
+  pair     integer,
+  alarm    text CHECK (alarm IN ('info', 'warning', 'error'))
+);
+INSERT INTO event_codes (code, category, name, action, pair, alarm) VALUES
+  (1, 'voltage', 'R-phase voltage missing', 'occurred', 2, 'warning'),
+  (2, 'voltage', 'R-phase voltage missing', 'restored', 1, 'info'),
+  (3, 'voltage', 'Y-phase voltage missing', 'occurred', 4, 'warning'),
+  (4, 'voltage', 'Y-phase voltage missing', 'restored', 3, 'info'),
+  (5, 'voltage', 'B-phase voltage missing', 'occurred', 6, 'warning'),
+  (6, 'voltage', 'B-phase voltage missing', 'restored', 5, 'info'),
+  (7, 'voltage', 'Over voltage', 'occurred', 8, 'info'),
+  (8, 'voltage', 'Over voltage', 'restored', 7, NULL),
+  (9, 'voltage', 'Low voltage', 'occurred', 10, 'info'),
+  (10, 'voltage', 'Low voltage', 'restored', 9, NULL),
+  (11, 'voltage', 'Voltage unbalance', 'occurred', 12, 'info'),
+  (12, 'voltage', 'Voltage unbalance', 'restored', 11, NULL),
+  (51, 'current', 'R-phase current reversed', 'occurred', 52, 'warning'),
+  (52, 'current', 'R-phase current reversed', 'restored', 51, 'info'),
+  (53, 'current', 'Y-phase current reversed', 'occurred', 54, 'warning'),
+  (54, 'current', 'Y-phase current reversed', 'restored', 53, 'info'),
+  (55, 'current', 'B-phase current reversed', 'occurred', 56, 'warning'),
+  (56, 'current', 'B-phase current reversed', 'restored', 55, 'info'),
+  (57, 'current', 'R-phase CT open', 'occurred', 58, 'warning'),
+  (58, 'current', 'R-phase CT open', 'restored', 57, 'info'),
+  (59, 'current', 'Y-phase CT open', 'occurred', 60, 'warning'),
+  (60, 'current', 'Y-phase CT open', 'restored', 59, 'info'),
+  (61, 'current', 'B-phase CT open', 'occurred', 62, 'warning'),
+  (62, 'current', 'B-phase CT open', 'restored', 61, 'info'),
+  (63, 'current', 'Current unbalance', 'occurred', 64, 'info'),
+  (64, 'current', 'Current unbalance', 'restored', 63, NULL),
+  (65, 'current', 'CT bypass', 'occurred', 66, 'warning'),
+  (66, 'current', 'CT bypass', 'restored', 65, 'info'),
+  (67, 'current', 'Over current', 'occurred', 68, 'info'),
+  (68, 'current', 'Over current', 'restored', 67, NULL),
+  (101, 'power', 'Power failure', 'occurred', 102, 'info'),
+  (102, 'power', 'Power failure', 'restored', 101, 'info'),
+  (151, 'transaction', 'Clock set', NULL, NULL, 'info'),
+  (152, 'transaction', 'Demand integration period changed', NULL, NULL, 'info'),
+  (153, 'transaction', 'Profile capture period changed', NULL, NULL, 'info'),
+  (154, 'transaction', 'Billing date changed', NULL, NULL, 'info'),
+  (155, 'transaction', 'Activity calendar (TOD zones) changed', NULL, NULL, 'info'),
+  (157, 'transaction', 'New firmware activated', NULL, NULL, 'info'),
+  (158, 'transaction', 'Load limit set', NULL, NULL, 'info'),
+  (159, 'transaction', 'Load limit enabled', NULL, NULL, 'info'),
+  (160, 'transaction', 'Load limit disabled', NULL, NULL, 'info'),
+  (161, 'transaction', 'LLS secret changed', NULL, NULL, 'info'),
+  (162, 'transaction', 'HLS key changed', NULL, NULL, 'info'),
+  (166, 'transaction', 'MD reset', NULL, NULL, NULL),
+  (201, 'other', 'Magnet', 'occurred', 202, 'warning'),
+  (202, 'other', 'Magnet', 'restored', 201, 'info'),
+  (203, 'other', 'Neutral disturbance', 'occurred', 204, 'warning'),
+  (204, 'other', 'Neutral disturbance', 'restored', 203, 'info'),
+  (205, 'other', 'Very low power factor', 'occurred', 206, 'info'),
+  (206, 'other', 'Very low power factor', 'restored', 205, NULL),
+  (251, 'non_rollover', 'Cover open', NULL, NULL, 'error'),
+  (301, 'control', 'Load disconnected', NULL, NULL, 'info'),
+  (302, 'control', 'Load connected', NULL, NULL, 'info')
+ON CONFLICT (code) DO NOTHING;
+
+-- The event logs are read every 6 hours (seeded once, like the v4 schedules).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'events_schedule_seeded') THEN
+    INSERT INTO schedules (name, kind, every, at, spread) VALUES
+      ('events-6h', 'events', interval '6 hours', NULL, interval '0')
+    ON CONFLICT (name) DO NOTHING;
+    INSERT INTO schema_meta VALUES ('events_schedule_seeded', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '11') ON CONFLICT (key) DO UPDATE SET value = '11';

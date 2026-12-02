@@ -437,3 +437,4 @@ button.sev.on { border-color: var(--accent); }
 }
 .warn-text { color: var(--warn); font-weight: 600; }
 svg.viz .m-accent { fill: var(--accent); } .sw.m-accent { background: var(--accent); }
+input.narrow { width: 7em; }
