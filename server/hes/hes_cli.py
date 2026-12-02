@@ -43,6 +43,8 @@ Commands:
   add-group NAME [--description T]           meter group (schedule target)
   group-add NAME SERIAL...                   add meters to a group
   group-remove NAME SERIAL...                remove meters from a group
+  delete-group NAME                          only when no schedule targets it; the
+                                             meters stay, only the membership goes
   add-schedule NAME --kind instant|profile|clock --every 4h [--at 00:30] [--spread 3h]
                [--group G | --meter SERIAL] [--priority N] [--disable]
                                              without --at: due `every` after the meter's
@@ -529,6 +531,23 @@ def group_members(conn, name, serials, add):
                               (gid, mid)).rowcount
     total = conn.execute("SELECT count(*) FROM meter_group_members WHERE group_id = %s", (gid,)).fetchone()[0]
     return n, total
+
+
+def delete_group(conn, name):
+    """Delete a group no schedule targets. Returns the number of members it had."""
+    gid = group_id_of(conn, name)
+    used = [r[0] for r in conn.execute("SELECT name FROM schedules WHERE group_id = %s ORDER BY name", (gid,))]
+    if used:
+        raise Conflict(f"group {name} is the target of schedule(s) {', '.join(used)}: "
+                       "change or delete them first")
+    n = conn.execute("SELECT count(*) FROM meter_group_members WHERE group_id = %s", (gid,)).fetchone()[0]
+    conn.execute("DELETE FROM meter_groups WHERE group_id = %s", (gid,))
+    return n
+
+
+def cmd_delete_group(conn, a):
+    n = delete_group(conn, a.name)
+    print(f"group {a.name} deleted ({n} meter(s) were in it; the meters stay)")
 
 
 def cmd_add_group(conn, a):
@@ -1065,7 +1084,7 @@ def cmd_audit(conn, a):
 # change and its audit row are committed together. Value: the argument naming the target.
 AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model": "name", "add-meter": "serial",
            "set-meter": "serial", "enqueue": "serial", "add-group": "name", "group-add": "name",
-           "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name",
+           "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name", "delete-group": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
            "revoke-token": "name", "learn-model": "name", "set-object": "model",
            "set-model": "name", "forget-layout": "serial"}
@@ -1194,6 +1213,9 @@ def build_parser():
         if name == "set-schedule":
             g.add_argument("--enable", dest="enabled", action="store_const", const=True)
         g.add_argument("--disable", dest="enabled", action="store_const", const=False)
+
+    s = sub.add_parser("delete-group"); s.set_defaults(fn=cmd_delete_group)
+    s.add_argument("name")
 
     s = sub.add_parser("delete-schedule"); s.set_defaults(fn=cmd_delete_schedule)
     s.add_argument("name")

@@ -350,9 +350,9 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("add-meter audited: actor, target, password as ***",
           au[0] == "ops" and au[3] == "C3" and au[4] is True and au[5]["password"] == "***", au)
     r = call("POST", "/meters", OPER, {"serial": "C3", "model": "M"})
-    check("duplicate serial: 409", r.status_code == 409 and "already exists" in r.json()["detail"], r.text)
+    check("duplicate serial: 409, plain message", r.status_code == 409 and r.json()["detail"] == "meter C3 exists", r.text)
     r = call("POST", "/meters", OPER, {"serial": "D4", "model": "NOPE"})
-    check("unknown model: 400 naming it", r.status_code == 400 and "NOPE" in r.json()["detail"], r.text)
+    check("unknown model: 400 naming it", r.status_code == 400 and r.json()["detail"] == "no model NOPE", r.text)
     check("bad auth: 400", call("POST", "/meters", OPER, {"serial": "D4", "model": "M", "auth": "hls"}).status_code == 400)
     check("bad serial: 400", call("POST", "/meters", OPER, {"serial": "bad serial", "model": "M"}).status_code == 400)
     check("refused adds are audited", [x[4] for x in audit_rows(conn, "add-meter")].count(False) == 5)
@@ -499,10 +499,42 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     dump = json.dumps([list(map(str, x)) for x in q(conn, "SELECT * FROM audit_log")])
     check("no meter password or board secret in the audit log",
           not any(x in dump for x in ("pw-c3-secret", "my-own-secret-3", "rotated-secret-3", gen)))
+    # ---------------------------------------------------------------- /me, group delete, the web page
+    r = client.get("/me", headers=H(VIEW))
+    check("/me: token name and role", r.status_code == 200 and r.json() == {"name": "grafana", "role": "viewer"}, r.text)
+    check("/me without a token: 401", client.get("/me").status_code == 401)
+    call("POST", "/schedules", OPER, {"name": "east-s", "kind": "clock", "every": "1d", "group": "east"})
+    r = call("DELETE", "/groups/east", OPER)
+    check("delete group targeted by a schedule: 409 naming it", r.status_code == 409 and "east-s" in r.text, r.text)
+    check("viewer cannot delete a group: 403", call("DELETE", "/groups/east", VIEW).status_code == 403)
+    call("DELETE", "/schedules/east-s", OPER)
+    r = call("DELETE", "/groups/east", OPER)
+    check("delete group: membership gone, meter A1 stays",
+          r.status_code == 200 and r.json() == {"name": "east", "deleted": True, "members": 1}
+          and client.get("/meters/A1", headers=H(VIEW)).status_code == 200
+          and q(conn, "SELECT count(*) FROM meter_groups WHERE name = 'east'")[0][0] == 0, r.text)
+    check("delete unknown group: 404", call("DELETE", "/groups/east", OPER).status_code == 404)
+    r = client.get("/", follow_redirects=False)
+    check("/ redirects to the page", r.status_code in (302, 307) and r.headers["location"] == "/ui/", r.headers)
+    r = client.get("/ui/")
+    csp = r.headers.get("content-security-policy", "")
+    check("page served without a token, with a strict CSP",
+          r.status_code == 200 and r.headers["content-type"].startswith("text/html") and 'src="app.js"' in r.text
+          and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+          and r.headers.get("x-frame-options") == "DENY", (r.status_code, r.headers))
+    r = client.get("/ui/app.js")
+    check("page script served with the CSP", r.status_code == 200 and "javascript" in r.headers["content-type"]
+          and "content-security-policy" in r.headers, r.headers)
+    check("API answers and /docs carry no page CSP",
+          "content-security-policy" not in client.get("/meters", headers=H(VIEW)).headers
+          and "content-security-policy" not in client.get("/docs").headers)
+    check("no inline script or style in the page (CSP would block it)",
+          "<script>" not in r.text and "style=" not in client.get("/ui/").text
+          and "<style" not in client.get("/ui/").text)
     acts = {a: (oks.count(True), oks.count(False)) for a in ("set-meter", "group-add", "add-schedule", "set-device")
             for oks in [[x[4] for x in audit_rows(conn, a)]]}
     check("changes and refusals audited per action",
-          acts == {"set-meter": (5, 3), "group-add": (2, 2), "add-schedule": (1, 7), "set-device": (2, 1)}, acts)
+          acts == {"set-meter": (5, 3), "group-add": (2, 2), "add-schedule": (2, 7), "set-device": (2, 1)}, acts)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

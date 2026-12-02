@@ -35,7 +35,8 @@ as the meter reports them (Wh, W, V ...), scaled.
 
 Operator and admin actions are written to the audit log, also when refused (wrong
 role, bad input, unknown meter, a read already running); secrets and passwords as ***.
-Interactive docs: /docs.
+Interactive docs: /docs. The configuration web page (hes/ui/) is served at /ui/;
+GET /me tells a token its name and role.
 Listens on 127.0.0.1 only by default: put a TLS proxy in front before opening it up.
 """
 import argparse
@@ -45,6 +46,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -56,7 +58,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import errors as pg_errors
 from psycopg_pool import ConnectionPool
@@ -68,10 +71,29 @@ import hes_cli  # noqa: E402
 
 API_SCHEMA_VERSION = 8
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
+UI_DIR = os.path.join(HERE, "ui")
+# the page: own scripts and styles only, no inline code, no framing
+UI_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                               "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
 READ_KINDS = ("instant", "profile", "clock", "objects")
 
 SECRET_FIELDS = {"password", "secret"}
+# database constraint -> plain answer ({} = the value from the constraint's detail)
+CONSTRAINT_MESSAGES = {
+    "meters_serial_key": "meter {} exists",
+    "meters_device_id_key": "board {} is already used by another meter",
+    "meters_device_id_fkey": "no board {}",
+    "meters_model_fkey": "no model {}",
+    "devices_pkey": "board {} exists",
+    "devices_local_port_key": "legacy port {} is used by another board",
+}
 
 bearer = HTTPBearer(auto_error=False)
 log = logging.getLogger("hes_api")
@@ -264,6 +286,25 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
     Cursor = Query(None, description="`next` from the previous page")
 
     # ------------------------------------------------------------ public
+    @app.middleware("http")
+    async def ui_headers(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/ui" or request.url.path.startswith("/ui/"):
+            response.headers.update(UI_HEADERS)
+        return response
+
+    if os.path.isdir(UI_DIR):
+        app.mount("/ui", StaticFiles(directory=UI_DIR, html=True), name="ui")
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse("/ui/")
+
+    @app.get("/me")
+    def me(p: Principal = Depends(viewer)):
+        """The token's name and role (the web page signs in with it)."""
+        return {"name": p.name, "role": p.role}
+
     @app.get("/health")
     def health():
         with pool.connection() as conn:
@@ -589,9 +630,13 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
             status = 404 if isinstance(e, hes_cli.NotFound) else 409 if isinstance(e, hes_cli.Conflict) else 400
             refuse(p, action, target, details, status, str(e))
         except pg_errors.IntegrityError as e:
-            msg = e.diag.message_primary or str(e).strip()
-            if e.diag.message_detail:
-                msg += f" ({e.diag.message_detail})"
+            m = re.search(r"\)=\((.*)\)", e.diag.message_detail or "")
+            if e.diag.constraint_name in CONSTRAINT_MESSAGES and m:
+                msg = CONSTRAINT_MESSAGES[e.diag.constraint_name].format(m.group(1))
+            else:
+                msg = e.diag.message_primary or str(e).strip()
+                if e.diag.message_detail:
+                    msg += f" ({e.diag.message_detail})"
             refuse(p, action, target, details, 409 if isinstance(e, pg_errors.UniqueViolation) else 400, msg)
 
     def write_devices_file():
@@ -687,6 +732,12 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
     def group_remove(name: str, body: Serials, p: Principal = Depends(require("operator", "group-remove"))):
         """Remove meters from the group (body: {"serials": [...]})."""
         return members(name, body, p, False)
+
+    @app.delete("/groups/{name}")
+    def delete_group(name: str, p: Principal = Depends(require("operator", "delete-group"))):
+        """Only when no schedule targets it (else 409). The meters stay; only the membership goes."""
+        n = change(p, "delete-group", name, {}, lambda c: hes_cli.delete_group(c, name))
+        return {"name": name, "deleted": True, "members": n}
 
     # schedules (operator) ---------------------------------------------
     class ScheduleFields(BaseModel):
