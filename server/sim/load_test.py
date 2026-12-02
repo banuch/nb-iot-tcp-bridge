@@ -215,6 +215,17 @@ def counts(c):
     return {t: c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("readings", "load_profile", "clock_checks")}
 
 
+SEEN_ONLINE = set()          # boards that have been online at some point of the run
+
+
+def online_devices(a):
+    try:
+        data = json.load(urllib.request.urlopen(f"http://127.0.0.1:{a.port + 2}/devices", timeout=5))
+        return [d["deviceId"] for d in data if d["online"]]
+    except OSError:
+        return []
+
+
 def run_cycle(a, c, n, procs):
     kinds = [k.strip() for k in a.kinds.split(",") if k.strip()]
     svc, broker = Proc(procs["service"].pid), Proc(procs["broker"].pid)
@@ -231,19 +242,23 @@ def run_cycle(a, c, n, procs):
     print(f"cycle {n}: {total} jobs queued ({', '.join(kinds)} x {a.meters} meters)")
     running, last_print, rss = [], 0.0, []
     while True:
-        row = c.execute("""SELECT count(*) FILTER (WHERE status = 'queued'),
-                                  count(DISTINCT meter_id) FILTER (WHERE status = 'running'),
-                                  count(*) FILTER (WHERE status = 'done'),
-                                  count(*) FILTER (WHERE status = 'failed')
-                           FROM jobs WHERE job_id >= %s""", (first_job,)).fetchone()
-        queued, run, done, failed = row
+        SEEN_ONLINE.update(online_devices(a))     # a board that dropped its link counts as online
+        online = sorted(SEEN_ONLINE)
+        row = c.execute("""SELECT count(*) FILTER (WHERE j.status = 'queued' AND m.device_id = ANY(%s)),
+                                  count(*) FILTER (WHERE j.status = 'queued'),
+                                  count(DISTINCT j.meter_id) FILTER (WHERE j.status = 'running'),
+                                  count(*) FILTER (WHERE j.status = 'done'),
+                                  count(*) FILTER (WHERE j.status = 'failed')
+                           FROM jobs j JOIN meters m USING (meter_id) WHERE j.job_id >= %s""",
+                        (online, first_job)).fetchone()
+        queued, queued_all, run, done, failed = row
         running.append(run)
         rss.append(svc.rss_mb())
         el = time.monotonic() - t0
         if el - last_print >= 30:
-            print(f"  {el:6.0f} s  queued {queued}  running visits {run}  done {done}  failed {failed}")
+            print(f"  {el:6.0f} s  queued {queued_all}  running visits {run}  done {done}  failed {failed}")
             last_print = el
-        if queued + run == 0 and el > 1:
+        if queued + run == 0 and el > 1:          # what is left belongs to meters never online
             break
         if el > a.cycle_timeout:
             print(f"  cycle timeout after {el:.0f} s")
@@ -281,11 +296,13 @@ def run_cycle(a, c, n, procs):
     errors = dict(c.execute("""SELECT left(coalesce(error, '?'), 80), count(*) FROM jobs
                                WHERE job_id >= %s AND (status = 'failed' OR attempts > 0) GROUP BY 1 ORDER BY 2 DESC
                                LIMIT 8""", (first_job,)).fetchall())
+    offline_left = queued_all - queued        # jobs of meters that were never online
     nvis = len(visits) or 1
     busy = statistics.mean(running) if running else 0
     res = {
         "cycle": n, "jobs": total, "done": len(done_jobs), "failed": sum(1 for j in jobs if j[2] == "failed"),
-        "not_finished": sum(1 for j in jobs if j[2] in ("queued", "running")),
+        "not_finished": sum(1 for j in jobs if j[2] in ("queued", "running")) - offline_left,
+        "offline_left": offline_left,
         "retried": sum(1 for j in jobs if j[3] > 0), "meters_done": meters_done, "visits_ok": len(visits),
         "cycle_s": r1(cycle_s), "meters_per_min": r1(meters_done / cycle_s * 60 if cycle_s else None),
         "job_s": per_kind,
@@ -343,6 +360,7 @@ def md_report(a, meta, cycles, ext):
     hdr = ["", *[f"cycle {c['cycle']}" for c in cycles]]
     rows = [
         ("jobs done / failed / unfinished", lambda c: f"{c['done']} / {c['failed']} / {c['not_finished']}"),
+        ("jobs waiting on offline meters", lambda c: c["offline_left"]),
         ("jobs retried", lambda c: c["retried"]),
         ("cycle time", lambda c: f"{c['cycle_s']} s"),
         ("meters per minute", lambda c: c["meters_per_min"]),
@@ -412,6 +430,7 @@ def main(argv=None):
     meta = {"started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "host": os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "?"),
             "args": {k: v for k, v in vars(a).items() if k != "db"}}
+    SEEN_ONLINE.clear()
     devices, _ = setup(a, tmp)
     procs, logs, online = start(a, tmp, devices)
     meta["online"] = online

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test of the meter simulator + load test: 3 simulated meters with a 0.3 s round trip
 go through the real broker and hes_service.py; then a run where half the visits lose
-the link, which must still end with every job done.
+the link and one board stays offline: the online meters' jobs must all end done.
 
   HES_TEST_DB=postgresql://postgres:PASSWORD@127.0.0.1:55432/hes_test python sim/test_sim.py
 
@@ -96,12 +96,13 @@ def main():
           open(os.path.join(tmp, "a.md"), encoding="utf-8").read())
 
     # ---- link drops on half the visits: retries still finish everything
-    code, rep, out = run(os.path.join(tmp, "b"), "--meters", "3", "--rtt", "0.1", "--jitter", "0", "--workers", "3",
-                         "--cycles", "1", "--kinds", "instant", "--drop-rate", "0.5", "--seed", "7",
-                         "--", "--retry-base", "1", "--frame-timeout", "3")
+    code, rep, out = run(os.path.join(tmp, "b"), "--meters", "4", "--rtt", "0.1", "--jitter", "0", "--workers", "3",
+                         "--cycles", "1", "--kinds", "instant", "--drop-rate", "0.5", "--offline", "0.25",
+                         "--seed", "7", "--", "--retry-base", "1", "--frame-timeout", "3")
     c = rep["cycles"][0] if rep["cycles"] else {}
-    check("drops: every job done after retries", code == 0 and c.get("done") == 3 and c.get("failed") == 0,
-          (c.get("done"), c.get("failed"), c.get("errors")))
+    check("drops: every job of the 3 online meters done after retries",
+          code == 0 and c.get("done") == 3 and c.get("failed") == 0, (c.get("done"), c.get("failed"), c.get("errors")))
+    check("offline meter: its job left waiting, cycle still ends", c.get("offline_left") == 1, c.get("offline_left"))
     check("drops: some jobs needed a retry", c.get("retried", 0) >= 1, c.get("errors"))
 
     print(f"\nALL {len(results)} PASSED" if all(results) else f"\n{results.count(False)} of {len(results)} FAILED")
