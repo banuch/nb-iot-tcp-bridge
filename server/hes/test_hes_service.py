@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,8 +39,9 @@ if not DB:
 
 import psycopg  # noqa: E402
 from gurux_dlms import GXDateTime  # noqa: E402
-from gurux_dlms.enums import Unit  # noqa: E402
-from gurux_dlms.objects import GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXDLMSRegister  # noqa: E402
+from gurux_dlms.enums import DataType, Unit  # noqa: E402
+from gurux_dlms.objects import (GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXDLMSExtendedRegister,  # noqa: E402
+                                GXDLMSRegister)
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
@@ -48,8 +49,9 @@ from meter_sim import FakeMeter, FakeProfile, serve_conn  # noqa: E402
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
+BLOCK, BLOCK_SCALERS = "1.0.99.1.0.255", "1.0.94.91.4.255"      # IS 15959 block load + its scalers
 TZ = "Asia/Kolkata"
-SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 7)}
+SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 8)}
 results = []
 
 
@@ -65,7 +67,35 @@ NOW_LOCAL = datetime.now(ZoneInfo(TZ)).replace(tzinfo=None, second=0, microsecon
 P0 = NOW_LOCAL.replace(minute=NOW_LOCAL.minute // 15 * 15) - timedelta(minutes=45)
 
 
-def make_meter():
+def block_load_objects():
+    """Block load like the AVON meter's: its channels are not in the object list (their
+    scalers cannot be read one by one); the block load scaler profile has them, except
+    the current channel here."""
+    clock = GXDLMSClock("0.0.1.0.0.255")
+    v, i, pf = (GXDLMSRegister("1.0.32.27.0.255"), GXDLMSRegister("1.0.31.27.0.255"),
+                GXDLMSExtendedRegister("1.0.13.27.0.255"))
+    bl = FakeProfile(BLOCK)
+    for o in (clock, v, i, pf):
+        bl.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
+    bl.capturePeriod, bl.profileEntries = 1800, 10
+    for n in range(3):
+        bl.buffer.append([GXDateTime(P0 + timedelta(minutes=15 * n)), 23050 + n, 512, 998])
+    bl.entriesInUse = len(bl.buffer)
+    sc = FakeProfile(BLOCK_SCALERS)
+    for o in (GXDLMSClock("0.0.1.0.0.255"), GXDLMSRegister("1.0.32.27.0.255"),
+              GXDLMSExtendedRegister("1.0.13.27.0.255")):
+        o.getDataType = lambda index: DataType.NONE     # cell types from the values ([0, 255] for the clock)
+        sc.captureObjects.append((o, GXDLMSCaptureObject(3, 0)))
+    sc.buffer.append([[0, 255], [-2, 35], [-3, 255]])
+    sc.entriesInUse, sc.profileEntries = 1, 1
+    return [bl, sc]
+
+
+def make_meter_bl():
+    return make_meter(block=True)
+
+
+def make_meter(block=False):
     volt = GXDLMSRegister("1.0.32.7.0.255")
     volt.scaler, volt.unit, volt.value = 0.1, Unit.VOLTAGE, 2305       # 230.5 V
     clock = GXDLMSClock("0.0.1.0.0.255")
@@ -94,7 +124,7 @@ def make_meter():
         scal.captureObjects.append((obj, GXDLMSCaptureObject(3, 0)))
     scal.buffer.append([[-1, 35], [1, 30]])
     scal.entriesInUse, scal.profileEntries = 1, 1
-    meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal])
+    meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal] + (block_load_objects() if block else []))
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
             it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
@@ -105,8 +135,8 @@ class Board:
     """Fake NB-IoT board: dials in, answers the HMAC challenge, then is the meter
     (mode 'meter') or drops the link at the first meter byte (mode 'drop')."""
 
-    def __init__(self, device_id, mode="meter", first_delay=0.0):
-        self.device_id, self.mode, self.first_delay = device_id, mode, first_delay
+    def __init__(self, device_id, mode="meter", first_delay=0.0, meter=make_meter):
+        self.device_id, self.mode, self.first_delay, self.meter = device_id, mode, first_delay, meter
         self.sock = socket.create_connection(("127.0.0.1", DEV_PORT))
         f = self.sock.makefile("rb")
         nonce = json.loads(f.readline())["nonce"]
@@ -121,7 +151,7 @@ class Board:
                 self.sock.recv(1)
                 self.sock.close()
             else:
-                serve_conn(self.sock, False, make_meter, first_delay=self.first_delay)
+                serve_conn(self.sock, False, self.meter, first_delay=self.first_delay)
         except OSError:
             pass
         except Exception:                   # a fake meter that dies silently looks like a dead link
@@ -216,8 +246,9 @@ def main():
     try:
         time.sleep(0.8)
         boards = [Board("DEV1"), Board("DEV2"), Board("DEV4", "drop"), Board("DEV5"),
-                  Board("DEV6", first_delay=7.0)]       # first reply 7 s > --frame-timeout 5
-        wait_online(["DEV1", "DEV2", "DEV4", "DEV5", "DEV6"])
+                  Board("DEV6", first_delay=7.0),       # first reply 7 s > --frame-timeout 5
+                  Board("DEV7", meter=make_meter_bl)]   # block load (meter M7 from the profile scalers test on)
+        wait_online(["DEV1", "DEV2", "DEV4", "DEV5", "DEV6", "DEV7"])
         holder = socket.create_connection(("127.0.0.1", ROUTER_PORT))   # keeps DEV5 busy
         holder.sendall(b'{"type":"OPEN","deviceId":"DEV5"}\n')
         holder.recv(100)
@@ -595,6 +626,64 @@ def main():
         check("objects job drops the meter's layout cache",
               q(conn, """SELECT count(*) FROM meter_scalers s JOIN meters m USING (meter_id)
                          WHERE m.serial = 'M1'""")[0][0] == 0)
+
+        # ---- block load: scalers from its IS 15959 scaler profile, an unreadable one remembered,
+        # the model's instantaneous profile left to the instant jobs, an open link not claimable
+        bl_list = os.path.join(tmp, "bl.json")
+        with open(bl_list, "w") as f:
+            json.dump([{"obis": "0.0.1.0.0.255", "class": 8, "name": "Clock"},
+                       {"obis": INST_PROFILE, "class": 7, "name": "Instantaneous profile"},
+                       {"obis": BLOCK, "class": 7, "name": "Block load"}], f)
+        assert cli("add-model", "FAKE-BL", "--list", bl_list)[0] == 0
+        assert cli("set-model", "FAKE-BL", "--instant-profile", INST_PROFILE, "--scaler-profile", SCALER_PROFILE)[0] == 0
+        assert cli("add-meter", "M7", "--model", "FAKE-BL", "--device", "DEV7", "--password", "Hello")[0] == 0
+        assert cli("trace", "M7", "--hours", "1")[0] == 0
+        pjobs = lambda: q(conn, """SELECT j.job_id, j.status, j.result FROM jobs j JOIN meters m USING (meter_id)
+                                   WHERE m.serial = 'M7' AND j.kind = 'profile' ORDER BY j.job_id""")  # noqa: E731
+        cli("enqueue", "M7", "profile")
+        service("--once").run_once()
+        p1 = pjobs()[-1]
+        lp = q(conn, """SELECT profile_obis, vals, units FROM load_profile l JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M7' ORDER BY ts""")
+        check("profile job: block load only, the model's instantaneous profile is left to instant jobs",
+              p1[1] == "done" and p1[2]["rows"] == 3 and {r[0] for r in lp} == {BLOCK}, (p1, [r[0] for r in lp]))
+        last = lp[-1] if lp else (None, {}, {})
+        check("block load scaled from its scaler profile, with units; unreadable scaler stored raw",
+              last[1].get("1.0.32.27.0.255") == 230.52 and last[1].get("1.0.13.27.0.255") == 0.998
+              and last[1].get("1.0.31.27.0.255") == 512 and last[2].get("1.0.32.27.0.255") == "V"
+              and "1.0.31.27.0.255" not in last[2], last)
+        sc = {r[0]: r[1:] for r in q(conn, """SELECT obis, scaler, unit FROM meter_scalers s
+                                             JOIN meters m USING (meter_id) WHERE m.serial = 'M7'""")}
+        check("scalers cached: block load channels, the unreadable one as 'no scaler'",
+              sc.get("1.0.32.27.0.255") == (0.01, 35) and sc.get("1.0.31.27.0.255") == (1.0, 255), sc)
+        first_tx = tx_frames(p1[0])
+        cli("enqueue", "M7", "profile", "--from", (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat())
+        service("--once").run_once()
+        p2 = pjobs()[-1]
+        # first: columns, scaler profile columns + buffer, the unreadable scaler, rows, DISC;
+        # then rows + DISC only
+        check("second profile read: no scaler requests (the failed one is remembered)",
+              p2[1] == "done" and tx_frames(p2[0]) == 2 and first_tx >= 6, (first_tx, tx_frames(p2[0])))
+        assert cli("trace", "M7", "--off")[0] == 0
+        sv = service()
+        mid7 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M7'")[0][0]
+        cli("enqueue", "M7", "instant")
+        sv.online = {"DEV7"}
+        sv.linked = {mid7}
+        with sv.connect_db() as sconn:
+            blocked = sv.claim(sconn, "test")
+            sv.linked.clear()
+            got = sv.claim(sconn, "test")
+            held = mid7 in sv.linked
+            sconn.execute("UPDATE jobs SET status = 'cancelled' WHERE meter_id = %s AND status = 'running'", (mid7,))
+        check("meter with an open link not claimable; a claim marks it linked",
+              blocked is None and isinstance(got, dict) and got["meter"]["serial"] == "M7" and held, (blocked, got))
+        s1 = service("--once")
+        cli("enqueue", "M7", "instant")
+        s1.run_once()
+        check("after the visit the link is released", not s1.linked and
+              q(conn, """SELECT j.status FROM jobs j JOIN meters m USING (meter_id) WHERE m.serial = 'M7'
+                         AND j.kind = 'instant' ORDER BY j.job_id DESC LIMIT 1""")[0][0] == "done", s1.linked)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
