@@ -49,7 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 7
+API_SCHEMA_VERSION = 8
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
 READ_KINDS = ("instant", "profile", "clock", "objects")
@@ -411,7 +411,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
 
     @app.get("/models")
     def models(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
-        return page("""SELECT mm.model, mm.manufacturer, mm.description,
+        return page("""SELECT mm.model, mm.manufacturer, mm.description, mm.instant_profile, mm.scaler_profile,
                               (SELECT count(*) FROM model_objects o WHERE o.model = mm.model) AS objects,
                               (SELECT count(*) FROM model_objects o WHERE o.model = mm.model AND o.enabled)
                                 AS enabled_objects,

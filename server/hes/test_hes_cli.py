@@ -99,7 +99,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -250,8 +250,32 @@ else:
         au = c.execute("SELECT action, target FROM audit_log WHERE action IN ('learn-model', 'set-object')").fetchall()
     check("learn-model --prune removes objects the meter no longer has", code == 0 and "removed" in out and gone == 0,
           out)
+    with psycopg.connect(DB) as c:
+        c.execute("""INSERT INTO meter_objects (meter_id, obis, class_id) VALUES (%s, '1.0.94.91.0.255', 7),
+                     (%s, '1.0.94.91.3.255', 7)""", (mid, mid))
+        c.execute("INSERT INTO meter_scalers (meter_id, obis, scaler, unit) VALUES (%s, '1.0.32.7.0.255', 0.01, 35)",
+                  (mid,))
+    code, out, _ = run("learn-model", "L2", "--from-meter", "9120944")
+    check("learn-model: IS 15959 instant + scaler profile set when the meter has both",
+          code == 0 and "instantaneous profile 1.0.94.91.0.255" in out, out)
+    code, out, _ = run("list", "models")
+    check("list models: instant_via column", code == 0 and "instant_via" in out and "1.0.94.91.0.255" in out
+          and "registers" in out, out)
+    code, out, _ = run("set-model", "L1", "--instant-profile", "1.0.94.91.0.255")
+    check("set-model --instant-profile", code == 0 and "through profile 1.0.94.91.0.255" in out, out)
+    code, out, _ = run("set-model", "L1", "--no-instant-profile")
+    check("set-model --no-instant-profile", code == 0 and "register by register" in out, out)
+    check("set-model: bad OBIS, unknown model, nothing to change rejected",
+          run("set-model", "L1", "--instant-profile", "1.0.94")[0] == 2
+          and run("set-model", "NOPE", "--no-instant-profile")[0] == 2 and run("set-model", "L1")[0] == 2)
+    code, out, _ = run("forget-layout", "9120944")
+    check("forget-layout drops the meter's cached scalers", code == 0 and "1 scaler(s) dropped" in out, out)
     check("learn-model and set-object are audited",
           au.count(("learn-model", "L1")) == 3 and au.count(("set-object", "L1")) == 2, au)
+    with psycopg.connect(DB) as c:
+        au = c.execute("SELECT action, target FROM audit_log WHERE action IN ('set-model', 'forget-layout')").fetchall()
+    check("set-model and forget-layout are audited",
+          au.count(("set-model", "L1")) == 2 and au.count(("forget-layout", "9120944")) == 1, au)
 
     code, out, _ = run("add-token", "grafana", "--role", "viewer", "--expires", "90d")
     token = out.split("token: ")[1].split()[0] if "token: " in out else ""

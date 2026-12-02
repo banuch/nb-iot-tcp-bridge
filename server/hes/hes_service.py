@@ -24,6 +24,12 @@ last_error(_at) are the outcome of the meter's last visit. Problems go to
 meter_events (partial read, link error, busy, association failed, job failed,
 stuck job requeued, clock drift over --drift-warn once a day); board online /
 offline changes only with --link-events (boards reconnect every few minutes).
+Instant values: register by register, or with the model's instant_profile set
+(IS 15959: 1.0.94.91.0.255) all columns of that profile in one read, scaled from
+its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the registers
+(instant_profile_failed event). Profile column lists and register scalers are
+cached per meter in the database (meter_profile_columns, meter_scalers) and read
+again after --layout-max-age-days, after an objects job or hes_cli.py forget-layout.
 Objects: an 'objects' job (hes_cli.py enqueue SERIAL objects) reads the association
 object list into meter_objects (all classes); objects that differ from the meter's
 model raise a model_mismatch event. hes_cli.py learn-model builds a model from it.
@@ -67,8 +73,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "dlms_worker"))
 sys.path.insert(0, HERE)
 
-from gurux_dlms import GXDateTime, GXDLMSException, GXReplyData  # noqa: E402
+from gurux_dlms import GXDateTime, GXDLMSClient, GXDLMSException, GXReplyData  # noqa: E402
 from gurux_dlms.enums import ObjectType, Unit  # noqa: E402
+from gurux_dlms.objects import GXDLMSCaptureObject  # noqa: E402
 
 from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
 from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
@@ -77,7 +84,7 @@ from hes_cli import SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -155,7 +162,6 @@ class Service:
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
-        self.scalers = {}               # (meter_id, obis) -> (scaler, unit), read once per meter
         self.host = socket.gethostname()
 
     def connect_db(self):
@@ -359,8 +365,11 @@ class Service:
                   AND (%(group)s::bigint IS NULL OR m.meter_id IN
                        (SELECT meter_id FROM meter_group_members WHERE group_id = %(group)s))
                   AND (%(meter)s::bigint IS NULL OR m.meter_id = %(meter)s)
-                  AND (%(kind)s = 'clock' OR EXISTS (SELECT 1 FROM model_objects o WHERE o.model = m.model
-                                                     AND o.read_group = %(kind)s AND o.enabled))
+                  AND (%(kind)s = 'clock'
+                       OR (%(kind)s = 'instant' AND EXISTS (SELECT 1 FROM meter_models mm WHERE mm.model = m.model
+                                                            AND mm.instant_profile IS NOT NULL))
+                       OR EXISTS (SELECT 1 FROM model_objects o WHERE o.model = m.model
+                                  AND o.read_group = %(kind)s AND o.enabled))
                   AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind = %(kind)s
                                   AND j.status IN ('queued', 'running'))
                   AND {due}
@@ -408,8 +417,9 @@ class Service:
                    WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
                    RETURNING job_id, kind, params, attempts, max_attempts""", (worker_id, mid)).fetchall()
             meter = conn.execute(
-                """SELECT meter_id, serial, model, device_id, client_sap, server_addr, auth, password, trace_until
-                   FROM meters WHERE meter_id = %s""", (mid,)).fetchone()
+                """SELECT m.meter_id, m.serial, m.model, m.device_id, m.client_sap, m.server_addr, m.auth,
+                          m.password, m.trace_until, mm.instant_profile, mm.scaler_profile
+                   FROM meters m JOIN meter_models mm USING (model) WHERE m.meter_id = %s""", (mid,)).fetchone()
             objects = conn.execute(
                 """SELECT obis, class_id, name, read_group FROM model_objects
                    WHERE model = %s AND enabled ORDER BY sort""", (meter["model"],)).fetchall()
@@ -461,6 +471,7 @@ class Service:
         try:
             self.visit(conn, visit, rec)
         finally:
+            self.save_layout(conn, m)
             if rec is not None:
                 self.save_trace(conn, m, rec)
 
@@ -524,7 +535,7 @@ class Service:
                     rec.job_id = job["job_id"]
                 t = time.monotonic()
                 if job["kind"] == "instant":
-                    result = self.read_instant(w, m, objects)
+                    result = self.read_instant_any(conn, w, m, objects)
                 elif job["kind"] == "profile":
                     result = self.read_profile(w, m, objects, job["params"] or {})
                 elif job["kind"] == "clock":
@@ -563,7 +574,8 @@ class Service:
     @staticmethod
     def describe(kind, r):
         if kind == "instant":
-            return f"instant {r['read']}/{r['read'] + len(r['errors'])}"
+            via = f" via {r['via']}" if r.get("via") else ""
+            return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}"
         if kind == "profile":
             return f"profile {r['rows']} new row(s)" + (f", {len(r['errors'])} failed" if r["errors"] else "")
         if kind == "objects":
@@ -604,6 +616,12 @@ class Service:
                 e = Entry(o["obis"], o["class_id"], o["name"])
                 v = None
                 for idx in READ_PLAN[e.type]:
+                    if idx != 2 and e.type in REGISTERS:
+                        if self.known_scaler(m, e.obj):
+                            continue
+                        w.read_attribute(e.obj, idx)
+                        self.remember_scaler(m, e.obj)
+                        continue
                     v = w.read_attribute(e.obj, idx)
                 num, text = split_value(round_scaled(v))
                 rows.append((ts, m["meter_id"], o["obis"], num, text, unit_text(e.obj)))
@@ -637,6 +655,7 @@ class Service:
             cur.executemany("""INSERT INTO meter_objects (meter_id, obis, class_id, version, description)
                                VALUES (%s, %s, %s, %s, %s)""", [(mid, *r) for r in rows])
         conn.execute("UPDATE meters SET objects_read_at = now() WHERE meter_id = %s", (mid,))
+        self.forget_layout(conn, m)          # the meter may have been reconfigured
         model = {r["obis"]: r["class_id"] for r in conn.execute(
             "SELECT obis, class_id FROM model_objects WHERE model = %s", (m["model"],))}
         have = {r[0]: r[1] for r in rows}
@@ -652,18 +671,198 @@ class Service:
                        f"model {m['model']}: " + ", ".join(parts), job["job_id"],
                        {"missing": missing[:100], "new": new[:100], "class_differs": changed[:100]})
 
-    def apply_scaler(self, w, meter_id, obj, co):
-        """Give a profile column's register its scaler / unit so the buffer comes back scaled."""
-        if co.attributeIndex != 2 or obj.objectType not in REGISTERS:
+    # ------------------------------------------------------------ layout cache
+    def load_layout(self, conn, m):
+        """Cached profile columns and register scalers of the meter, newer than the max age."""
+        age = self.cfg.layout_max_age_days
+        fresh = "(%s <= 0 OR read_at > now() - %s * interval '1 day')"
+        m["_scalers"] = {r["obis"]: (r["scaler"], r["unit"]) for r in conn.execute(
+            f"SELECT obis, scaler, unit FROM meter_scalers WHERE meter_id = %s AND {fresh}",
+            (m["meter_id"], age, age))}
+        m["_columns"] = {r["profile_obis"]: r["columns"] for r in conn.execute(
+            f"SELECT profile_obis, columns FROM meter_profile_columns WHERE meter_id = %s AND {fresh}",
+            (m["meter_id"], age, age))}
+        m["_new_scalers"], m["_new_columns"] = {}, {}
+
+    def save_layout(self, conn, m):
+        mid = m["meter_id"]
+        try:
+            with conn.transaction(), conn.cursor() as cur:
+                if m.get("_new_scalers"):
+                    cur.executemany("""INSERT INTO meter_scalers (meter_id, obis, scaler, unit) VALUES (%s, %s, %s, %s)
+                                       ON CONFLICT (meter_id, obis) DO UPDATE SET scaler = EXCLUDED.scaler,
+                                         unit = EXCLUDED.unit, read_at = now()""",
+                                    [(mid, o, sc, u) for o, (sc, u) in m["_new_scalers"].items()])
+                if m.get("_new_columns"):
+                    cur.executemany("""INSERT INTO meter_profile_columns (meter_id, profile_obis, columns)
+                                       VALUES (%s, %s, %s)
+                                       ON CONFLICT (meter_id, profile_obis) DO UPDATE SET columns = EXCLUDED.columns,
+                                         read_at = now()""",
+                                    [(mid, o, Jsonb(c)) for o, c in m["_new_columns"].items()])
+        except psycopg.Error as e:
+            log.warning("meter %s: layout cache not saved: %s", m["serial"], e)
+        m["_new_scalers"], m["_new_columns"] = {}, {}
+
+    def forget_layout(self, conn, m, profile=None):
+        """Drop the meter's cache (one profile's columns, or everything)."""
+        if profile:
+            conn.execute("DELETE FROM meter_profile_columns WHERE meter_id = %s AND profile_obis = %s",
+                         (m["meter_id"], profile))
+            for key in ("_columns", "_new_columns"):
+                m.get(key, {}).pop(profile, None)
             return
-        key = (meter_id, obj.logicalName)
-        if key not in self.scalers:
+        conn.execute("DELETE FROM meter_profile_columns WHERE meter_id = %s", (m["meter_id"],))
+        conn.execute("DELETE FROM meter_scalers WHERE meter_id = %s", (m["meter_id"],))
+        m["_scalers"], m["_columns"], m["_new_scalers"], m["_new_columns"] = {}, {}, {}, {}
+
+    @staticmethod
+    def known_scaler(m, obj):
+        """Give a register its cached scaler / unit. False when not cached."""
+        s = m.get("_scalers", {}).get(obj.logicalName)
+        if s is None:
+            return False
+        obj.scaler = s[0]
+        try:
+            obj.unit = Unit(s[1])
+        except ValueError:
+            obj.unit = s[1]
+        return True
+
+    @staticmethod
+    def remember_scaler(m, obj):
+        try:
+            unit = int(obj.unit) if obj.unit is not None else 255
+        except (TypeError, ValueError):
+            unit = 255
+        v = (float(obj.scaler if obj.scaler is not None else 1), unit)
+        m.setdefault("_scalers", {})[obj.logicalName] = v
+        m.setdefault("_new_scalers", {})[obj.logicalName] = v
+
+    def apply_scaler(self, w, m, obj, co):
+        """Give a profile column's register its scaler / unit so the buffer comes back scaled."""
+        if co.attributeIndex != 2 or obj.objectType not in REGISTERS or self.known_scaler(m, obj):
+            return
+        try:
+            w.read_attribute(obj, 4 if obj.objectType == ObjectType.DEMAND_REGISTER else 3)
+        except GXDLMSException:
+            return                              # leave the column unscaled
+        self.remember_scaler(m, obj)
+
+    def profile_columns(self, w, m, pg, refresh=False):
+        """pg.captureObjects from the meter's cache, or read (attribute 3) and cached.
+        Returns True when they were read now."""
+        obis = pg.logicalName
+        cols = None if refresh else m.setdefault("_columns", {}).get(obis)
+        pg.captureObjects.clear()
+        if cols:
+            for c in cols:
+                try:
+                    obj = GXDLMSClient.createObject(ObjectType(c["class_id"]))
+                except ValueError:
+                    obj = GXDLMSClient.createObject(ObjectType.DATA)
+                obj.logicalName = c["obis"]
+                pg.captureObjects.append((obj, GXDLMSCaptureObject(c["attr"], 0)))
+            return False
+        w.read_attribute(pg, 3)
+        cols = [{"obis": o.logicalName, "class_id": int(o.objectType), "attr": co.attributeIndex}
+                for o, co in pg.captureObjects]
+        m.setdefault("_columns", {})[obis] = cols
+        m.setdefault("_new_columns", {})[obis] = cols
+        return True
+
+    def read_scaler_profile(self, w, m):
+        """IS 15959 scaler profile: one row of [scaler, unit] per register column."""
+        sp = Entry(m["scaler_profile"], 7).obj
+        self.profile_columns(w, m, sp)
+        w.read_attribute(sp, 2)
+        if not sp.buffer:
+            return 0
+        n = 0
+        for (obj, co), v in zip(sp.captureObjects, sp.buffer[-1]):
+            if obj.objectType not in REGISTERS or co.attributeIndex not in (3, 4):
+                continue
             try:
-                w.read_attribute(obj, 4 if obj.objectType == ObjectType.DEMAND_REGISTER else 3)
-            except GXDLMSException:
-                return                              # leave the column unscaled
-            self.scalers[key] = (obj.scaler, obj.unit)
-        obj.scaler, obj.unit = self.scalers[key]
+                scaler, unit = list(v)[:2]
+                obj.scaler, obj.unit = 10 ** int(scaler), int(unit)
+            except (TypeError, ValueError):
+                continue
+            self.remember_scaler(m, obj)
+            n += 1
+        return n
+
+    def profile_scalers(self, w, m, pg):
+        """Scalers for the profile's register columns: cache, then the scaler profile,
+        then one read per register still missing."""
+        need = [o for o, co in pg.captureObjects
+                if co.attributeIndex == 2 and o.objectType in REGISTERS and not self.known_scaler(m, o)]
+        if need and m.get("scaler_profile"):
+            try:
+                self.read_scaler_profile(w, m)
+            except GXDLMSException as ex:
+                log.info("meter %s: scaler profile %s not readable: %s", m["serial"], m["scaler_profile"], ex)
+            need = [o for o in need if not self.known_scaler(m, o)]
+        for o in need:
+            self.apply_scaler(w, m, o, GXDLMSCaptureObject(2, 0))
+
+    def read_instant_profile(self, w, m):
+        """All columns of the instantaneous profile in one read (attribute 2, whole buffer)."""
+        obis = m["instant_profile"]
+        ts = datetime.now(timezone.utc)
+        for attempt in (0, 1):
+            pg = Entry(obis, 7).obj
+            fresh = self.profile_columns(w, m, pg, refresh=attempt == 1)
+            self.profile_scalers(w, m, pg)
+            try:
+                w.read_attribute(pg, 2)
+            except (LinkError, GXDLMSException):
+                raise
+            except Exception:
+                if fresh or attempt == 1:
+                    raise
+                log.info("meter %s: %s did not parse with the cached columns, reading them again",
+                         m["serial"], obis)
+                continue
+            row = pg.buffer[-1] if pg.buffer else None
+            if row is not None and len(row) == len(pg.captureObjects):
+                break
+            if fresh or attempt == 1:
+                raise ValueError(f"profile {obis}: row of {len(row) if row is not None else 0} values for "
+                                 f"{len(pg.captureObjects)} columns")
+            log.info("meter %s: %s columns changed, reading them again", m["serial"], obis)
+        rows = []
+        for (obj, co), v in zip(pg.captureObjects, row):
+            if obj.objectType == ObjectType.CLOCK:
+                continue                            # the clock check has it
+            key = obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+            num, text = split_value(round_scaled(v))
+            rows.append((ts, m["meter_id"], key, num, text, unit_text(obj) if co.attributeIndex == 2 else None))
+        return {"read": len(rows), "errors": {}, "via": obis, "_readings": rows,
+                "_columns": {o.logicalName for o, _ in pg.captureObjects}}
+
+    def read_instant_any(self, conn, w, m, objects):
+        if m.get("instant_profile"):
+            try:
+                result = self.read_instant_profile(w, m)
+                # enabled instant objects of the model that are not profile columns (e.g. the serial)
+                have = {r[2] for r in result["_readings"]}
+                extra = [o for o in objects if o["read_group"] == "instant" and o["obis"] not in have
+                         and o["obis"] not in result.get("_columns", ())]
+                if extra:
+                    more = self.read_instant(w, m, extra)
+                    result["read"] += more["read"]
+                    result["errors"].update(more["errors"])
+                    result["_readings"] += more["_readings"]
+                result.pop("_columns", None)
+                return result
+            except LinkError:
+                raise
+            except Exception as ex:                 # refused or unparsable: the registers still work
+                msg = f"{m['instant_profile']}: {type(ex).__name__}: {ex}"
+                log.warning("meter %s: instant profile failed (%s), reading registers", m["serial"], msg)
+                self.forget_layout(conn, m, m["instant_profile"])
+                self.event(conn, m["meter_id"], "instant_profile_failed", "warning",
+                           f"{msg}; registers read instead")
+        return self.read_instant(w, m, objects)
 
     def read_profile(self, w, m, objects, params):
         rows, errors = [], {}
@@ -672,13 +871,6 @@ class Service:
             if o["read_group"] != "profile":
                 continue
             try:
-                e = Entry(o["obis"], o["class_id"], o["name"])
-                w.read_attribute(e.obj, 3)                    # capture objects
-                cols = e.obj.captureObjects
-                if not cols or cols[0][0].objectType != ObjectType.CLOCK:
-                    raise ValueError("first capture object is not a clock")
-                for obj, co in cols[1:]:
-                    self.apply_scaler(w, m["meter_id"], obj, co)
                 if params.get("from"):
                     start = self.parse_param_time(params["from"])
                 elif o["obis"] in m.get("_last", {}):
@@ -686,10 +878,27 @@ class Service:
                 else:
                     start = now - timedelta(days=self.cfg.backfill_days)
                 end = self.parse_param_time(params["to"]) if params.get("to") else now
-                reply = GXReplyData()
-                w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
-                                                           self.local_naive(end)), reply)
-                w.client.updateValue(e.obj, 2, reply.value)
+                for attempt in (0, 1):
+                    e = Entry(o["obis"], o["class_id"], o["name"])
+                    fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)   # capture objects (cached)
+                    cols = e.obj.captureObjects
+                    if not cols or cols[0][0].objectType != ObjectType.CLOCK:
+                        raise ValueError("first capture object is not a clock")
+                    for obj, co in cols[1:]:
+                        self.apply_scaler(w, m, obj, co)
+                    reply = GXReplyData()
+                    w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
+                                                               self.local_naive(end)), reply)
+                    try:
+                        w.client.updateValue(e.obj, 2, reply.value)
+                        ok = all(len(r) == len(cols) for r in e.obj.buffer)
+                    except Exception:
+                        if fresh:
+                            raise
+                        ok = False              # parsed with stale cached columns: read them again
+                    if ok or fresh:
+                        break
+                    log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 units = {k: u for k, (obj, _) in zip(keys[1:], cols[1:]) if (u := unit_text(obj))}
@@ -750,6 +959,7 @@ class Service:
                         self.wake.clear()
                     continue
                 self.last_profile_rows(conn, visit["meter"])
+                self.load_layout(conn, visit["meter"])
                 self.run_visit(conn, visit)
             except psycopg.Error as e:
                 log.error("worker %s: database error: %s", n, e)
@@ -884,6 +1094,8 @@ def build_parser():
                    help="frames stored per traced visit, the rest is counted only (5000)")
     p.add_argument("--keep-events-days", type=float, default=180,
                    help="delete meter events older than this (180, 0 = keep)")
+    p.add_argument("--layout-max-age-days", type=float, default=30,
+                   help="read cached profile columns and register scalers again after this (30, 0 = never)")
     p.add_argument("--keep-audit-days", type=float, default=365,
                    help="delete audit log rows (CLI / API changes) older than this (365, 0 = keep)")
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
