@@ -673,6 +673,64 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("changes and refusals audited per action",
           acts == {"set-meter": (5, 3), "group-add": (2, 2), "add-schedule": (2, 7), "set-device": (2, 1)}, acts)
 
+    # ---------------------------------------------------------------- inventory: search, location, sort, bulk
+    for sn in ("Q10", "Q11", "Q12", "Q2_"):
+        cli("add-meter", sn, "--model", "M")
+    conn.execute("""UPDATE meters SET location = CASE serial WHEN 'Q10' THEN 'North Ward 3' WHEN 'Q11' THEN 'north ward 7'
+                                                         ELSE '' END,
+                                      last_read_at = CASE serial WHEN 'Q10' THEN now() - interval '1 hour'
+                                                                 WHEN 'Q12' THEN now() END
+                    WHERE serial LIKE 'Q%'""")
+    serials = lambda r: [m["serial"] for m in r.json()["items"]]  # noqa: E731
+    r = client.get("/meters", headers=H(VIEW), params={"q": "Q1"})
+    check("?q=: serial prefix", serials(r) == ["Q10", "Q11", "Q12"], r.text)
+    r = client.get("/meters", headers=H(VIEW), params={"q": "Q2_"})
+    check("?q=: _ and % taken literally", serials(r) == ["Q2_"], r.text)
+    r = client.get("/meters", headers=H(VIEW), params={"location": "WARD"})
+    check("?location=: substring, any case", serials(r) == ["Q10", "Q11"], r.text)
+    r = client.get("/meters/locations", headers=H(VIEW))
+    locs = {x["location"]: x["meters"] for x in r.json()["items"]}
+    check("/meters/locations: distinct non-empty with counts",
+          locs.get("North Ward 3") == 1 and locs.get("north ward 7") == 1 and "" not in locs, r.text)
+    r = client.get("/meters", headers=H(VIEW), params={"q": "Q", "sort": "last_read_at", "dir": "desc"})
+    check("sort last_read_at desc: newest first, never-read last (ties: serial, same direction)",
+          serials(r) == ["Q12", "Q10", "Q2_", "Q11"], r.text)
+    r = client.get("/meters", headers=H(VIEW), params={"q": "Q", "sort": "last_read_at"})
+    check("sort last_read_at asc: never-read still last", serials(r) == ["Q10", "Q12", "Q11", "Q2_"], r.text)
+    for srt in ("location", "last_read_at", "model", "clock_drift_s", "last_seen_at"):
+        for d in ("asc", "desc"):
+            full = serials(client.get("/meters", headers=H(VIEW), params={"sort": srt, "dir": d}))
+            paged, _n = all_pages(client, "/meters", VIEW, sort=srt, dir=d, limit=2)
+            check(f"sort {srt} {d}: paging by 2 gives the same rows in the same order",
+                  [m["serial"] for m in paged] == full and len(set(full)) == len(full), (full, paged))
+    r = client.get("/meters", headers=H(VIEW), params={"sort": "location", "dir": "desc", "q": "Q"})
+    check("sort location desc: empty locations last", serials(r)[2:] == ["Q2_", "Q12"], r.text)
+    check("bad sort: 422", client.get("/meters", headers=H(VIEW), params={"sort": "password"}).status_code == 422)
+    r = client.get("/meters", headers=H(VIEW), params={"q": "Q1", "sort": "location", "format": "csv"})
+    check("csv keeps filters and drops cursor columns",
+          r.text.splitlines()[0].startswith("serial,") and "_k" not in r.text and len(r.text.splitlines()) == 4, r.text)
+
+    r = client.post("/jobs/bulk", headers=H(VIEW), json={"serials": ["Q10"], "kind": "instant"})
+    check("bulk read: viewer 403", r.status_code == 403, r.text)
+    r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["Q10", "Q11", "Q10", "NOPE"], "kind": "clock"})
+    b = r.json()
+    check("bulk read: queued per meter, duplicates once, unknown listed",
+          r.status_code == 202 and [x["serial"] for x in b["queued"]] == ["Q10", "Q11"] and b["unknown"] == ["NOPE"]
+          and b["running"] == [], r.text)
+    conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (b["queued"][0]["job_id"],))
+    r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["Q10", "Q11"], "kind": "clock"})
+    check("bulk read: running read skipped, queued one moved to now",
+          r.json()["running"] == ["Q10"] and [x["serial"] for x in r.json()["queued"]] == ["Q11"]
+          and r.json()["queued"][0]["job_id"] == b["queued"][1]["job_id"], r.text)
+    check("bulk read: bad kind 400", client.post("/jobs/bulk", headers=H(OPER),
+                                                 json={"serials": ["Q10"], "kind": "nope"}).status_code == 400)
+    check("bulk read: empty list 400", client.post("/jobs/bulk", headers=H(OPER),
+                                                   json={"serials": [], "kind": "clock"}).status_code == 400)
+    check("bulk read: over 500 meters 400", client.post("/jobs/bulk", headers=H(OPER),
+          json={"serials": [f"X{i}" for i in range(501)], "kind": "clock"}).status_code == 400)
+    bulk = [x for x in audit_rows(conn, "enqueue") if x[5].get("bulk")]
+    check("bulk read: one audit row per queued meter", sorted(x[3] for x in bulk) == ["Q10", "Q11", "Q11"], bulk)
+
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
 sys.exit(0 if ok else 1)

@@ -265,27 +265,34 @@ function select(options, value, attrs = {}) {
 }
 function datalist(id, values) { return h('datalist', { id }, values.map(v => h('option', { value: v }))); }
 
-// A list that loads page by page (API cursor)
-function pagedList(path, params, columns, emptyText) {
+// A list that loads page by page (API cursor). onRows(rows) after each page; the element has
+// redraw() (render the loaded rows again) and morePages() (true once a second page is shown).
+function pagedList(path, params, columns, emptyText, { onRows = null } = {}) {
   const wrap = h('div', {}, skeleton());
   const more = h('button', { type: 'button', hidden: true }, 'Load more');
   const count = h('span');
   const box = msgBox();
-  let rows = [], next = null;
+  let rows = [], next = null, pages = 0;
+  const draw = () => wrap.replaceChildren(table(columns, rows, emptyText));
   async function load() {
     const data = await api('GET', path + qs({ ...params, limit: 200, cursor: next }));
     rows = rows.concat(data.items);
     next = data.next;
-    wrap.replaceChildren(table(columns, rows, emptyText));
+    pages++;
+    draw();
     count.textContent = rows.length ? `Showing ${rows.length}${next ? '+' : ''}` : '';
     more.hidden = !next;
+    if (onRows) onRows(rows);
   }
   more.addEventListener('click', () => run(more, box, load));
   const first = () => load().catch(e => {
     if (e.status !== 401) wrap.replaceChildren(errorState(e.message, () => { wrap.replaceChildren(skeleton()); first(); }));
   });
   first();
-  return h('div', {}, wrap, h('div', { class: 'list-foot' }, count, more), box);
+  const el = h('div', {}, wrap, h('div', { class: 'list-foot' }, count, more), box);
+  el.redraw = () => { if (pages) draw(); };
+  el.morePages = () => pages > 1;
+  return el;
 }
 
 // ------------------------------------------------------------------ navigation model
@@ -305,19 +312,19 @@ const NAV = [
       'Client SAP, server address and authentication are set per meter today (meter settings).'],
   ]],
   ['Data acquisition', [
-    ['instant', 'Instantaneous parameters', 'list', null, 'viewer', 'Shown per meter today (meter page, latest readings); a fleet view comes with the meter detail update.'],
+    ['instant', 'Instantaneous parameters', 'list', null, 'viewer', 'Per meter today: meter page → Instantaneous tab. A fleet-wide view is not available yet.'],
     ['billing', 'Billing data', 'file', null, 'viewer', 'The HES does not read the billing profile yet.'],
-    ['load-survey', 'Load survey', 'chart', null, 'viewer', 'Stored and served by the API per meter; screens come with the meter detail update.'],
+    ['load-survey', 'Load survey', 'chart', null, 'viewer', 'Per meter today: meter page → Load profile tab (chart, table, CSV).'],
     ['daily-profile', 'Daily load profile', 'calendar', null, 'viewer', 'The HES does not read the daily profile separately yet.'],
-    ['events', 'Tamper and event logs', 'alert', null, 'viewer', 'HES events are in the API; meter tamper logs are not read yet.'],
+    ['events', 'Tamper and event logs', 'alert', null, 'viewer', 'HES events per meter: meter page → Events tab. Meter tamper logs are not read yet.'],
     ['push', 'Meter push messages', 'bell', null, 'viewer', 'Meter push (DLMS notifications) is not supported by the HES yet.'],
   ]],
   ['Operations', [
     ['on-demand', 'On-demand reading', 'play', null, 'operator', 'Available per meter today ("Read now" on the meter page); a meter/group screen comes with the operations update.'],
     ['schedules', 'Scheduled polling', 'clock', '#/schedules', 'viewer'],
-    ['bulk', 'Bulk meter reading', 'copy', null, 'operator', 'Comes with the operations update.'],
+    ['bulk', 'Bulk meter reading', 'copy', null, 'operator', 'Select meters in Meter inventory and use Read now today; group reads come with the operations update.'],
     ['jobs', 'Command queue', 'queue', null, 'viewer', 'Jobs are in the API; the screen comes with the operations update.'],
-    ['sessions', 'Communication sessions', 'radio', null, 'operator', 'Frame traces are in the API; the viewer comes with the diagnostics update.'],
+    ['sessions', 'Communication sessions', 'radio', null, 'operator', 'Per meter today: meter page → Communication tab. A fleet-wide session view comes with the diagnostics update.'],
     ['failed', 'Failed readings', 'failed', null, 'viewer', 'Use Meter inventory → "Problems only" today.'],
     ['firmware', 'Firmware management', 'upload', null, 'admin', 'Firmware upgrade is not supported by the HES.'],
   ]],
@@ -532,7 +539,7 @@ const ROUTES = [
   [/^#\/dashboard\/?$/, viewDashboard, 'dashboard'],
   [/^#\/meters\/?$/, viewMeters, 'meters'],
   [/^#\/meters\/new$/, viewMeterNew, 'meters', () => 'Add meter'],
-  [/^#\/meters\/([^/]+)$/, viewMeter, 'meters', s => s],
+  [/^#\/meters\/([^/]+)(?:\/([a-z]+))?$/, viewMeter, 'meters', s => s],
   [/^#\/groups\/?$/, viewGroups, 'groups'],
   [/^#\/groups\/([^/]+)$/, viewGroup, 'groups', s => s],
   [/^#\/schedules\/?$/, viewSchedules, 'schedules'],
@@ -964,35 +971,156 @@ async function viewDashboard() {
 }
 
 // ------------------------------------------------------------------ meters
+// Download a CSV export from the API (the token goes in a header, so not a plain link)
+async function downloadCsv(button, path, params, filename) {
+  await run(button, null, async () => {
+    let r;
+    try {
+      r = await fetch(path + qs({ ...params, format: 'csv' }),
+        { headers: { Authorization: 'Bearer ' + sessionStorage.getItem(TOKEN_KEY) } });
+    } catch (e) { throw new Error('cannot reach the HES API: ' + e.message); }
+    if (r.status === 401) { signOut('Your token is no longer valid (expired or revoked): sign in again.'); return; }
+    if (!r.ok) {
+      let msg = r.statusText;
+      try { const d = await r.json(); if (d.detail !== undefined) msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail); } catch (e) { /* not JSON */ }
+      throw new Error(msg);
+    }
+    const url = URL.createObjectURL(await r.blob());
+    const a = h('a', { href: url, download: filename, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast(`Downloaded ${filename}.`, 'ok', 3000);
+  });
+}
+function csvBtn(onclick) {
+  const b = h('button', { type: 'button', onclick: () => onclick(b) }, icon('download', 'sm'), 'Export CSV');
+  return b;
+}
+
+const READ_KIND_OPTIONS = [['instant', 'Instant values'], ['profile', 'Load profile'], ['clock', 'Clock'], ['objects', 'Object list']];
+const readKindLabel = k => (READ_KIND_OPTIONS.find(o => o[0] === k) || [k, k])[1].toLowerCase();
+
 async function viewMeters() {
-  const [groups, models] = await Promise.all([api('GET', '/groups?limit=1000'), api('GET', '/models?limit=1000')]);
-  const problems = checkbox('Problems only', false);
-  const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], '');
-  const model = select([['', 'All models'], ...models.items.map(m => m.model)], '');
-  const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], routeQuery.get('online') || '');
+  const [groups, models, locs] = await Promise.all([api('GET', '/groups?limit=1000'), api('GET', '/models?limit=1000'),
+    api('GET', '/meters/locations')]);
+  const rq = k => routeQuery.get(k) || '';
+  const st = { sort: rq('sort') || 'serial', dir: rq('dir') === 'desc' ? 'desc' : 'asc' };
+  const search = h('input', { type: 'search', placeholder: 'Serial starts with…', value: rq('q'), 'aria-label': 'Search serial' });
+  const loc = h('input', { type: 'search', list: 'meter-locations', placeholder: 'Any location', value: rq('location') });
+  const problems = checkbox('Problems only', rq('problems') === 'true');
+  const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], rq('group'));
+  const model = select([['', 'All models'], ...models.items.map(m => m.model)], rq('model'));
+  const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], rq('online'));
   const readStatus = select([['', 'Any last read'], ['ok', 'ok'], ['partial', 'partial'], ['error', 'error'], ['never', 'never']],
-    routeQuery.get('read_status') || '');
-  const list = h('div');
-  const columns = [
-    ['Serial', m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono' }, m.serial)],
-    ['Model', m => m.model], ['Board', m => m.device_id ? h('span', { class: 'mono' }, m.device_id) : h('span', { class: 'muted' }, '—')],
-    ['Link', m => onlinePill(m.online)], ['Enabled', m => enabledPill(m.enabled)],
-    ['Last read', m => statusBadge(m.read_status)], ['Read at', m => fmtTime(m.last_read_at)],
-    ['Clock drift s', m => m.clock_drift_s === null ? '' : Math.round(m.clock_drift_s), 'num'],
-    ['Location', m => m.location], ['Last error', m => m.last_error || '', 'wrap'],
-  ];
-  const refresh = () => list.replaceChildren(pagedList('/meters', {
-    problems: problems[1].checked ? 'true' : '', group: group.value, model: model.value, online: online.value,
-    read_status: readStatus.value,
-  }, columns, 'No meters match these filters.'));
+    rq('read_status'));
+  const params = () => ({
+    q: search.value.trim(), location: loc.value.trim(), group: group.value, model: model.value,
+    online: online.value, read_status: readStatus.value, problems: problems[1].checked ? 'true' : '',
+    sort: st.sort === 'serial' ? '' : st.sort, dir: st.dir === 'desc' ? 'desc' : '',
+  });
+
+  // selection (operator): serials of the loaded rows; cleared when the filters change
+  const selected = new Set();
+  let rows = [];
+  const bulk = can('operator');
+  const allBox = h('input', { type: 'checkbox', 'aria-label': 'Select all loaded meters', onchange: () => {
+    rows.forEach(m => allBox.checked ? selected.add(m.serial) : selected.delete(m.serial));
+    list.redraw();
+    updateBar();
+  } });
+  const bulkCount = h('strong');
+  const bulkKind = select(READ_KIND_OPTIONS, 'instant', { 'aria-label': 'Read type' });
+  const bulkBtn = h('button', { type: 'button', class: 'primary', onclick: async () => {
+    const serials = [...selected];
+    if (serials.length > 500) { toast('At most 500 meters per bulk read: select fewer.', 'error'); return; }
+    if (!await ask(`Read ${serials.length} meter${serials.length === 1 ? '' : 's'} now?`,
+      `Queues a ${readKindLabel(bulkKind.value)} read for each selected meter` +
+      (bulkKind.value === 'profile' ? ' (from the last stored row to now)' : '') +
+      '. Meters with this read already running are skipped.', { ok: 'Queue reads' })) return;
+    run(bulkBtn, null, async () => {
+      const r = await api('POST', '/jobs/bulk', { serials, kind: bulkKind.value });
+      await checkService();
+      const parts = [`${r.queued.length} read${r.queued.length === 1 ? '' : 's'} queued`];
+      if (r.running.length) parts.push(`${r.running.length} skipped (already running)`);
+      if (r.unknown.length) parts.push(`${r.unknown.length} unknown`);
+      toast(parts.join(', ') + '.' + (serviceOk ? '' : ' The HES service is not running: the reads wait until it runs.'),
+        r.queued.length ? 'ok' : 'info');
+      selected.clear();
+      list.redraw();
+      updateBar();
+    });
+  } }, icon('play', 'sm'), 'Read now');
+  const bulkBar = h('div', { class: 'bulk-bar', hidden: true, role: 'region', 'aria-label': 'Selected meters' },
+    h('span', {}, bulkCount, ' selected'), field('Read', bulkKind), bulkBtn,
+    h('button', { type: 'button', class: 'link', onclick: () => { selected.clear(); list.redraw(); updateBar(); } }, 'Clear selection'));
+  function updateBar() {
+    bulkCount.textContent = String(selected.size);
+    bulkBar.hidden = !selected.size;
+    allBox.checked = rows.length > 0 && rows.every(m => selected.has(m.serial));
+    allBox.indeterminate = !allBox.checked && rows.some(m => selected.has(m.serial));
+  }
+
+  const sortHead = (label, key, firstDir = 'asc') => {
+    const on = st.sort === key;
+    return h('button', { type: 'button', class: 'th-sort' + (on ? ' on' : ''),
+      title: on ? `Sorted ${st.dir === 'asc' ? 'ascending' : 'descending'}: click to reverse` : 'Sort by ' + label.toLowerCase(),
+      onclick: () => {
+        if (on) st.dir = st.dir === 'asc' ? 'desc' : 'asc';
+        else { st.sort = key; st.dir = firstDir; }
+        refresh();
+      } }, label, h('span', { class: 'arrow', 'aria-hidden': 'true' }, on ? (st.dir === 'asc' ? '↑' : '↓') : '↕'));
+  };
+  const columns = () => [
+    bulk ? [allBox, m => h('input', { type: 'checkbox', checked: selected.has(m.serial), 'aria-label': 'Select ' + m.serial,
+      onchange: e => { if (e.target.checked) selected.add(m.serial); else selected.delete(m.serial); updateBar(); } }), 'sel'] : null,
+    [sortHead('Serial', 'serial'), m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono' }, m.serial)],
+    [sortHead('Model', 'model'), m => m.model],
+    ['Board', m => m.device_id ? h('span', { class: 'mono' }, m.device_id) : h('span', { class: 'muted' }, '—')],
+    ['Link', m => onlinePill(m.online)],
+    [sortHead('Last seen', 'last_seen_at', 'desc'), m => fmtTime(m.last_seen_at)],
+    ['Enabled', m => enabledPill(m.enabled)],
+    ['Last read', m => statusBadge(m.read_status)],
+    [sortHead('Read at', 'last_read_at', 'desc'), m => fmtTime(m.last_read_at)],
+    [sortHead('Clock drift s', 'clock_drift_s', 'desc'), m => m.clock_drift_s === null ? '' : Math.round(m.clock_drift_s), 'num'],
+    [sortHead('Location', 'location'), m => m.location],
+    ['Last error', m => m.last_error || '', 'wrap'],
+  ].filter(Boolean);
+
+  const listWrap = h('div');
+  let list = null;
+  function refresh() {
+    history.replaceState(null, '', '#/meters' + qs(params()));
+    selected.clear();
+    rows = [];
+    list = pagedList('/meters', params(), columns(), 'No meters match these filters.',
+      { onRows: r => { rows = r; updateBar(); } });
+    listWrap.replaceChildren(list);
+    updateBar();
+  }
+  let t = null;
+  const later = () => { clearTimeout(t); t = setTimeout(refresh, 300); };
+  cleanups.push(() => clearTimeout(t));
+  search.addEventListener('input', later);
+  loc.addEventListener('input', later);
   [problems[1], group, model, online, readStatus].forEach(el => el.addEventListener('change', refresh));
+  const exportBtn = csvBtn(b => downloadCsv(b, '/meters', params(), 'meters.csv'));
+  const reset = h('button', { type: 'button', class: 'link', onclick: () => {
+    search.value = loc.value = group.value = model.value = online.value = readStatus.value = '';
+    problems[1].checked = false;
+    refresh();
+  } }, 'Reset filters');
   refresh();
   return h('div', {},
     pageHead('Meter inventory', { sub: 'All registered meters, their link state and last read.',
-      actions: [can('operator') ? primaryBtn('Add meter', () => go('#/meters/new')) : null] }),
-    h('div', { class: 'panel toolbar' }, field('Group', group), field('Model', model), field('Link', online),
-      field('Last read', readStatus), problems[0]),
-    list);
+      actions: [exportBtn, can('operator') ? primaryBtn('Add meter', () => go('#/meters/new')) : null] }),
+    h('div', { class: 'panel toolbar' },
+      h('label', { class: 'field search-field' }, 'Search', h('span', { class: 'input-icon' }, icon('search', 'sm'), search)),
+      field('Location', loc), datalist('meter-locations', locs.items.map(l => l.location)),
+      field('Group', group), field('Model', model), field('Link', online), field('Last read', readStatus), problems[0], reset),
+    bulk ? bulkBar : null,
+    listWrap);
 }
 
 function meterForm(m, models, devices, isNew) {
@@ -1056,9 +1184,328 @@ async function viewMeterNew() {
     } }, form.node, h('div', { class: 'actions' }, save, h('a', { href: '#/meters' }, 'Cancel')), box));
 }
 
-async function viewMeter(serial) {
-  const [m, models, devices] = await Promise.all([
-    api('GET', '/meters/' + enc(serial)), api('GET', '/models?limit=1000'), boardIds()]);
+// ---- meter detail: identity strip, "Read now", tabs loaded when opened
+const METER_TABS = [
+  ['overview', 'Overview', 'viewer'], ['instant', 'Instantaneous', 'viewer'], ['profile', 'Load profile', 'viewer'],
+  ['events', 'Events', 'viewer'], ['settings', 'DLMS settings', 'viewer'], ['comms', 'Communication', 'operator'],
+  ['jobs', 'Jobs', 'viewer'], ['activity', 'Activity', 'admin'],
+];
+
+function jobBy(x) {
+  return x.schedule ? 'schedule ' + x.schedule : `${x.source}${x.requested_by ? ':' + x.requested_by : ''}`;
+}
+const JOB_COLUMNS = [
+  ['Job', x => x.job_id, 'num'], ['Kind', x => x.kind], ['Status', x => jobBadge(x.status)],
+  ['Created', x => fmtTime(x.created_at)], ['Finished', x => fmtTime(x.finished_at)], ['By', jobBy],
+  ['Error', x => x.error || '', 'wrap'],
+];
+function sevBadge(s) { return badge(s, { error: 'bad', warning: 'warn', info: 'info' }[s] || ''); }
+const EVENT_COLUMNS = [
+  ['Time', e => fmtTime(e.ts)], ['Severity', e => sevBadge(e.severity)], ['Kind', e => h('span', { class: 'mono' }, e.kind)],
+  ['Message', e => e.message || '', 'wrap'], ['Job', e => e.job_id ?? '', 'num'],
+];
+
+async function viewMeter(serial, tab) {
+  const m = await api('GET', '/meters/' + enc(serial));
+  const tabs = METER_TABS.filter(t => can(t[2]));
+  if (!tabs.some(t => t[0] === tab)) tab = 'overview';
+
+  const ident = h('section', { class: 'panel' }, h('div', { class: 'ident' },
+    h('div', { class: 'ident-main' }, h('span', { class: 'ident-icon' }, icon('meter')),
+      h('div', {}, h('div', { class: 'ident-title mono' }, serial),
+        h('div', { class: 'muted small' }, m.model, m.location ? ' · ' + m.location : ''))),
+    h('div', { class: 'ident-facts' },
+      h('div', { class: 'fact' }, h('span', {}, 'Link'), h('span', {}, onlinePill(m.online),
+        m.last_seen_at ? h('span', { class: 'muted small' }, ' ', fmtTime(m.last_seen_at)) : null)),
+      h('div', { class: 'fact' }, h('span', {}, 'Last read'), h('span', {}, statusBadge(m.read_status), ' ',
+        h('span', { class: 'muted small' }, fmtTime(m.last_read_at)))),
+      h('div', { class: 'fact' }, h('span', {}, 'Board'), h('span', { class: 'mono' }, m.device_id || '—')),
+      h('div', { class: 'fact' }, h('span', {}, 'State'), h('span', {}, enabledPill(m.enabled))),
+      m.trace_until ? h('div', { class: 'fact' }, h('span', {}, 'Trace'), badge('on until ' + fmtTime(m.trace_until), 'info')) : null)));
+
+  const body = h('div', { class: 'tab-body', role: 'tabpanel' });
+  const bar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Meter sections' });
+  let gen = 0, current = null;
+  const ctx = {
+    serial, m,
+    // a live part of the current tab: stops when another tab opens
+    live(fn) { const g = gen; live(() => g === gen ? fn() : Promise.resolve()); },
+    show(id) { showTab(id); },
+    async queueRead(button, kind, extra = {}) {
+      await run(button, null, async () => {
+        const j = await api('POST', `/meters/${enc(serial)}/jobs`, { kind, ...extra });
+        await checkService();
+        toast(`${readKindLabel(kind)[0].toUpperCase() + readKindLabel(kind).slice(1)} read queued (job ${j.job_id}).` +
+          (serviceOk ? '' : ' The HES service is not running: the read waits until it runs.'), serviceOk ? 'ok' : 'info');
+        if (current === 'overview' || current === 'jobs') showTab(current);
+      });
+    },
+  };
+  function showTab(id) {
+    gen++;
+    current = id;
+    history.replaceState(null, '', '#/meters/' + enc(serial) + (id === 'overview' ? '' : '/' + id));
+    bar.querySelectorAll('[role=tab]').forEach(b => {
+      const on = b.dataset.tab === id;
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.tabIndex = on ? 0 : -1;
+    });
+    body.replaceChildren(skeleton());
+    const g = gen;
+    Promise.resolve(METER_TAB_VIEWS[id](ctx)).then(node => { if (g === gen) body.replaceChildren(node); })
+      .catch(e => { if (g === gen && e.status !== 401) body.replaceChildren(errorState(e.message, () => showTab(id))); });
+  }
+  tabs.forEach(([id, label]) => bar.append(h('button', { type: 'button', role: 'tab', 'data-tab': id, class: 'tab',
+    onclick: () => showTab(id) }, label)));
+  bar.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const ids = tabs.map(t => t[0]);
+    const i = (ids.indexOf(current) + (e.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length;
+    showTab(ids[i]);
+    bar.querySelector(`[data-tab="${ids[i]}"]`).focus();
+  });
+
+  let readCtl = null;
+  if (can('operator')) {
+    const kind = select(READ_KIND_OPTIONS, 'instant', { 'aria-label': 'Read type' });
+    const btn = h('button', { type: 'button', class: 'primary', title: 'Profile: from the last stored row to now',
+      onclick: () => ctx.queueRead(btn, kind.value) }, icon('play', 'sm'), 'Read now');
+    readCtl = h('div', { class: 'read-ctl' }, kind, btn);
+  }
+  showTab(tab);
+  return h('div', {},
+    pageHead('Meter ' + serial, { back: ['#/meters', 'Meter inventory'], actions: [readCtl] }),
+    ident, bar, body);
+}
+
+// --- tab: overview
+async function meterOverview(ctx) {
+  const { m, serial } = ctx;
+  const status = panel('Status', h('dl', { class: 'kv' },
+    h('dt', {}, 'Last error'), h('dd', {}, m.last_error ? `${fmtTime(m.last_error_at)} ${m.last_error}` : h('span', { class: 'muted' }, 'none')),
+    h('dt', {}, 'Clock drift'), h('dd', {}, m.clock_drift_s === null ? h('span', { class: 'muted' }, 'not checked') :
+      `${Math.round(m.clock_drift_s)} s (checked ${fmtTime(m.clock_checked_at)})`),
+    h('dt', {}, 'Trace'), h('dd', {}, m.trace_until ? badge('on until ' + fmtTime(m.trace_until), 'info') : 'off'),
+    h('dt', {}, 'Groups'), h('dd', {}, m.groups.length ? m.groups.map((g, i) =>
+      [i ? ', ' : '', h('a', { href: '#/groups/' + enc(g) }, g)]) : h('span', { class: 'muted' }, 'none')),
+    h('dt', {}, 'DLMS'), h('dd', {}, `client SAP ${m.client_sap}, server ${m.server_addr}, auth ${m.auth}`,
+      m.auth !== 'none' && !m.password_set ? h('span', { class: 'bad' }, ' (no password set)') : null),
+    h('dt', {}, 'Readings'), h('dd', {}, `${m.latest_readings.length} objects stored · `,
+      h('button', { type: 'button', class: 'link', onclick: () => ctx.show('instant') }, 'view values'))));
+  const jobsWrap = h('div'), evWrap = h('div');
+  async function load() {
+    const [j, e] = await Promise.all([api('GET', '/jobs' + qs({ serial, limit: 5 })), api('GET', '/events' + qs({ serial, limit: 5 }))]);
+    jobsWrap.replaceChildren(table(JOB_COLUMNS.filter(c => c[0] !== 'Error'), j.items, 'No jobs yet.'));
+    evWrap.replaceChildren(table(EVENT_COLUMNS.filter(c => c[0] !== 'Job'), e.items, 'No events.'));
+  }
+  await load();
+  ctx.live(load);
+  const more = (label, id) => h('button', { type: 'button', class: 'link small', onclick: () => ctx.show(id) }, label);
+  return h('div', {}, status,
+    h('div', { class: 'grid-2' },
+      h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent jobs'), more('All jobs', 'jobs')), jobsWrap),
+      h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent events'), more('All events', 'events')), evWrap)));
+}
+
+// --- tab: instantaneous values, grouped by phase (IEC 62056-61: OBIS C 21-40 L1, 41-60 L2, 61-80 L3)
+const PHASES = [['r', 'R phase', 'L1'], ['y', 'Y phase', 'L2'], ['b', 'B phase', 'L3']];
+const QTY = { 1: 'Active power import', 2: 'Active power export', 3: 'Reactive power import', 4: 'Reactive power export',
+  9: 'Apparent power import', 10: 'Apparent power export', 11: 'Current', 12: 'Voltage', 13: 'Power factor', 14: 'Frequency' };
+const QTY_ORDER = [12, 11, 13, 1, 2, 3, 4, 9, 10, 14];
+const TOTAL_NAMES = {   // fallback names when the model has none
+  '1.0.1.7.0.255': 'Active power import', '1.0.2.7.0.255': 'Active power export', '1.0.9.7.0.255': 'Apparent power import',
+  '1.0.13.7.0.255': 'Power factor', '1.0.14.7.0.255': 'Frequency', '1.0.91.7.0.255': 'Neutral current',
+  '1.0.1.8.0.255': 'Active energy import', '1.0.2.8.0.255': 'Active energy export',
+  '1.0.9.8.0.255': 'Apparent energy import', '1.0.10.8.0.255': 'Apparent energy export',
+};
+const nf3 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+const fmtReading = r => typeof r.value === 'number' ? nf3.format(r.value) : (r.value_text ?? fmtVal(r.value));
+function obisParts(obis) { return String(obis).split('.').map(Number); }
+
+function meterInstant(ctx) {
+  const readings = ctx.m.latest_readings;
+  if (!readings.length) {
+    return empty('No readings yet.', can('operator') ? 'Queue an instant values read with "Read now" above.' : '');
+  }
+  const phase = { r: [], y: [], b: [] }, totals = [], energy = [], other = [];
+  for (const r of readings) {
+    const [a, c, d] = (p => [p[0], p[2], p[3]])(obisParts(r.obis));
+    if (a === 1 && c >= 21 && c <= 80) {
+      const k = c <= 40 ? 'r' : c <= 60 ? 'y' : 'b';
+      phase[k].push({ ...r, q: (c - 1) % 20 + 1 });
+    } else if (a === 1 && d === 8) energy.push(r);
+    else if (a === 1 && (d === 7 || c === 14 || c === 13 || c === 91)) totals.push(r);
+    else other.push(r);
+  }
+  const label = r => r.name || (r.q && QTY[r.q]) || TOTAL_NAMES[r.obis] || r.obis;
+  const line = r => h('div', { class: 'reading' },
+    h('span', { class: 'reading-name', title: r.obis }, label(r)),
+    h('span', { class: 'reading-val' }, fmtReading(r), r.unit ? h('span', { class: 'unit' }, ' ' + r.unit) : null),
+    h('span', { class: 'reading-ts' }, fmtTime(r.ts)));
+  const cards = [];
+  for (const [k, name, ln] of PHASES) {
+    if (!phase[k].length) continue;
+    const rs = phase[k].sort((x, y) => (QTY_ORDER.indexOf(x.q) + 1 || 99) - (QTY_ORDER.indexOf(y.q) + 1 || 99));
+    cards.push(h('section', { class: 'phase-card ph-' + k },
+      h('div', { class: 'phase-head' }, h('span', { class: 'ph-dot' }), h('strong', {}, name), h('span', { class: 'muted small' }, ln)),
+      rs.map(line)));
+  }
+  const group = (title, rs) => rs.length ? h('section', { class: 'phase-card ph-none' },
+    h('div', { class: 'phase-head' }, h('strong', {}, title)), rs.map(line)) : null;
+  const newest = readings.reduce((a, r) => (r.ts > a ? r.ts : a), '');
+  return h('div', {},
+    h('p', { class: 'muted small' }, 'Latest stored value of each object, each with its own read time (meter time zone). Newest read: ',
+      fmtTime(newest), '.'),
+    cards.length ? h('div', { class: 'phase-grid' }, cards) : null,
+    h('div', { class: 'phase-grid' }, group('Totals', totals), group('Energy registers', energy)),
+    other.length ? [h('div', { class: 'section-title' }, 'Other objects'), table([
+      ['OBIS', r => h('span', { class: 'mono' }, r.obis)], ['Name', r => r.name || ''],
+      ['Value', r => fmtReading(r), 'num'], ['Unit', r => r.unit || ''], ['Read at', r => fmtTime(r.ts)],
+    ], other)] : null);
+}
+
+// --- tab: load profile
+// 'YYYY-MM-DDTHH:MM' of an ISO time moved by ms, in the ISO time's own offset (the meter time zone)
+function shiftLocal(iso, ms) {
+  const m = String(iso).match(/([+-])(\d\d):(\d\d)$/);
+  const off = m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 0;
+  return new Date(Date.parse(iso) + ms + off * 60000).toISOString().slice(0, 16);
+}
+function niceRange(lo, hi, count = 4) {
+  if (lo >= 0 && lo < hi * 0.5) lo = 0;
+  if (hi === lo) { hi = lo + 1; lo = lo > 0 ? lo - 1 : lo; }
+  const raw = (hi - lo) / count, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(x => x * mag).find(x => x >= raw);
+  const ticks = [];
+  for (let v = Math.floor(lo / step) * step; v <= hi + step * 0.999; v += step) ticks.push(+v.toFixed(10));
+  return ticks;
+}
+// Line over time; points [{t (ms), v, label}] ascending; the line breaks over gaps
+function timeChart(points, name, unit) {
+  return chartBox(`${name} over time`, w => {
+    const H = 240, L = 56, R = 14, T = 10, B = 24, iw = w - L - R, ih = H - T - B;
+    const ticks = niceRange(Math.min(...points.map(p => p.v)), Math.max(...points.map(p => p.v)));
+    const lo = ticks[0], hi = ticks[ticks.length - 1];
+    const t0 = points[0].t, t1 = points[points.length - 1].t;
+    const x = t => L + (t1 === t0 ? iw / 2 : ((t - t0) / (t1 - t0)) * iw), y = v => T + ih - ((v - lo) / (hi - lo)) * ih;
+    const svg = s('svg', { viewBox: `0 0 ${w} ${H}`, width: w, height: H, class: 'viz' });
+    ticks.forEach(tk => svg.append(s('line', { x1: L, x2: w - R, y1: y(tk), y2: y(tk), class: tk === lo ? 'axis-line' : 'grid' }),
+      s('text', { x: L - 6, y: y(tk) + 4, class: 'tick', 'text-anchor': 'end' }, nf3.format(tk))));
+    const nLab = Math.max(2, Math.floor(iw / 110));
+    for (let i = 0; i < nLab; i++) {
+      const p = points[Math.round(i * (points.length - 1) / (nLab - 1))];
+      svg.append(s('text', { x: x(p.t), y: H - 6, class: 'tick', 'text-anchor': i === 0 ? 'start' : i === nLab - 1 ? 'end' : 'middle' },
+        p.label.slice(5, 16).replace('T', ' ')));
+    }
+    const steps = points.slice(1).map((p, i) => p.t - points[i].t).sort((a, b) => a - b);
+    const gap = (steps[Math.floor(steps.length / 2)] || 0) * 1.5;
+    let d = '';
+    points.forEach((p, i) => { d += (i && p.t - points[i - 1].t <= gap ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1); });
+    svg.append(s('path', { d, class: 'line' }));
+    if (points.length <= 60) points.forEach(p => svg.append(s('circle', { cx: x(p.t), cy: y(p.v), r: 3, class: 'dot' })));
+    const cross = s('line', { y1: T, y2: T + ih, class: 'crosshair', visibility: 'hidden' });
+    const mark = s('circle', { r: 4.5, class: 'dot', visibility: 'hidden' });
+    svg.append(cross, mark);
+    const hit = s('rect', { x: L, y: T, width: iw, height: ih, class: 'hit' });
+    hit.addEventListener('mousemove', e => {
+      const box = svg.getBoundingClientRect(), px = (e.clientX - box.left) * (w / box.width);
+      const t = t0 + ((px - L) / iw) * (t1 - t0);
+      let best = points[0];
+      for (const p of points) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+      cross.setAttribute('x1', x(best.t)); cross.setAttribute('x2', x(best.t)); cross.setAttribute('visibility', 'visible');
+      mark.setAttribute('cx', x(best.t)); mark.setAttribute('cy', y(best.v)); mark.setAttribute('visibility', 'visible');
+      showTip(e, best.label.slice(0, 16).replace('T', ' '), [['m-good', name, nf3.format(best.v) + (unit ? ' ' + unit : '')]]);
+    });
+    hit.addEventListener('mouseleave', () => { hideTip(); cross.setAttribute('visibility', 'hidden'); mark.setAttribute('visibility', 'hidden'); });
+    svg.append(hit);
+    return svg;
+  });
+}
+
+async function meterProfile(ctx) {
+  const { serial, m } = ctx;
+  const path = `/meters/${enc(serial)}/load-profile`;
+  const [recent, objs] = await Promise.all([api('GET', path + qs({ limit: 200 })),
+    api('GET', `/models/${enc(m.model)}/objects?limit=10000`).catch(() => ({ items: [] }))]);
+  const names = Object.fromEntries(objs.items.map(o => [o.obis, o.name]));
+  const opRead = can('operator');
+  if (!recent.items.length) {
+    const b = opRead ? h('button', { type: 'button', class: 'primary', onclick: () => ctx.queueRead(b, 'profile') },
+      icon('play', 'sm'), 'Read load profile') : null;
+    return h('div', {}, empty('No load profile stored yet.', opRead ? 'A profile read fetches it from the meter.' : ''),
+      b ? h('div', { class: 'actions' }, b) : null);
+  }
+  const profiles = [...new Set(recent.items.map(r => r.profile_obis))];
+  const latest = recent.items[0].ts;
+  const prof = select(profiles.map(p => [p, names[p] ? `${names[p]} (${p})` : p]), profiles[0]);
+  const from = h('input', { type: 'datetime-local', value: shiftLocal(latest, -86400000) });
+  const to = h('input', { type: 'datetime-local', value: shiftLocal(latest, 60000) });
+  const span = h('div', { class: 'seg sm' }, [['1 day', 1], ['7 days', 7], ['30 days', 30]].map(([l, days]) =>
+    h('button', { type: 'button', onclick: () => { from.value = shiftLocal(latest, -days * 86400000); to.value = shiftLocal(latest, 60000); load(); } }, l)));
+  const channel = select([], '');
+  const out = h('div', {}, skeleton());
+  const params = () => ({ profile: prof.value, from: from.value, to: to.value });
+  let rows = [];
+  function draw() {
+    const ch = channel.value;
+    const pts = rows.filter(r => typeof r.vals[ch] === 'number').map(r => ({ t: Date.parse(r.ts), v: r.vals[ch], label: r.ts }));
+    const unit = rows.find(r => r.units && r.units[ch])?.units[ch] || '';
+    const chans = channel.options.length ? [...channel.options].map(o => o.value) : [];
+    const tbl = table([['Time', r => fmtTime(r.ts)],
+      ...chans.map(c => [`${names[c] || c}${rows.find(r => r.units && r.units[c]) ? ' (' + rows.find(r => r.units && r.units[c]).units[c] + ')' : ''}`,
+        r => typeof r.vals[c] === 'number' ? nf3.format(r.vals[c]) : fmtVal(r.vals[c]), 'num'])], rows, 'No rows in this range.');
+    out.replaceChildren(
+      pts.length ? h('section', { class: 'panel' }, h('div', { class: 'card-head' },
+        h('div', {}, h('h2', {}, names[ch] || ch), h('div', { class: 'muted small' }, `${pts.length} intervals`, unit ? ' · ' + unit : ''))),
+      legend([['m-good', (names[ch] || ch) + (unit ? ' (' + unit + ')' : '')]]), timeChart(pts, names[ch] || ch, unit))
+        : rows.length ? empty('This channel has no numeric values in the range.') : null,
+      tbl);
+  }
+  async function load() {
+    out.replaceChildren(skeleton());
+    const d = await api('GET', path + qs({ ...params(), limit: 5000 }));
+    rows = d.items.slice().reverse();
+    const chans = [...new Set(rows.flatMap(r => Object.keys(r.vals || {})))];
+    const keep = chans.includes(channel.value) ? channel.value : chans[0];
+    channel.replaceChildren(...chans.map(c => h('option', { value: c, selected: c === keep ? true : null }, names[c] ? `${names[c]} (${c})` : c)));
+    draw();
+    if (d.next) toast('Showing the first 5000 intervals of this range: narrow it to see the rest.', 'info');
+  }
+  const reload = () => load().catch(e => { if (e.status !== 401) out.replaceChildren(errorState(e.message, reload)); });
+  [prof, from, to].forEach(el => el.addEventListener('change', reload));
+  channel.addEventListener('change', draw);
+  const exp = csvBtn(b => downloadCsv(b, path, params(), `load-profile-${serial}.csv`));
+  let readRange = null;
+  if (opRead) {
+    readRange = h('button', { type: 'button', title: 'Read this range from the meter again',
+      onclick: () => ctx.queueRead(readRange, 'profile', { from: from.value || undefined, to: to.value || undefined }) },
+    icon('play', 'sm'), 'Read range from meter');
+  }
+  reload();
+  return h('div', {},
+    h('div', { class: 'panel toolbar' }, profiles.length > 1 ? field('Profile', prof) : null, field('From', from), field('To', to),
+      h('div', { class: 'field' }, 'Quick range', span), field('Channel', channel), h('div', { class: 'toolbar-end' }, readRange, exp)),
+    out);
+}
+
+// --- tab: events
+function meterEvents(ctx) {
+  const sev = select([['', 'Any severity'], ['error', 'error'], ['warning', 'warning'], ['info', 'info']], '');
+  const kind = h('input', { placeholder: 'e.g. link_error' });
+  const from = h('input', { type: 'datetime-local' }), to = h('input', { type: 'datetime-local' });
+  const list = h('div');
+  const params = () => ({ serial: ctx.serial, severity: sev.value, kind: kind.value.trim(), from: from.value, to: to.value });
+  const refresh = () => list.replaceChildren(pagedList('/events', params(), EVENT_COLUMNS, 'No events match.'));
+  [sev, kind, from, to].forEach(el => el.addEventListener('change', refresh));
+  refresh();
+  return h('div', {}, h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), field('From', from), field('To', to),
+    h('div', { class: 'toolbar-end' }, csvBtn(b => downloadCsv(b, '/events', params(), `events-${ctx.serial}.csv`)))), list);
+}
+
+// --- tab: DLMS settings
+async function meterSettings(ctx) {
+  const { serial, m } = ctx;
+  const [models, devices] = await Promise.all([api('GET', '/models?limit=1000'), boardIds()]);
   const form = meterForm(m, models.items.map(x => x.model), devices, false);
   const box = msgBox();
   const save = h('button', { type: 'submit', class: 'primary' }, 'Save changes');
@@ -1080,94 +1527,98 @@ async function viewMeter(serial) {
     });
   } }, h('h2', {}, 'DLMS and installation settings'), form.node,
     can('operator') ? h('div', { class: 'actions' }, save) : null, box);
-
-  const ident = h('section', { class: 'panel' }, h('div', { class: 'ident' },
-    h('div', { class: 'ident-main' }, h('span', { class: 'ident-icon' }, icon('meter')),
-      h('div', {}, h('div', { class: 'ident-title mono' }, serial),
-        h('div', { class: 'muted small' }, m.model, m.location ? ' · ' + m.location : ''))),
-    h('div', { class: 'ident-facts' },
-      h('div', { class: 'fact' }, h('span', {}, 'Link'), h('span', {}, onlinePill(m.online),
-        m.last_seen_at ? h('span', { class: 'muted small' }, ' ', fmtTime(m.last_seen_at)) : null)),
-      h('div', { class: 'fact' }, h('span', {}, 'Last read'), h('span', {}, statusBadge(m.read_status), ' ',
-        h('span', { class: 'muted small' }, fmtTime(m.last_read_at)))),
-      h('div', { class: 'fact' }, h('span', {}, 'Board'), h('span', { class: 'mono' }, m.device_id || '—')),
-      h('div', { class: 'fact' }, h('span', {}, 'State'), h('span', {}, enabledPill(m.enabled))))));
-
-  const status = panel('Status', h('dl', { class: 'kv' },
-    h('dt', {}, 'Last error'), h('dd', {}, m.last_error ? `${fmtTime(m.last_error_at)} ${m.last_error}` : h('span', { class: 'muted' }, 'none')),
-    h('dt', {}, 'Clock drift'), h('dd', {}, m.clock_drift_s === null ? h('span', { class: 'muted' }, 'not checked') :
-      `${Math.round(m.clock_drift_s)} s (checked ${fmtTime(m.clock_checked_at)})`),
-    h('dt', {}, 'Trace'), h('dd', {}, m.trace_until ? badge('on until ' + fmtTime(m.trace_until), 'info') : 'off'),
-    h('dt', {}, 'Groups'), h('dd', {}, m.groups.length ? m.groups.map((g, i) =>
-      [i ? ', ' : '', h('a', { href: '#/groups/' + enc(g) }, g)]) : h('span', { class: 'muted' }, 'none'))));
-
-  // actions (operator)
-  let actions = null;
+  let cache = null;
   if (can('operator')) {
-    const abox = msgBox();
-    const kind = select([['instant', 'Instant values'], ['profile', 'Load profile'], ['clock', 'Clock'],
-      ['objects', 'Object list']], 'instant');
-    const from = h('input', { type: 'datetime-local' });
-    const to = h('input', { type: 'datetime-local' });
-    const range = h('div', { class: 'row', hidden: true }, field('From (empty: after the last stored row)', from),
-      field('To (empty: now)', to));
-    kind.addEventListener('change', () => { range.hidden = kind.value !== 'profile'; });
-    const readBtn = h('button', { type: 'button', class: 'primary', onclick: () => run(readBtn, abox, async () => {
-      const body = { kind: kind.value };
-      if (kind.value === 'profile') { if (from.value) body.from = from.value; if (to.value) body.to = to.value; }
-      const j = await api('POST', `/meters/${enc(serial)}/jobs`, body);
-      await checkService();
-      abox.show(`Read queued (job ${j.job_id}). ` + (serviceOk
-        ? 'The HES service runs it; the job list below follows it.'
-        : 'The HES service is not running: the read waits until it runs (see the banner above).'), 'info');
-      loadJobs();
-    }) }, icon('play', 'sm'), 'Read now');
-    const hours = h('input', { type: 'number', min: 0.1, max: 72, step: 0.5, value: 2 });
-    const traceOn = h('button', { type: 'button', onclick: () => run(traceOn, abox, async () => {
-      await api('POST', `/meters/${enc(serial)}/trace`, { hours: Number(hours.value) });
-      route();
-    }) }, 'Trace on');
-    const traceOff = h('button', { type: 'button', onclick: () => run(traceOff, abox, async () => {
-      await api('POST', `/meters/${enc(serial)}/trace`, { off: true });
-      route();
-    }) }, 'Trace off');
+    const cbox = msgBox();
     const forget = h('button', { type: 'button', onclick: async () => {
       if (!await ask('Forget cached layout?', `Drop the cached profile columns and scalers of ${serial}? The next read fetches them again (slower).`,
         { ok: 'Forget layout' })) return;
-      run(forget, abox, async () => {
+      run(forget, cbox, async () => {
         const r = await api('POST', `/meters/${enc(serial)}/forget-layout`);
-        abox.show(`Dropped ${r.profile_column_lists} profile column list(s) and ${r.scalers} scaler(s).`, 'info');
+        cbox.show(`Dropped ${r.profile_column_lists} profile column list(s) and ${r.scalers} scaler(s).`, 'info');
       });
     } }, 'Forget cached layout');
-    actions = panel('Read and diagnose',
-      h('div', { class: 'row' }, field('Read', kind), readBtn), range,
-      h('div', { class: 'row actions' }, field('Trace hours (max 72)', hours), traceOn, traceOff, forget), abox);
+    cache = panel('Cached meter layout', h('p', { class: 'muted small' },
+      'The HES keeps the profile columns and scalers it read from this meter. Forget them after a firmware change or wrong scaled values.'),
+    forget, cbox);
   }
-
-  const jobsWrap = h('div');
-  async function loadJobs() {
-    const j = await api('GET', '/jobs' + qs({ serial, limit: 10 }));
-    jobsWrap.replaceChildren(table([
-      ['Job', x => x.job_id, 'num'], ['Kind', x => x.kind], ['Status', x => jobBadge(x.status)],
-      ['Created', x => fmtTime(x.created_at)], ['Finished', x => fmtTime(x.finished_at)],
-      ['By', x => x.schedule ? 'schedule ' + x.schedule : `${x.source}${x.requested_by ? ':' + x.requested_by : ''}`],
-      ['Error', x => x.error || '', 'wrap'],
-    ], j.items, 'No jobs yet.'));
-  }
-  await loadJobs();
-  live(loadJobs);
-
-  const readings = table([
-    ['OBIS', r => h('span', { class: 'mono' }, r.obis)], ['Name', r => r.name || ''],
-    ['Value', r => r.value ?? r.value_text ?? '', 'num'], ['Unit', r => r.unit || ''], ['Read at', r => fmtTime(r.ts)],
-  ], m.latest_readings, 'No readings yet.');
-
-  return h('div', {},
-    pageHead('Meter ' + serial, { back: ['#/meters', 'Meter inventory'] }),
-    ident, h('div', { class: 'grid-2' }, status, actions), settings,
-    h('div', { class: 'section-title' }, 'Recent jobs'), jobsWrap,
-    h('div', { class: 'section-title' }, 'Latest readings'), readings);
+  return h('div', {}, settings, cache);
 }
+
+// --- tab: communication (frame traces, operator)
+async function meterComms(ctx) {
+  const { serial, m } = ctx;
+  const abox = msgBox();
+  const hours = h('input', { type: 'number', min: 0.1, max: 72, step: 0.5, value: 2 });
+  const traceOn = h('button', { type: 'button', onclick: () => run(traceOn, abox, async () => {
+    const r = await api('POST', `/meters/${enc(serial)}/trace`, { hours: Number(hours.value) });
+    toast(`Trace on until ${fmtTime(r.trace_until)}.`, 'ok');
+    route();
+  }) }, 'Trace on');
+  const traceOff = h('button', { type: 'button', onclick: () => run(traceOff, abox, async () => {
+    await api('POST', `/meters/${enc(serial)}/trace`, { off: true });
+    toast('Trace off.', 'ok');
+    route();
+  }) }, 'Trace off');
+  const ctl = panel('Frame trace', h('p', { class: 'muted small' },
+    'While the trace is on, the HES stores every DLMS frame it sends to and gets from this meter. State: ',
+    m.trace_until ? badge('on until ' + fmtTime(m.trace_until), 'info') : badge('off', 'plain'), '.'),
+  h('div', { class: 'row' }, field('Trace hours (max 72)', hours), traceOn, traceOff), abox);
+  const visits = await api('GET', `/meters/${enc(serial)}/traces?limit=50`);
+  const frames = h('div');
+  let picked = null;
+  function openVisit(v) {
+    picked = v.visit_id;
+    visitList.replaceChildren(visitTable());
+    frames.replaceChildren(h('div', { class: 'section-title' }, `Frames of session ${fmtTime(v.start)} (${v.frames})`),
+      pagedList(`/meters/${enc(serial)}/traces/${enc(v.visit_id)}`, {}, [
+        ['#', f => f.seq, 'num'], ['Time', f => String(f.ts).slice(11, 23)],
+        ['+ms', f => f.ms_since_previous ?? '', 'num'],
+        ['Dir', f => badge(f.dir === 'tx' ? 'HES → meter' : 'meter → HES', f.dir === 'tx' ? 'info plain' : 'plain')],
+        ['Bytes', f => f.bytes, 'num'], ['Job', f => f.job_id ?? '', 'num'],
+        ['Frame (hex)', f => h('span', { class: 'mono small' }, f.frame), 'details'],
+      ], 'No frames.'));
+  }
+  const visitTable = () => table([
+    ['Session start', v => h('button', { type: 'button', class: 'link' + (v.visit_id === picked ? ' strong' : ''), onclick: () => openVisit(v) }, fmtTime(v.start))],
+    ['Seconds', v => v.seconds, 'num'], ['Frames', v => v.frames, 'num'], ['Sent', v => v.tx, 'num'], ['Received', v => v.rx, 'num'],
+    ['Jobs', v => v.jobs, 'num'],
+  ], visits.items, 'No traced sessions. Turn the trace on, then read the meter.');
+  const visitList = h('div', {}, visitTable());
+  if (visits.items.length) openVisit(visits.items[0]);
+  return h('div', {}, ctl, h('div', { class: 'section-title' }, 'Traced sessions (newest first)'), visitList, frames);
+}
+
+// --- tab: jobs
+function meterJobs(ctx) {
+  const status = select([['', 'Any status'], 'queued', 'running', 'done', 'failed', 'cancelled'], '');
+  const kind = select([['', 'Any kind'], ...READ_KIND_OPTIONS], '');
+  const list = h('div');
+  const params = () => ({ serial: ctx.serial, status: status.value, kind: kind.value });
+  const refresh = () => list.replaceChildren(pagedList('/jobs', params(), JOB_COLUMNS, 'No jobs match.'));
+  [status, kind].forEach(el => el.addEventListener('change', refresh));
+  refresh();
+  // live: reload the first page only while nothing past it is shown
+  ctx.live(async () => { if (list.firstChild && !list.firstChild.morePages()) refresh(); });
+  return h('div', {}, h('div', { class: 'panel toolbar' }, field('Status', status), field('Kind', kind),
+    h('div', { class: 'toolbar-end' }, csvBtn(b => downloadCsv(b, '/jobs', params(), `jobs-${ctx.serial}.csv`)))), list);
+}
+
+// --- tab: activity (audit entries for this meter, admin)
+function meterActivity(ctx) {
+  return h('div', {}, h('p', { class: 'muted small' }, 'Changes, reads and refused attempts on this meter from the API and the CLI.'),
+    pagedList('/audit', { target: ctx.serial }, [
+      ['Time', a => fmtTime(a.ts)], ['Who', a => a.actor], ['Action', a => h('span', { class: 'mono' }, a.action)],
+      ['Result', a => a.ok ? badge('done', 'ok') : badge('refused', 'bad')],
+      ['Details', a => a.details ? h('span', { class: 'mono small' }, JSON.stringify(a.details)) : '', 'details'],
+      ['Via', a => a.source],
+    ], 'No entries for this meter.'));
+}
+
+const METER_TAB_VIEWS = {
+  overview: meterOverview, instant: meterInstant, profile: meterProfile, events: meterEvents,
+  settings: meterSettings, comms: meterComms, jobs: meterJobs, activity: meterActivity,
+};
 
 // ------------------------------------------------------------------ groups
 async function viewGroups() {
