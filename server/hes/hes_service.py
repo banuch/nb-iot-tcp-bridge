@@ -91,6 +91,11 @@ UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Un
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "objects": 3}
+# IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
+# scaler_profile). Block load verified on the AVON meter; the others are the standard's.
+SCALER_PROFILES = {"1.0.99.1.0.255": "1.0.94.91.4.255",      # block load
+                   "1.0.99.2.0.255": "1.0.94.91.5.255",      # daily load
+                   "1.0.98.1.0.255": "1.0.94.91.6.255"}      # billing
 
 
 # ---------------- value helpers ----------------------------------------------
@@ -159,6 +164,7 @@ class Service:
         rh, rp = cfg.router.rsplit(":", 1)
         self.router = (rh, int(rp))
         self.online = set()
+        self.linked = set()          # meter_ids whose DLMS link a worker still holds
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -392,12 +398,14 @@ class Service:
         Returns a visit dict, None when nothing is claimable, or 'retry' on a lost race."""
         with self.lock:
             online = list(self.online)
+            linked = list(self.linked)
         if not online:
             return None
         with conn.transaction():
             row = conn.execute(
                 """SELECT m.meter_id FROM meters m JOIN devices d USING (device_id)
                    WHERE m.enabled AND d.enabled AND m.device_id = ANY(%s)
+                     AND NOT m.meter_id = ANY(%s)       -- a worker is still closing its link
                      AND EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id
                                  AND j.status = 'queued' AND j.due_at <= now())
                      AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.status = 'running')
@@ -405,7 +413,7 @@ class Service:
                                AND j.status = 'queued' AND j.due_at <= now()) DESC,
                             (SELECT min(j.due_at) FROM jobs j WHERE j.meter_id = m.meter_id
                                AND j.status = 'queued' AND j.due_at <= now())
-                   LIMIT 1 FOR UPDATE OF m SKIP LOCKED""", (online,)).fetchone()
+                   LIMIT 1 FOR UPDATE OF m SKIP LOCKED""", (online, linked)).fetchone()
             if not row:
                 return None
             mid = row["meter_id"]
@@ -424,6 +432,8 @@ class Service:
                 """SELECT obis, class_id, name, read_group FROM model_objects
                    WHERE model = %s AND enabled ORDER BY sort""", (meter["model"],)).fetchall()
         jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
+        with self.lock:
+            self.linked.add(mid)         # until the link is closed, see worker()
         return {"meter": meter, "jobs": jobs, "objects": objects}
 
     def finish(self, conn, job, status, result=None, error=None):
@@ -745,7 +755,9 @@ class Service:
         try:
             w.read_attribute(obj, 4 if obj.objectType == ObjectType.DEMAND_REGISTER else 3)
         except GXDLMSException:
-            return                              # leave the column unscaled
+            # not readable (e.g. a block load channel missing from the object list): remember
+            # "no scaler" so later visits do not ask again; re-read after --layout-max-age-days
+            obj.scaler, obj.unit = 1, 255
         self.remember_scaler(m, obj)
 
     def profile_columns(self, w, m, pg, refresh=False):
@@ -770,9 +782,14 @@ class Service:
         m.setdefault("_new_columns", {})[obis] = cols
         return True
 
-    def read_scaler_profile(self, w, m):
+    def scaler_profile_of(self, m, obis):
+        if obis == m.get("instant_profile"):
+            return m.get("scaler_profile")
+        return SCALER_PROFILES.get(obis)
+
+    def read_scaler_profile(self, w, m, obis):
         """IS 15959 scaler profile: one row of [scaler, unit] per register column."""
-        sp = Entry(m["scaler_profile"], 7).obj
+        sp = Entry(obis, 7).obj
         self.profile_columns(w, m, sp)
         w.read_attribute(sp, 2)
         if not sp.buffer:
@@ -791,15 +808,18 @@ class Service:
         return n
 
     def profile_scalers(self, w, m, pg):
-        """Scalers for the profile's register columns: cache, then the scaler profile,
-        then one read per register still missing."""
+        """Scalers for the profile's register columns: cache, then its scaler profile (once
+        per visit), then one read per register still missing."""
         need = [o for o, co in pg.captureObjects
                 if co.attributeIndex == 2 and o.objectType in REGISTERS and not self.known_scaler(m, o)]
-        if need and m.get("scaler_profile"):
+        sp = self.scaler_profile_of(m, pg.logicalName)
+        tried = m.setdefault("_scaler_profiles_read", set())
+        if need and sp and sp not in tried:
+            tried.add(sp)
             try:
-                self.read_scaler_profile(w, m)
+                self.read_scaler_profile(w, m, sp)
             except GXDLMSException as ex:
-                log.info("meter %s: scaler profile %s not readable: %s", m["serial"], m["scaler_profile"], ex)
+                log.info("meter %s: scaler profile %s not readable: %s", m["serial"], sp, ex)
             need = [o for o in need if not self.known_scaler(m, o)]
         for o in need:
             self.apply_scaler(w, m, o, GXDLMSCaptureObject(2, 0))
@@ -868,7 +888,8 @@ class Service:
         rows, errors = [], {}
         now = datetime.now(timezone.utc)
         for o in objects:
-            if o["read_group"] != "profile":
+            # the model's instantaneous profile is read by instant jobs already
+            if o["read_group"] != "profile" or o["obis"] == m.get("instant_profile"):
                 continue
             try:
                 if params.get("from"):
@@ -884,8 +905,7 @@ class Service:
                     cols = e.obj.captureObjects
                     if not cols or cols[0][0].objectType != ObjectType.CLOCK:
                         raise ValueError("first capture object is not a clock")
-                    for obj, co in cols[1:]:
-                        self.apply_scaler(w, m, obj, co)
+                    self.profile_scalers(w, m, e.obj)
                     reply = GXReplyData()
                     w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
                                                                self.local_naive(end)), reply)
@@ -958,9 +978,16 @@ class Service:
                     if self.wake.wait(self.cfg.poll):
                         self.wake.clear()
                     continue
-                self.last_profile_rows(conn, visit["meter"])
-                self.load_layout(conn, visit["meter"])
-                self.run_visit(conn, visit)
+                try:
+                    self.last_profile_rows(conn, visit["meter"])
+                    self.load_layout(conn, visit["meter"])
+                    self.run_visit(conn, visit)
+                finally:
+                    # jobs are done before the closing DISC: only now may the meter be
+                    # claimed again (else the broker answers busy and the job waits)
+                    with self.lock:
+                        self.linked.discard(visit["meter"]["meter_id"])
+                    self.wake.set()
             except psycopg.Error as e:
                 log.error("worker %s: database error: %s", n, e)
                 if conn is not None:

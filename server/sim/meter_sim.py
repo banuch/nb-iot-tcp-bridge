@@ -272,6 +272,15 @@ class AvonMeter(FakeMeter):
         self.block = self._profile(bl["obis"], bl["columns"], fixed_registers=True)
         self.block.capturePeriod = bl["period"]
         self.block_row = bl["row"]
+        # meter load scales energies and currents; voltages and power factor stay as they are
+        self.block_scale = [self.scale if int(c[0].split(".")[2]) in (1, 5, 8, 9, 31, 51, 71) else 1.0
+                            for c in bl["columns"][1:]]
+        self.block_pf = [c[0].split(".")[2] == "13" for c in bl["columns"][1:]]
+        bsp = bl.get("scaler_profile")
+        if bsp:                              # block load channels' scalers (not in the object list)
+            self.block_scalers = self._profile(bsp["obis"], bsp["columns"], fixed_registers=True, untyped=True)
+            self.block_scalers.buffer[:] = [bsp["row"]]
+            self.block_scalers.entriesInUse = 1
         self.block.profileEntries = int(self.backfill.total_seconds() // bl["period"]) + 2
         self._scaler_row()
         self.next_block = None
@@ -310,27 +319,33 @@ class AvonMeter(FakeMeter):
             return None
         return obj
 
-    def _column_object(self, obis, cls, fixed_registers=False):
+    def _column_object(self, obis, cls, fixed_registers=False, own_clock=False):
         if obis in self.by_obis and not fixed_registers:
             return self.by_obis[obis]
         # not in the object list (e.g. the block load channels): an object of the class
         # the meter reports for the column
         if cls == 8:
-            return self.by_obis.get(obis) or GXDLMSClock(obis)
+            return GXDLMSClock(obis) if own_clock else self.by_obis.get(obis) or GXDLMSClock(obis)
         if cls == 1:
             return GXDLMSData(obis)
         if cls == 4:
             return GXDLMSExtendedRegister(obis)
         return GXDLMSRegister(obis)
 
-    def _profile(self, obis, columns, fixed_registers=False):
+    def _profile(self, obis, columns, fixed_registers=False, untyped=False):
+        """untyped: cell types come from the values (a scaler profile row with the
+        clock's [0, 255]); its column objects are its own, so other reads keep theirs."""
         pg = self.by_obis.get(obis)
         if pg is None:
             pg = FakeProfile(obis)
             self.by_obis[obis] = pg
         pg.captureObjects.clear()
         for c_obis, cls, attr in columns:
-            obj = lenient_types(self._column_object(c_obis, cls, fixed_registers))
+            obj = self._column_object(c_obis, cls, fixed_registers, own_clock=untyped)
+            if untyped:
+                obj.getDataType = lambda index: DataType.NONE
+            else:
+                obj = lenient_types(obj)
             pg.captureObjects.append((obj, GXDLMSCaptureObject(attr, 0)))
         pg.capturePeriod, pg.profileEntries = 0, 1
         return pg
@@ -388,8 +403,10 @@ class AvonMeter(FakeMeter):
         while self.next_block <= last:
             ts = self.next_block
             rng = random.Random(f"{ts.isoformat()}")
-            self.block.buffer.append([GXDateTime(ts)] + [int(v * (1 + rng.uniform(-0.05, 0.05)) * self.scale)
-                                                         if v else 0 for v in self.block_row])
+            row = [int(v * (1 + rng.uniform(-0.05, 0.05)) * f) if v else 0
+                   for v, f in zip(self.block_row, self.block_scale)]
+            row = [min(v, 1000) if pf else v for v, pf in zip(row, self.block_pf)]   # power factor <= 1
+            self.block.buffer.append([GXDateTime(ts)] + row)
             self.next_block += period
         del self.block.buffer[:-self.block.profileEntries]
         self.block.entriesInUse = len(self.block.buffer)
