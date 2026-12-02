@@ -531,6 +531,30 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("no inline script or style in the page (CSP would block it)",
           "<script>" not in r.text and "style=" not in client.get("/ui/").text
           and "<style" not in client.get("/ui/").text)
+    # ---------------------------------------------------------------- HES service state (the page's banner)
+    r = client.get("/service", headers=H(VIEW))
+    check("/service: never ran -> not ok, with the due jobs",
+          r.status_code == 200 and r.json()["ok"] is False and r.json()["state"] == "never"
+          and r.json()["due_jobs"] >= 1, r.text)
+    beat = """INSERT INTO schema_meta (key, value)
+              VALUES ('service', json_build_object('state', %s::text, 'at', now() - %s * interval '1 second',
+                                                   'host', 'h', 'pid', 1, 'every_s', 60, 'workers', 20)::text)
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"""
+    conn.execute(beat, ("running", 30))
+    r = client.get("/service", headers=H(VIEW))
+    check("/service: recent heartbeat -> ok, last_seen in --tz",
+          r.json()["ok"] is True and r.json()["message"] == "running" and r.json()["last_seen"].endswith("+05:30")
+          and 25 <= r.json()["age_s"] <= 40, r.text)
+    conn.execute(beat, ("running", 600))
+    r = client.get("/service", headers=H(VIEW))
+    check("/service: heartbeat 10 min old -> not ok (stopped or hung)",
+          r.json()["ok"] is False and "10 min" in r.json()["message"], r.text)
+    conn.execute(beat, ("stopped", 5))
+    r = client.get("/service", headers=H(VIEW))
+    check("/service: stopped -> not ok", r.json()["ok"] is False and r.json()["message"] == "the HES service was stopped",
+          r.text)
+    check("/service needs a token", client.get("/service").status_code == 401)
+    check("page has the banner slot", 'id="banner"' in client.get("/ui/").text)
     acts = {a: (oks.count(True), oks.count(False)) for a in ("set-meter", "group-add", "add-schedule", "set-device")
             for oks in [[x[4] for x in audit_rows(conn, a)]]}
     check("changes and refusals audited per action",

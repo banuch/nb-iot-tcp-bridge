@@ -1028,6 +1028,16 @@ class Service:
                      jobs, events, traces, audit)
         return jobs, events, traces, audit
 
+    def heartbeat(self, conn, state="running"):
+        """schema_meta 'service': this service's state and the database time of its last
+        scheduler pass (the API and the web page warn when it goes stale)."""
+        conn.execute("""INSERT INTO schema_meta (key, value)
+                        VALUES ('service', json_build_object('state', %s::text, 'at', now(), 'host', %s::text,
+                                                             'pid', %s::int, 'every_s', %s::int,
+                                                             'workers', %s::int)::text)
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""",
+                     (state, socket.gethostname(), os.getpid(), int(self.cfg.schedule_every), self.cfg.workers))
+
     def scheduler(self):
         conn = None
         next_prune = 0.0
@@ -1036,6 +1046,7 @@ class Service:
                 if conn is None or conn.closed:
                     conn = self.connect_db()
                 self.schedule(conn)
+                self.heartbeat(conn)
                 if self.cfg.prune_every > 0 and time.monotonic() >= next_prune:
                     self.prune(conn)
                     next_prune = time.monotonic() + self.cfg.prune_every * 3600
@@ -1082,6 +1093,11 @@ class Service:
                  self.cfg.workers, *self.router, self.cfg.broker_status)
         self.stop.wait()
         log.info("stopping (sessions in progress are requeued at the next start)")
+        try:
+            with self.connect_db() as conn:
+                self.heartbeat(conn, "stopped")
+        except psycopg.Error as e:
+            log.warning("could not record the stop: %s", e)
         deadline = time.monotonic() + 10
         for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))
