@@ -360,10 +360,16 @@ def main():
         conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE status = 'running'")
 
         # ---- running service: board comes online -> its waiting jobs run first
+        check("--once runs leave no service heartbeat",
+              not q(conn, "SELECT 1 FROM schema_meta WHERE key = 'service'"))
         svc = service("--link-events")
         th = threading.Thread(target=svc.run, daemon=True)
         th.start()
         time.sleep(1.5)
+        hb = q(conn, """SELECT value::jsonb->>'state', now() - (value::jsonb->>'at')::timestamptz < interval '1 minute',
+                               (value::jsonb->>'workers')::int > 0
+                        FROM schema_meta WHERE key = 'service'""")
+        check("running service records a heartbeat each scheduler pass", hb == [("running", True, True)], hb)
         dev3 = Board("DEV3")
         boards.append(dev3)
         end = time.monotonic() + 20
@@ -385,6 +391,8 @@ def main():
               st is False and lk == ["online", "offline"], (st, lk))
         svc.stop.set()
         th.join(15)
+        hb = q(conn, "SELECT value::jsonb->>'state' FROM schema_meta WHERE key = 'service'")
+        check("stopped service records the stop", hb == [("stopped",)], hb)
 
         # ---- retention
         mid = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M1'")[0][0]

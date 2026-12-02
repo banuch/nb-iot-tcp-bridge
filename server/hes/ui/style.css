@@ -35,6 +35,11 @@ nav a { color: var(--muted); padding: 2px 0; border-bottom: 2px solid transparen
 nav a.active { color: var(--text); border-bottom-color: var(--accent); text-decoration: none; }
 .who { color: var(--muted); font-size: 13px; }
 
+.banner {
+  padding: 10px 16px; background: var(--panel); color: var(--warn);
+  border-bottom: 2px solid var(--warn); font-weight: 600;
+}
+.banner .muted { font-weight: 400; }
 main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
 .panel > h1:first-child, .panel > h2:first-child { margin-top: 0; }

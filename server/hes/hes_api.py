@@ -305,6 +305,31 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
         """The token's name and role (the web page signs in with it)."""
         return {"name": p.name, "role": p.role}
 
+    @app.get("/service")
+    def service(_=Depends(viewer)):
+        """Is the HES service (hes_service.py) running? It records each scheduler pass
+        (every --schedule-every s); ok = running and seen within 3 passes (at least 3 min).
+        Queued reads wait while it is not running."""
+        with pool.connection() as conn:
+            row = conn.execute("""SELECT v, extract(epoch FROM now() - (v->>'at')::timestamptz)::float8
+                                  FROM (SELECT value::jsonb AS v FROM schema_meta WHERE key = 'service') s""").fetchone()
+            queued = conn.execute("SELECT count(*) FROM jobs WHERE status = 'queued' AND due_at <= now()").fetchone()[0]
+        if not row:
+            return {"ok": False, "state": "never", "last_seen": None, "age_s": None, "due_jobs": queued,
+                    "message": "the HES service has never run against this database"}
+        v, age = row
+        stale_after = max(3 * int(v.get("every_s") or 60), 180)
+        ok = v.get("state") == "running" and age <= stale_after
+        if ok:
+            msg = "running"
+        elif v.get("state") == "stopped":
+            msg = "the HES service was stopped"
+        else:
+            msg = f"no sign of the HES service for {int(age // 60)} min (stopped or hung)"
+        return {"ok": ok, "state": v.get("state"), "last_seen": cell(datetime.fromisoformat(v["at"]).astimezone(zone)),
+                "age_s": round(age), "host": v.get("host"), "pid": v.get("pid"), "workers": v.get("workers"),
+                "due_jobs": queued, "message": msg}
+
     @app.get("/health")
     def health():
         with pool.connection() as conn:

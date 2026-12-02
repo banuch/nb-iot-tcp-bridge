@@ -156,7 +156,28 @@ function pagedList(path, params, columns, empty) {
 function signOut(message) {
   sessionStorage.removeItem(TOKEN_KEY);
   me = null;
+  clearInterval(serviceTimer);
+  document.getElementById('banner').hidden = true;
   renderLogin(message);
+}
+
+// ------------------------------------------------------------------ HES service banner
+let serviceTimer = null;
+let serviceOk = true;
+
+async function checkService() {
+  const banner = document.getElementById('banner');
+  let s;
+  try { s = await api('GET', '/service'); } catch (e) { return; }
+  serviceOk = s.ok;
+  if (s.ok) { banner.hidden = true; return; }
+  banner.replaceChildren(
+    'HES service not running: queued reads wait until it runs',
+    s.due_jobs ? ` (${s.due_jobs} waiting).` : '.',
+    h('span', { class: 'muted' }, ' ', s.message[0].toUpperCase() + s.message.slice(1),
+      s.last_seen ? `, last seen ${fmtTime(s.last_seen)}` : '', '.',
+      can('operator') ? ' Start it on the server: systemctl enable --now hes-service' : ''));
+  banner.hidden = false;
 }
 
 function renderLogin(message) {
@@ -381,7 +402,10 @@ async function viewMeter(serial) {
       const body = { kind: kind.value };
       if (kind.value === 'profile') { if (from.value) body.from = from.value; if (to.value) body.to = to.value; }
       const j = await api('POST', `/meters/${enc(serial)}/jobs`, body);
-      abox.show(`Read queued (job ${j.job_id}). The HES service runs it; the job list below follows it.`, 'info');
+      await checkService();
+      abox.show(`Read queued (job ${j.job_id}). ` + (serviceOk
+        ? 'The HES service runs it; the job list below follows it.'
+        : 'The HES service is not running: the read waits until it runs (see the banner above).'), 'info');
       loadJobs();
     }) }, 'Read now');
     const hours = h('input', { type: 'number', min: 0.1, max: 72, step: 0.5, value: 2 });
@@ -827,6 +851,9 @@ async function start() {
   window.removeEventListener('hashchange', route);
   window.addEventListener('hashchange', route);
   route();
+  clearInterval(serviceTimer);
+  checkService();
+  serviceTimer = setInterval(checkService, 60000);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
