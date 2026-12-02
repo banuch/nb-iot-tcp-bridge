@@ -35,7 +35,9 @@ as the meter reports them (Wh, W, V ...), scaled.
 
 Operator and admin actions are written to the audit log, also when refused (wrong
 role, bad input, unknown meter, a read already running); secrets and passwords as ***.
-Interactive docs: /docs. The configuration web page (hes/ui/) is served at /ui/;
+GET /stats/summary, /stats/jobs, /stats/meters and /stats/events (viewer) count for the
+dashboard in the database; their answers are cached for 15 s.
+Interactive docs: /docs. The web page (hes/ui/) is served at /ui/;
 GET /me tells a token its name and role.
 Listens on 127.0.0.1 only by default: put a TLS proxy in front before opening it up.
 """
@@ -52,6 +54,7 @@ import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
@@ -155,7 +158,7 @@ def decode_cursor(text, n):
 
 # ---------------------------------------------------------------- app
 
-def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
+def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats_cache_s=15):
     zone = ZoneInfo(tz)
     export_lock = threading.Lock()
 
@@ -329,6 +332,204 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
         return {"ok": ok, "state": v.get("state"), "last_seen": cell(datetime.fromisoformat(v["at"]).astimezone(zone)),
                 "age_s": round(age), "host": v.get("host"), "pid": v.get("pid"), "workers": v.get("workers"),
                 "due_jobs": queued, "message": msg}
+
+    # ------------------------------------------------------------ dashboard statistics (read-only)
+    stats_cache, stats_lock = {}, threading.Lock()
+
+    def cached(key, build):
+        """Answer from a per-process cache for stats_cache_s seconds (many open dashboards,
+        one query)."""
+        if stats_cache_s <= 0:
+            return build()
+        now = monotonic()
+        with stats_lock:
+            hit = stats_cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+        value = build()
+        with stats_lock:
+            if len(stats_cache) > 256:
+                stats_cache.clear()
+            stats_cache[key] = (now + stats_cache_s, value)
+        return value
+
+    def dicts(conn, sql, vals=()):
+        cur = conn.execute(sql, vals)
+        names = [d.name for d in cur.description]
+        return [{n: cell(v) for n, v in zip(names, r)} for r in cur]
+
+    def rate(ok, bad):
+        return round(100.0 * ok / (ok + bad), 1) if ok + bad else None
+
+    def stats_range(start, end, default_back, max_span):
+        """from / to of a stats query (no offset -> --tz); default from: today 00:00
+        (default_back None) or now - default_back; default to: now."""
+        with pool.connection() as conn:
+            now, t0 = conn.execute("SELECT now(), date_trunc('day', now())").fetchone()
+        s = local(start) or (t0 if default_back is None else now - default_back)
+        e = local(end) or now
+        if e <= s:
+            raise HTTPException(400, "to must be after from")
+        if e - s > max_span:
+            raise HTTPException(400, f"at most {max_span.days} days")
+        return s, e
+
+    @app.get("/stats/summary")
+    def stats_summary(drift_s: int = Query(300, ge=1, description="clock drift threshold in seconds"),
+                      _=Depends(viewer)):
+        """Dashboard counts. Meters by link and last-read state (enabled meters), reads
+        finished today (since midnight in --tz) and the same stretch of yesterday (*_prev),
+        reads in progress and waiting, error / warning events of the last 24 h and the 24 h
+        before, meters whose last clock check is off by more than drift_s."""
+        def build():
+            with pool.connection() as conn:
+                as_of = conn.execute("SELECT now()").fetchone()[0]
+                meters = dicts(conn, """
+                    SELECT count(*) AS total, count(*) FILTER (WHERE enabled) AS enabled,
+                           count(*) FILTER (WHERE enabled AND online) AS online,
+                           count(*) FILTER (WHERE enabled AND online = false) AS offline,
+                           count(*) FILTER (WHERE enabled AND online IS NULL) AS link_unknown,
+                           count(*) FILTER (WHERE enabled AND read_status = 'ok') AS read_ok,
+                           count(*) FILTER (WHERE enabled AND read_status = 'partial') AS read_partial,
+                           count(*) FILTER (WHERE enabled AND read_status = 'error') AS read_error,
+                           count(*) FILTER (WHERE enabled AND read_status = 'never') AS read_never,
+                           count(*) FILTER (WHERE enabled AND last_read_at >= now() - interval '24 hours')
+                             AS read_24h
+                    FROM meters""")[0]
+                reads = dicts(conn, """
+                    SELECT count(*) FILTER (WHERE status = 'done' AND finished_at >= d.t0) AS done_today,
+                           count(*) FILTER (WHERE status = 'failed' AND finished_at >= d.t0) AS failed_today,
+                           count(*) FILTER (WHERE status = 'done' AND finished_at < now() - interval '1 day')
+                             AS done_prev,
+                           count(*) FILTER (WHERE status = 'failed' AND finished_at < now() - interval '1 day')
+                             AS failed_prev
+                    FROM jobs, (SELECT date_trunc('day', now()) AS t0) d
+                    WHERE finished_at >= d.t0 - interval '1 day' AND status IN ('done', 'failed')""")[0]
+                queue = dicts(conn, """
+                    SELECT count(*) FILTER (WHERE status = 'running') AS running,
+                           count(*) FILTER (WHERE status = 'queued' AND due_at <= now()) AS queued_due,
+                           count(*) FILTER (WHERE status = 'queued' AND due_at > now()) AS queued_later
+                    FROM jobs WHERE status IN ('queued', 'running')""")[0]
+                events = dicts(conn, """
+                    SELECT count(*) FILTER (WHERE severity = 'error' AND ts >= now() - interval '24 hours')
+                             AS errors_24h,
+                           count(*) FILTER (WHERE severity = 'error' AND ts < now() - interval '24 hours')
+                             AS errors_prev,
+                           count(*) FILTER (WHERE severity = 'warning' AND ts >= now() - interval '24 hours')
+                             AS warnings_24h,
+                           count(*) FILTER (WHERE severity = 'warning' AND ts < now() - interval '24 hours')
+                             AS warnings_prev
+                    FROM meter_events WHERE ts >= now() - interval '48 hours'""")[0]
+                clock = dicts(conn, """
+                    SELECT count(*) AS checked, count(*) FILTER (WHERE abs(c.drift_s) > %s) AS drifting
+                    FROM meters m CROSS JOIN LATERAL (
+                      SELECT drift_s FROM clock_checks cc WHERE cc.meter_id = m.meter_id ORDER BY ts DESC LIMIT 1) c
+                    WHERE m.enabled""", (drift_s,))[0]
+            reads["success_rate_today"] = rate(reads["done_today"], reads["failed_today"])
+            reads["success_rate_prev"] = rate(reads["done_prev"], reads["failed_prev"])
+            meters["coverage_24h"] = (round(100.0 * meters["read_24h"] / meters["enabled"], 1)
+                                      if meters["enabled"] else None)
+            clock["threshold_s"] = drift_s
+            return {"as_of": cell(as_of.astimezone(zone)), "meters": meters, "reads": reads, "queue": queue,
+                    "events": events, "clock": clock}
+        return cached(("summary", drift_s), build)
+
+    @app.get("/stats/jobs")
+    def stats_jobs(start: Optional[datetime] = Query(None, alias="from", description="default: today 00:00"),
+                   end: Optional[datetime] = Query(None, alias="to", description="default: now"),
+                   bucket: str = Query("hour", pattern="^(hour|day)$"), _=Depends(viewer)):
+        """Reads finished from..to: done / failed / cancelled per hour or day (every bucket,
+        also empty ones; buckets start at whole hours / midnights in --tz), and per read
+        kind with the median duration of the done ones. Hour buckets: at most 7 days; day
+        buckets: at most 92 days."""
+        def build():
+            s, e = stats_range(start, end, None, timedelta(days=7 if bucket == "hour" else 92))
+            p = {"b": bucket, "s": s, "e": e, "step": "1 " + bucket}
+            with pool.connection() as conn:
+                buckets = dicts(conn, """
+                    WITH b AS (SELECT t FROM generate_series(date_trunc(%(b)s, %(s)s::timestamptz),
+                                                             %(e)s::timestamptz, %(step)s::interval) t
+                               WHERE t < %(e)s)
+                    SELECT b.t AS start,
+                           count(j.job_id) FILTER (WHERE j.status = 'done') AS done,
+                           count(j.job_id) FILTER (WHERE j.status = 'failed') AS failed,
+                           count(j.job_id) FILTER (WHERE j.status = 'cancelled') AS cancelled
+                    FROM b LEFT JOIN jobs j
+                      ON j.finished_at >= greatest(b.t, %(s)s::timestamptz)
+                     AND j.finished_at < least(b.t + %(step)s::interval, %(e)s::timestamptz)
+                    GROUP BY b.t ORDER BY b.t""", p)
+                kinds = dicts(conn, """
+                    SELECT kind, count(*) FILTER (WHERE status = 'done') AS done,
+                           count(*) FILTER (WHERE status = 'failed') AS failed,
+                           count(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+                           round((percentile_cont(0.5) WITHIN GROUP (
+                                    ORDER BY extract(epoch FROM finished_at - started_at))
+                                  FILTER (WHERE status = 'done' AND started_at IS NOT NULL))::numeric, 1) AS median_s
+                    FROM jobs WHERE finished_at >= %s AND finished_at < %s
+                    GROUP BY kind ORDER BY kind""", (s, e))
+            for r in buckets + kinds:
+                r["success_rate"] = rate(r["done"], r["failed"])
+            totals = {x: sum(b[x] for b in buckets) for x in ("done", "failed", "cancelled")}
+            totals["success_rate"] = rate(totals["done"], totals["failed"])
+            return {"from": cell(s.astimezone(zone)), "to": cell(e.astimezone(zone)), "bucket": bucket,
+                    "buckets": buckets, "kinds": kinds, "totals": totals}
+        return cached(("jobs", start, end, bucket), build)
+
+    @app.get("/stats/meters")
+    def stats_meters(drift_s: int = Query(300, ge=1, description="clock drift threshold in seconds"),
+                     _=Depends(viewer)):
+        """Meters per model and per manufacturer (with how many are enabled, online and read
+        ok), and the 10 enabled meters whose last clock check is furthest off (> drift_s)."""
+        def build():
+            with pool.connection() as conn:
+                models = dicts(conn, """
+                    SELECT m.model, mm.manufacturer, count(*) AS meters,
+                           count(*) FILTER (WHERE m.enabled) AS enabled,
+                           count(*) FILTER (WHERE m.enabled AND m.online) AS online,
+                           count(*) FILTER (WHERE m.enabled AND m.read_status = 'ok') AS read_ok
+                    FROM meters m JOIN meter_models mm USING (model)
+                    GROUP BY m.model, mm.manufacturer ORDER BY count(*) DESC, m.model""")
+                drift = dicts(conn, """
+                    SELECT m.serial, c.drift_s, c.ts AS checked_at
+                    FROM meters m CROSS JOIN LATERAL (
+                      SELECT drift_s, ts FROM clock_checks cc WHERE cc.meter_id = m.meter_id ORDER BY ts DESC LIMIT 1) c
+                    WHERE m.enabled AND abs(c.drift_s) > %s ORDER BY abs(c.drift_s) DESC, m.serial LIMIT 10""",
+                              (drift_s,))
+            makers = {}
+            for r in models:
+                k = r["manufacturer"] or "(not set)"
+                t = makers.setdefault(k, {"manufacturer": k, "models": 0, "meters": 0, "enabled": 0, "online": 0,
+                                          "read_ok": 0})
+                t["models"] += 1
+                for x in ("meters", "enabled", "online", "read_ok"):
+                    t[x] += r[x]
+            return {"by_model": models,
+                    "by_manufacturer": sorted(makers.values(), key=lambda t: (-t["meters"], t["manufacturer"])),
+                    "clock_drift": drift, "drift_threshold_s": drift_s}
+        return cached(("meters", drift_s), build)
+
+    @app.get("/stats/events")
+    def stats_events(start: Optional[datetime] = Query(None, alias="from", description="default: 24 h ago"),
+                     end: Optional[datetime] = Query(None, alias="to", description="default: now"),
+                     _=Depends(viewer)):
+        """HES events from..to (at most 92 days) per severity and per kind (top 20)."""
+        def build():
+            s, e = stats_range(start, end, timedelta(days=1), timedelta(days=92))
+            with pool.connection() as conn:
+                sev = dicts(conn, """SELECT severity, count(*) AS events FROM meter_events
+                                     WHERE ts >= %s AND ts < %s GROUP BY severity""", (s, e))
+                kinds = dicts(conn, """
+                    SELECT kind, count(*) AS events, count(DISTINCT meter_id) AS meters,
+                           count(*) FILTER (WHERE severity = 'error') AS errors,
+                           count(*) FILTER (WHERE severity = 'warning') AS warnings,
+                           count(*) FILTER (WHERE severity = 'info') AS info
+                    FROM meter_events WHERE ts >= %s AND ts < %s
+                    GROUP BY kind ORDER BY count(*) DESC, kind LIMIT 20""", (s, e))
+            by_sev = {x: 0 for x in ("error", "warning", "info")}
+            by_sev.update({r["severity"]: r["events"] for r in sev})
+            return {"from": cell(s.astimezone(zone)), "to": cell(e.astimezone(zone)), "by_severity": by_sev,
+                    "by_kind": kinds}
+        return cached(("events", start, end), build)
 
     @app.get("/health")
     def health():
