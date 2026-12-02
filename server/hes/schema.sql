@@ -370,4 +370,21 @@ WHERE l.ts_net IS NULL AND c.d IS NOT NULL
   AND l.meter_id = c.meter_id AND l.profile_obis = c.profile_obis AND l.ts = c.ts;
 UPDATE load_profile SET ts_net = ts, time_src = 'none' WHERE ts_net IS NULL;
 
-INSERT INTO schema_meta VALUES ('version', '9') ON CONFLICT (key) DO UPDATE SET value = '9';
+-- ---- v10: billing and daily profiles ----------------------------------------------
+-- Daily (1.0.99.2.0.255) and billing (1.0.98.1.0.255) profile rows go to load_profile
+-- like the block load. A billing profile's time column is the billing date register
+-- (0.0.0.1.2.255); read up to now it also returns the open period's running values,
+-- stamped with the meter's current time: that row is kept here (one per meter and
+-- profile, replaced on each read), not in load_profile.
+CREATE TABLE IF NOT EXISTS billing_current (
+  meter_id     bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  profile_obis text NOT NULL,
+  ts           timestamptz NOT NULL,           -- meter time of the snapshot
+  ts_net       timestamptz NOT NULL,
+  vals         jsonb NOT NULL,
+  units        jsonb NOT NULL DEFAULT '{}',
+  received_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (meter_id, profile_obis)
+);
+
+INSERT INTO schema_meta VALUES ('version', '10') ON CONFLICT (key) DO UPDATE SET value = '10';

@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 9", r.status_code == 200 and r.json() == {"ok": True, "schema": 9}, r.text)
+    check("health: no token needed, schema 10", r.status_code == 200 and r.json() == {"ok": True, "schema": 10}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -893,6 +893,70 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("profile read in network time without a clock check: 409", r.status_code == 409, r.text)
     r = client.post("/meters/B2/jobs", headers=H(OPER), json={"kind": "profile", "from": "2026-12-01T10:00:00"})
     check("profile read in meter time (default): unchanged", r.status_code == 202, r.text)
+
+    # ---------------------------------------------------------------- billing and daily profiles
+    BILL, DAY = "1.0.98.1.0.255", "1.0.99.2.0.255"
+    for ts, kwh, md_t in (("2026-11-01 00:00+05:30", 1000, "2026-10-20T19:00:00+05:30"),
+                          ("2026-12-01 00:00+05:30", 1200, None)):
+        conn.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units, ts_net, drift_s, time_src)
+                        VALUES (%s, %s, %s, %s, '{"1.0.1.8.0.255": "Wh"}', %s::timestamptz + interval '12.5 s',
+                                -12.5, 'session')""",
+                     (ts, a1, BILL, json.dumps({"1.0.1.8.0.255": kwh, "1.0.1.6.0.255:5": md_t}), ts))
+    conn.execute("""INSERT INTO billing_current (meter_id, profile_obis, ts, ts_net, vals)
+                    VALUES (%s, %s, '2026-12-02 15:51+05:30', '2026-12-02 15:51:12.5+05:30', '{"1.0.1.8.0.255": 1250}')""",
+                 (a1, BILL))
+    for k in range(3):
+        conn.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
+                        VALUES (timestamptz '2026-11-30 00:00+05:30' + %s * interval '1 day', %s, %s, %s, '{}')""",
+                     (k, a1, DAY, json.dumps({"1.0.1.8.0.255": 2364000 + 100 * k, "1.0.9.8.0.255": 2449000 + 90 * k})))
+    r = client.get("/meters/A1/billing", headers=H(VIEW))
+    bl = r.json()["items"]
+    check("meter billing: closed periods newest first, billing profile only",
+          [x["ts"][:10] for x in bl] == ["2026-12-01", "2026-11-01"] and all(x["profile_obis"] == BILL for x in bl)
+          and bl[1]["vals"]["1.0.1.6.0.255:5"] == "2026-10-20T19:00:00+05:30", bl)
+    r = client.get("/meters/A1/billing/current", headers=H(VIEW))
+    check("meter billing current: the open period", r.json()["current"]["vals"] == {"1.0.1.8.0.255": 1250}, r.text)
+    check("meter billing current: none yet -> null",
+          client.get("/meters/B2/billing/current", headers=H(VIEW)).json() == {"current": None})
+    r = client.get("/meters/A1/daily", headers=H(VIEW), params={"from": "2026-12-01"})
+    check("meter daily: daily profile in range", [x["ts"][:10] for x in r.json()["items"]] == ["2026-12-02", "2026-12-01"], r.text)
+
+    r = client.get("/billing", headers=H(VIEW), params={"month": "2026-12"})
+    rows = {x["serial"]: x for x in r.json()["items"]}
+    check("fleet billing: one row per meter, A1 with its December row, others missing",
+          rows["A1"]["missing"] is False and rows["A1"]["vals"]["1.0.1.8.0.255"] == 1200
+          and rows["B2"]["missing"] is True and rows["B2"]["vals"] is None
+          and list(rows) == sorted(rows), r.text[:400])
+    r = client.get("/billing", headers=H(VIEW), params={"month": "2026-12", "missing": "true"})
+    check("fleet billing ?missing=true: only meters without a row",
+          "A1" not in [x["serial"] for x in r.json()["items"]] and "B2" in [x["serial"] for x in r.json()["items"]], r.text)
+    r = client.get("/billing", headers=H(VIEW), params={"month": "2026-12", "missing": "false", "format": "csv"})
+    lines = r.text.splitlines()
+    check("fleet billing csv: one column per register, values flattened",
+          lines[0] == "serial,model,location,ts,ts_net,time_src,missing,1.0.1.6.0.255:5,1.0.1.8.0.255"
+          and lines[1].startswith("A1,") and lines[1].endswith(",1200") and len(lines) == 2, r.text)
+    paged, _n = all_pages(client, "/billing", VIEW, month="2026-12", limit=1)
+    check("fleet billing: paging by 1 gives every meter once",
+          [x["serial"] for x in paged] == sorted({x["serial"] for x in paged}) and len(paged) == len(rows), paged)
+    check("fleet billing: bad month 422 / 400",
+          client.get("/billing", headers=H(VIEW), params={"month": "2026-1"}).status_code == 422
+          and client.get("/billing", headers=H(VIEW), params={"month": "2026-13"}).status_code == 400)
+    r = client.get("/daily", headers=H(VIEW), params={"date": "2026-12-01", "missing": "false"})
+    check("fleet daily: the day's snapshot", [(x["serial"], x["vals"]["1.0.1.8.0.255"]) for x in r.json()["items"]]
+          == [("A1", 2364100)], r.text)
+
+    conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
+    r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "profile", "profiles": [BILL, BILL, DAY]})
+    jp = q(conn, "SELECT params FROM jobs WHERE job_id = %s", r.json()["job_id"])[0][0]
+    check("profile read of chosen profiles: params.profiles (no duplicates)",
+          r.status_code == 202 and jp == {"profiles": [BILL, DAY]}, (r.text, jp))
+    check("profiles: bad OBIS 400, not for instant 400",
+          client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "profile", "profiles": ["x"]}).status_code == 400
+          and client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "instant", "profiles": [BILL]}).status_code == 400)
+    conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
+    r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["A1", "B2"], "kind": "profile", "profiles": [BILL]})
+    bp = [x[0] for x in q(conn, "SELECT params FROM jobs WHERE batch_id = %s", r.json()["batch_id"])]
+    check("bulk read with profiles", r.status_code == 202 and bp == [{"profiles": [BILL]}] * 2, (r.text, bp))
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

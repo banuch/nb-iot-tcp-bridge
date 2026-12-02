@@ -120,9 +120,23 @@ class FakeMeter(GXDLMSServer):
     def onDisconnected(self, connectionInfo): pass
 
 
+def row_time(cell):
+    """Time of a profile row: a clock cell (GXDateTime) or a billing date octet string."""
+    if isinstance(cell, GXDateTime):
+        return cell.value.replace(tzinfo=None)
+    b = bytes(cell) if isinstance(cell, (bytes, bytearray)) else b""
+    if len(b) == 12:
+        return datetime((b[0] << 8) | b[1], b[2], b[3], b[5], b[6], b[7])
+    return None
+
+
 class FakeProfile(GXDLMSProfileGeneric):
     """Gurux Python server 1.0.x filters by range with `tm >= start >= 0`, which fails on
-    datetimes (meter answers "hardware fault"). Do the range filter here instead."""
+    datetimes (meter answers "hardware fault"). Do the range filter here instead.
+    current_row: a callable giving the open billing period's row, appended to a range
+    read that reaches its time (like the AVON billing profile)."""
+
+    current_row = None
 
     def _GXDLMSProfileGeneric__getProfileGenericData(self, settings, e):
         if e.selector != 1 or e.parameters is None or e.rowEndIndex != 0:
@@ -130,7 +144,10 @@ class FakeProfile(GXDLMSProfileGeneric):
         arr = e.parameters
         start, end = (GXDLMSClient.changeType(arr[i], DataType.DATETIME).value.replace(tzinfo=None)
                       for i in (1, 2))
-        table = [r for r in self.buffer if start <= r[0].value.replace(tzinfo=None) <= end]
+        table = [r for r in self.buffer if (t := row_time(r[0])) is not None and start <= t <= end]
+        cur = self.current_row() if self.current_row else None
+        if cur is not None and start <= row_time(cur[0]) <= end:
+            table.append(cur)
         return self.getData(settings, e, table, None)        # all columns
 
 

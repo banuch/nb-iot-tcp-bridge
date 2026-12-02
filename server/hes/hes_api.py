@@ -72,7 +72,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 9
+API_SCHEMA_VERSION = 10
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -712,6 +712,104 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                         FROM load_profile""", where, vals, keys, True,
                     format, limit, cursor, f"load-profile-{serial}")
 
+    BILLING_PROFILE, DAILY_PROFILE = "1.0.98.1.0.255", "1.0.99.2.0.255"     # IS 15959
+
+    @app.get("/meters/{serial}/billing")
+    def meter_billing(serial: str, start: Optional[datetime] = Query(None, alias="from"),
+                      end: Optional[datetime] = Query(None, alias="to"),
+                      profile: Optional[str] = Query(None, pattern=r"^\d{1,3}(\.\d{1,3}){5}$",
+                                                     description=f"billing profile (default {BILLING_PROFILE})"),
+                      time: str = Query("meter", pattern="^(meter|network)$"),
+                      format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                      _=Depends(viewer)):
+        """Closed billing periods, newest first: ts is the billing date (meter time). The open
+        period's running values are at /meters/{serial}/billing/current."""
+        return load_profile(serial, start, end, profile or BILLING_PROFILE, time, format, limit, cursor)
+
+    @app.get("/meters/{serial}/billing/current")
+    def meter_billing_current(serial: str, profile: Optional[str] = Query(None, pattern=r"^\d{1,3}(\.\d{1,3}){5}$"),
+                              _=Depends(viewer)):
+        """The open billing period's values as of the last billing read (null: none yet)."""
+        with pool.connection() as conn:
+            mid, _model = meter_row(conn, serial)
+            cur = conn.execute("""SELECT ts, ts_net, profile_obis, vals, units, received_at FROM billing_current
+                                  WHERE meter_id = %s AND profile_obis = %s""", (mid, profile or BILLING_PROFILE))
+            names = [d.name for d in cur.description]
+            row = cur.fetchone()
+        return {"current": {n: cell(v) for n, v in zip(names, row)} if row else None}
+
+    @app.get("/meters/{serial}/daily")
+    def meter_daily(serial: str, start: Optional[datetime] = Query(None, alias="from"),
+                    end: Optional[datetime] = Query(None, alias="to"),
+                    time: str = Query("meter", pattern="^(meter|network)$"),
+                    format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                    _=Depends(viewer)):
+        """Daily load profile (midnight energy snapshots), newest first."""
+        return load_profile(serial, start, end, DAILY_PROFILE, time, format, limit, cursor)
+
+    def fleet_profile(obis, start, end, latest, group, model, q, missing, format, limit, cursor, filename):
+        """One row per meter (serial order) with its profile row in [start, end) meter time
+        (the latest or the first one), or none (missing). CSV: one column per channel."""
+        where, vals = [], []
+        if q:
+            where.append("m.serial LIKE %s"); vals.append(q.replace("\\", "\\\\").replace("%", "\\%")
+                                                           .replace("_", "\\_") + "%")
+        if group:
+            where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                    WHERE gm.meter_id = m.meter_id AND g.name = %s)"""); vals.append(group)
+        if model:
+            where.append("m.model = %s"); vals.append(model)
+        if missing is not None:
+            where.append("l.ts IS NULL" if missing else "l.ts IS NOT NULL")
+        cols = "l.vals, l.units"
+        lvals = [obis, start, end]
+        if format == "csv":
+            with pool.connection() as conn:
+                chans = [r[0] for r in conn.execute(
+                    """SELECT DISTINCT k FROM load_profile, jsonb_object_keys(vals) k
+                       WHERE profile_obis = %s AND ts >= %s AND ts < %s ORDER BY k LIMIT 300""", lvals).fetchall()]
+            cols = ", ".join(f"l.vals->>'{c}' AS \"{c}\"" for c in chans if re.fullmatch(r"[0-9.:]+", c)) or "l.vals"
+        return page(f"""SELECT m.serial, m.model, m.location, l.ts, coalesce(l.ts_net, l.ts) AS ts_net, l.time_src,
+                               l.ts IS NULL AS missing, {cols}, m.serial AS _k0
+                        FROM meters m LEFT JOIN LATERAL (
+                          SELECT ts, ts_net, time_src, vals, units FROM load_profile
+                          WHERE meter_id = m.meter_id AND profile_obis = %s AND ts >= %s AND ts < %s
+                          ORDER BY ts {'DESC' if latest else 'ASC'} LIMIT 1) l ON true""",
+                    where, lvals + vals, [("m.serial", "text")], False, format, limit, cursor, filename)
+
+    def month_range(month):
+        try:
+            y, mo = (int(x) for x in month.split("-"))
+            a = datetime(y, mo, 1, tzinfo=zone)
+        except ValueError:
+            raise HTTPException(400, "month must be YYYY-MM")
+        return a, (a + timedelta(days=32)).replace(day=1)
+
+    @app.get("/billing")
+    def billing(month: str = Query(..., pattern=r"^\d{4}-\d{2}$",
+                                   description="billing date in this month (meter time), e.g. 2026-12 for "
+                                               "the period closed on 1 December"),
+                group: Optional[str] = None, model: Optional[str] = None,
+                q: Optional[str] = Query(None, description="serial starts with this"),
+                missing: Optional[bool] = Query(None, description="true: only meters without a billing row; false: only with"),
+                profile: Optional[str] = Query(None, pattern=r"^\d{1,3}(\.\d{1,3}){5}$"),
+                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+        """Each meter's billing row of a month (the latest billing date in it), or missing."""
+        a, b = month_range(month)
+        return fleet_profile(profile or BILLING_PROFILE, a, b, True, group, model, q, missing,
+                             format, limit, cursor, f"billing-{month}")
+
+    @app.get("/daily")
+    def daily(date_: date = Query(..., alias="date", description="day (meter time)"),
+              group: Optional[str] = None, model: Optional[str] = None,
+              q: Optional[str] = Query(None, description="serial starts with this"),
+              missing: Optional[bool] = None,
+              format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+        """Each meter's daily snapshot of a day (the first one, normally midnight), or missing."""
+        a = datetime(date_.year, date_.month, date_.day, tzinfo=zone)
+        return fleet_profile(DAILY_PROFILE, a, a + timedelta(days=1), False, group, model, q, missing,
+                             format, limit, cursor, f"daily-{date_.isoformat()}")
+
     @app.get("/meters/{serial}/clock")
     def clock(serial: str, start: Optional[datetime] = Query(None, alias="from"),
               end: Optional[datetime] = Query(None, alias="to"),
@@ -912,6 +1010,9 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         time: str = Field("meter", pattern="^(meter|network)$",
                           description="from / to in meter time (the meter's clock), or network time: "
                                       "turned into meter time with the last clock check")
+        profiles: Optional[list[str]] = Field(None, max_length=20,
+                                              description="profile only: read just these profiles (OBIS), "
+                                                          "default all of the model's")
 
     class TraceRequest(BaseModel):
         hours: Optional[float] = Field(None, description=f"trace for this long (max {hes_cli.MAX_TRACE_HOURS})")
@@ -931,13 +1032,17 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             params["from"] = local(body.start).isoformat()
         if body.end:
             params["to"] = local(body.end).isoformat()
+        if body.profiles:
+            if any(not OBIS_RE.fullmatch(o) for o in body.profiles):
+                refuse(p, "enqueue", serial, details, 400, "profiles must be OBIS codes like 1.0.98.1.0.255")
+            params["profiles"] = list(dict.fromkeys(body.profiles))
         if params and body.kind != "profile":
-            refuse(p, "enqueue", serial, details, 400, "from / to only apply to profile reads")
+            refuse(p, "enqueue", serial, details, 400, "from / to / profiles only apply to profile reads")
         with pool.connection() as conn:
             row = conn.execute("SELECT meter_id FROM meters WHERE serial = %s", (serial,)).fetchone()
             if not row:
                 refuse(p, "enqueue", serial, details, 404, f"no meter {serial}")
-            if params and body.time == "network":
+            if (body.start or body.end) and body.time == "network":
                 # the meter selects rows by its own clock: meter time = network time + drift
                 chk = conn.execute("""SELECT drift_s FROM clock_checks WHERE meter_id = %s AND drift_s IS NOT NULL
                                       ORDER BY ts DESC LIMIT 1""", (row[0],)).fetchone()
@@ -958,11 +1063,13 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         return {"job_id": job_id, "serial": serial, "kind": body.kind, "status": "queued"}
 
     BULK_MAX, GROUP_MAX, JOB_IDS_MAX = 500, 5000, 5000
+    OBIS_RE = re.compile(r"\d{1,3}(\.\d{1,3}){5}")
 
     class BulkJobRequest(BaseModel):
         serials: Optional[list[str]] = Field(None, description=f"meters to read (1..{BULK_MAX})")
         group: Optional[str] = Field(None, description=f"or: every meter of this group (at most {GROUP_MAX})")
         kind: str = Field(description="instant, profile (after the last stored row), clock or objects")
+        profiles: Optional[list[str]] = Field(None, max_length=20, description="profile only: just these profiles")
 
     @app.post("/jobs/bulk", status_code=202)
     def queue_bulk(body: BulkJobRequest, p: Principal = Depends(require("operator", "enqueue"))):
@@ -973,6 +1080,12 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             refuse(p, "enqueue", body.group, details, 400, "give either serials or group")
         if body.kind not in READ_KINDS:
             refuse(p, "enqueue", body.group, details, 400, f"kind must be one of {', '.join(READ_KINDS)}")
+        params = {}
+        if body.profiles:
+            details["profiles"] = body.profiles
+            if body.kind != "profile" or any(not OBIS_RE.fullmatch(o) for o in body.profiles):
+                refuse(p, "enqueue", body.group, details, 400, "profiles: OBIS codes, for profile reads only")
+            params["profiles"] = list(dict.fromkeys(body.profiles))
         queued, running, unknown = [], [], []
         batch = uuid4()
         with pool.connection() as conn:
@@ -997,7 +1110,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     if sn not in ids:
                         unknown.append(sn)
                         continue
-                    job_id = hes_cli.enqueue_job(conn, ids[sn], body.kind, {}, "api", p.name, batch)
+                    job_id = hes_cli.enqueue_job(conn, ids[sn], body.kind, params, "api", p.name, batch)
                     if job_id:
                         queued.append({"serial": sn, "job_id": job_id})
                         hes_cli.audit(conn, p.name, "api", "enqueue", sn,
