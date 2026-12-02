@@ -295,7 +295,7 @@ def run_cycle(a, c, n, procs):
     events = dict(c.execute("""SELECT kind || '/' || severity, count(*) FROM meter_events WHERE ts >= %s
                                GROUP BY 1 ORDER BY 2 DESC""", (events_from,)).fetchall())
     errors = dict(c.execute("""SELECT left(coalesce(error, '?'), 80), count(*) FROM jobs
-                               WHERE job_id >= %s AND (status = 'failed' OR attempts > 0) GROUP BY 1 ORDER BY 2 DESC
+                               WHERE job_id >= %s AND status = 'failed' GROUP BY 1 ORDER BY 2 DESC
                                LIMIT 8""", (first_job,)).fetchall())
     offline_left = queued_all - queued        # jobs of meters that were never online
     nvis = len(visits) or 1
@@ -385,7 +385,7 @@ def md_report(a, meta, cycles, ext):
         if c["events"] or c["errors"]:
             L += ["", f"Cycle {c['cycle']} events: " + (", ".join(f"{k} {v}" for k, v in c["events"].items()) or "none")]
             if c["errors"]:
-                L.append(f"Cycle {c['cycle']} job errors: " + "; ".join(f"{k} ({v})" for k, v in c["errors"].items()))
+                L.append(f"Cycle {c['cycle']} failed jobs: " + "; ".join(f"{k} ({v})" for k, v in c["errors"].items()))
     if ext:
         L += ["", f"## What the last cycle means for {ext['target']} meters", "",
               f"Mean visit {ext['visit_mean_s']} s. One cycle of {ext['target']} meters with {a.workers} workers: "
