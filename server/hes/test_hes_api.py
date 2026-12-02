@@ -731,6 +731,123 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     bulk = [x for x in audit_rows(conn, "enqueue") if x[5].get("bulk")]
     check("bulk read: one audit row per queued meter", sorted(x[3] for x in bulk) == ["Q10", "Q11", "Q11"], bulk)
 
+    # ---------------------------------------------------------------- operations: group reads, batches, cancel, retry
+    cli("add-group", "qgrp")
+    for sn in ("Q10", "Q11", "Q12"):
+        cli("group-add", "qgrp", sn)
+    check("group read: viewer 403",
+          client.post("/jobs/bulk", headers=H(VIEW), json={"group": "qgrp", "kind": "instant"}).status_code == 403)
+    check("group read: unknown group 404",
+          client.post("/jobs/bulk", headers=H(OPER), json={"group": "nope", "kind": "instant"}).status_code == 404)
+    check("bulk: serials and group together 400", client.post("/jobs/bulk", headers=H(OPER),
+          json={"group": "qgrp", "serials": ["Q10"], "kind": "instant"}).status_code == 400)
+    check("bulk: neither serials nor group 400",
+          client.post("/jobs/bulk", headers=H(OPER), json={"kind": "instant"}).status_code == 400)
+    r = client.post("/jobs/bulk", headers=H(OPER), json={"group": "qgrp", "kind": "instant"})
+    g = r.json()
+    check("group read: one job per member, one batch",
+          r.status_code == 202 and [x["serial"] for x in g["queued"]] == ["Q10", "Q11", "Q12"] and g["batch_id"]
+          and g["group"] == "qgrp", r.text)
+    batch = g["batch_id"]
+    gids = {x["serial"]: x["job_id"] for x in g["queued"]}
+    r = client.get("/jobs", headers=H(VIEW), params={"batch": batch})
+    check("/jobs?batch=: the batch's jobs", sorted(j["job_id"] for j in r.json()["items"]) == sorted(gids.values())
+          and all(j["batch_id"] == batch for j in r.json()["items"]), r.text)
+    r = client.get(f"/jobs/batches/{batch}", headers=H(VIEW))
+    check("batch summary: 3 queued", r.status_code == 200 and r.json()["jobs"] == 3 and r.json()["queued"] == 3
+          and r.json()["kinds"] == ["instant"] and r.json()["requested_by"] == "ops", r.text)
+    r = client.get("/jobs/batches", headers=H(VIEW))
+    check("recent api batches, newest first", r.json()["items"][0]["batch_id"] == batch, r.text)
+    check("unknown batch 404", client.get(f"/jobs/batches/{uuid.uuid4()}", headers=H(VIEW)).status_code == 404)
+    check("bad batch id 422", client.get("/jobs/batches/xyz", headers=H(VIEW)).status_code == 422)
+    r = client.get("/jobs", headers=H(VIEW), params={"group": "qgrp", "kind": "instant"})
+    check("/jobs?group=: members' jobs only", {j["serial"] for j in r.json()["items"]} == {"Q10", "Q11", "Q12"}, r.text)
+    r = client.get("/jobs", headers=H(VIEW), params={"from": "2099-01-01T00:00:00"})
+    check("/jobs?from= in the future: none", r.json()["items"] == [], r.text)
+
+    running_clock = q(conn, """SELECT job_id FROM jobs j JOIN meters m USING (meter_id)
+                               WHERE m.serial = 'Q10' AND j.kind = 'clock' AND j.status = 'running'""")[0][0]
+    check("cancel: viewer 403", client.post("/jobs/cancel", headers=H(VIEW), json={"job_ids": [gids["Q10"]]}).status_code == 403)
+    check("cancel: ids and batch together 400", client.post("/jobs/cancel", headers=H(OPER),
+          json={"job_ids": [gids["Q10"]], "batch_id": batch}).status_code == 400)
+    check("cancel: nothing given 400", client.post("/jobs/cancel", headers=H(OPER), json={}).status_code == 400)
+    r = client.post("/jobs/cancel", headers=H(OPER), json={"job_ids": [gids["Q10"], running_clock, 99999999]})
+    c = r.json()
+    check("cancel by id: queued cancelled, running left, unknown listed",
+          r.status_code == 200 and c["cancelled"] == [gids["Q10"]]
+          and c["not_queued"] == [{"job_id": running_clock, "status": "running"}] and c["unknown"] == [99999999], r.text)
+    st = q(conn, "SELECT status, error, finished_at IS NOT NULL FROM jobs WHERE job_id = %s", gids["Q10"])[0]
+    check("cancelled job: status, who, finished_at", st == ("cancelled", "cancelled by ops", True), st)
+    r = client.post("/jobs/cancel", headers=H(OPER), json={"batch_id": batch})
+    check("cancel by batch: the rest of it; the cancelled one reported as not queued",
+          sorted(r.json()["cancelled"]) == sorted([gids["Q11"], gids["Q12"]])
+          and r.json()["not_queued"] == [{"job_id": gids["Q10"], "status": "cancelled"}], r.text)
+    r = client.get(f"/jobs/batches/{batch}", headers=H(VIEW))
+    check("batch summary: 3 cancelled", r.json()["cancelled"] == 3 and r.json()["queued"] == 0, r.text)
+
+    check("retry: viewer 403", client.post("/jobs/retry", headers=H(VIEW), json={"job_ids": [gids["Q10"]]}).status_code == 403)
+    check("retry: batch_id not accepted 400",
+          client.post("/jobs/retry", headers=H(OPER), json={"batch_id": batch}).status_code == 400)
+    r = client.post("/jobs/retry", headers=H(OPER), json={"job_ids": [gids["Q10"], running_clock, 99999998]})
+    t = r.json()
+    check("retry: cancelled job queued again in a new batch, running not retryable, unknown listed",
+          r.status_code == 202 and [x["job_id"] for x in t["queued"]] == [gids["Q10"]]
+          and t["queued"][0]["new_job_id"] != gids["Q10"] and t["batch_id"] and t["batch_id"] != batch
+          and t["not_retryable"] == [{"job_id": running_clock, "status": "running"}] and t["unknown"] == [99999998], r.text)
+    nj = q(conn, "SELECT status, kind, source, requested_by, batch_id::text FROM jobs WHERE job_id = %s",
+           t["queued"][0]["new_job_id"])[0]
+    check("retried job: queued, same kind, by ops, in the retry batch", nj == ("queued", "instant", "api", "ops", t["batch_id"]), nj)
+    acts = [x for x in audit_rows(conn) if x[2] in ("cancel", "retry") and x[4]]
+    check("cancel and retry audited per job", sorted(x[2] for x in acts) == ["cancel", "cancel", "cancel", "retry"], acts)
+
+    sid = q(conn, "SELECT schedule_id FROM schedules WHERE name = 'instant-4h'")[0][0]
+    conn.execute("""INSERT INTO jobs (meter_id, kind, status, source, schedule_id, started_at, finished_at)
+                    SELECT meter_id, 'instant', 'done', 'schedule', %s, now() - interval '30 s', now()
+                    FROM meters WHERE serial = 'Q12'""", (sid,))
+    conn.execute("""INSERT INTO jobs (meter_id, kind, status, source, schedule_id, finished_at)
+                    SELECT meter_id, 'clock', 'failed', 'schedule', %s, now() FROM meters WHERE serial = 'Q12'""", (sid,))
+    r = client.get("/stats/schedules", headers=H(VIEW))
+    ss = {x["name"]: x for x in r.json()["items"]}
+    check("schedule stats: counts, success rate, median duration",
+          ss["instant-4h"]["done"] == 1 and ss["instant-4h"]["failed"] == 1 and ss["instant-4h"]["success_rate"] == 50.0
+          and 29 <= ss["instant-4h"]["median_s"] <= 31 and ss["instant-4h"]["every"] == "4h", r.text)
+    check("schedule stats: next slot only with at, in --tz",
+          ss["instant-4h"]["next_slot"] is None and ss["profile-daily"]["next_slot"].endswith("+05:30")
+          and ss["profile-daily"]["next_slot"][11:16] == "00:30", ss)
+    r = client.get("/jobs", headers=H(VIEW), params={"schedule": "instant-4h"})
+    check("/jobs?schedule=", len(r.json()["items"]) == 2 and all(j["schedule"] == "instant-4h" for j in r.json()["items"]), r.text)
+
+    check("/traces: viewer 403", client.get("/traces", headers=H(VIEW)).status_code == 403)
+    r = client.get("/traces", headers=H(OPER))
+    tv = r.json()["items"]
+    check("/traces: sessions of all meters with their serial", r.status_code == 200 and tv and tv[0]["serial"] == "A1"
+          and tv[0]["frames"] == 3 and tv[0]["tx"] == 2, r.text)
+    check("/traces?serial= of a meter without traces: none",
+          client.get("/traces", headers=H(OPER), params={"serial": "B2"}).json()["items"] == [])
+
+    r = client.get("/jobs/counts", headers=H(VIEW), params={"group": "qgrp"})
+    jc = r.json()
+    check("/jobs/counts: per status with the /jobs filters",
+          r.status_code == 200 and jc["cancelled"] == 3 and jc["done"] == 1 and jc["failed"] == 1 and jc["queued"] >= 1
+          and sum(jc.values()) == len(all_pages(client, "/jobs", VIEW, group="qgrp")[0]), jc)
+    conn.execute("""INSERT INTO meter_events (meter_id, kind, severity, message)
+                    SELECT meter_id, 'link_error', 'error', 'x' FROM meters WHERE serial IN ('Q10', 'Q11')""")
+    conn.execute("""INSERT INTO meter_events (meter_id, kind, severity, message)
+                    SELECT meter_id, 'link_error', 'error', 'x' FROM meters WHERE serial = 'Q11'""")
+    r = client.get("/events", headers=H(VIEW), params={"group": "qgrp"})
+    check("/events?group=", sorted(e["serial"] for e in r.json()["items"]) == ["Q10", "Q11", "Q11"], r.text)
+    r = client.get("/stats/events", headers=H(VIEW), params={"from": "2000-01-01T00:00:00Z", "to": "2000-01-02T00:00:00Z"})
+    check("/stats/events: top_meters present (empty range)", r.json()["top_meters"] == [], r.text)
+    r = client.get("/stats/events", headers=H(VIEW), params={"from": "2026-01-01T00:00:00Z", "to": "2099-01-01T00:00:00Z"})
+    check("/stats/events: range over 92 days 400", r.status_code == 400, r.text)
+    r = client.get("/stats/events", headers=H(VIEW),
+                   params={"from": q(conn, "SELECT now() - interval '1 hour'")[0][0].isoformat(),
+                           "to": q(conn, "SELECT now() + interval '1 hour'")[0][0].isoformat()})
+    top = r.json()["top_meters"]
+    order = [x["serial"] for x in top]
+    check("/stats/events: meters with most errors first", order.index("Q11") < order.index("Q10") < order.index("B2")
+          and top[order.index("Q11")]["errors"] == 2 and all(a["errors"] >= b["errors"] for a, b in zip(top, top[1:])), top)
+
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
 sys.exit(0 if ok else 1)

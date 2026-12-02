@@ -674,17 +674,19 @@ def audit(conn, actor, source, action, target=None, details=None, ok=True):
                   None if details is None else json.dumps(details, default=str), ok))
 
 
-def enqueue_job(conn, meter_id, kind, params, source, requested_by):
+def enqueue_job(conn, meter_id, kind, params, source, requested_by, batch_id=None):
     """Queue a read now. Returns the job id, or None when one is already running.
-    An already queued job of the kind is moved to now instead of adding a second one."""
+    An already queued job of the kind is moved to now instead of adding a second one
+    (and joins batch_id when one is given)."""
     row = conn.execute(
-        """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by)
-           VALUES (%s, %s, %s, 1, %s, %s)
+        """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by, batch_id)
+           VALUES (%s, %s, %s, 1, %s, %s, %s)
            ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
            DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params,
-                         source = EXCLUDED.source, requested_by = EXCLUDED.requested_by
+                         source = EXCLUDED.source, requested_by = EXCLUDED.requested_by,
+                         batch_id = coalesce(EXCLUDED.batch_id, jobs.batch_id)
              WHERE jobs.status = 'queued'
-           RETURNING job_id""", (meter_id, kind, json.dumps(params), source, requested_by)).fetchone()
+           RETURNING job_id""", (meter_id, kind, json.dumps(params), source, requested_by, batch_id)).fetchone()
     return row[0] if row else None
 
 
