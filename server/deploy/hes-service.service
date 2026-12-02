@@ -1,0 +1,25 @@
+# HES service (hes_service.py): runs the schedules and reads meters through the broker.
+# Once started it reads every enabled meter on its schedules: enable it on purpose.
+# Install: see README "Running the HES under systemd". Paths are the banuch checkout.
+[Unit]
+Description=HES service (hes_service.py)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/nb-iot-tcp-bridge/server
+# HES_DB=postgresql://... (and optionally HES_METER_TZ and the other HES_* settings)
+EnvironmentFile=/root/nb-iot-tcp-bridge/server/.hes_env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/nb-iot-tcp-bridge/server/.venv/bin/python hes/hes_service.py
+# SIGTERM asks the service to stop; running visits get time to end
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""HES API: read meters, readings, profiles, events and jobs over HTTP; queue reads.
+"""HES API: read meters, readings, profiles, events and jobs over HTTP; queue reads;
+change the configuration (meters, groups, schedules, models, boards).
 
   python hes/hes_api.py [--db URL] [--host 127.0.0.1] [--port 8010] [--tz Asia/Kolkata]
+                        [--devices-file ../devices.json]
 
 Every request except GET /health needs a token from `hes_cli.py add-token`:
   Authorization: Bearer hes_...
@@ -9,8 +11,19 @@ Every request except GET /health needs a token from `hes_cli.py add-token`:
 Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs,
                 groups, schedules, models and each meter's object list
        operator also queues reads (POST /meters/{serial}/jobs), turns a meter's
-                trace on / off and reads traces
-       admin    also reads the audit log (GET /audit)
+                trace on / off and reads traces; adds and changes meters
+                (POST /meters, PATCH /meters/{serial}), groups and their members,
+                and schedules
+       admin    also changes meter models and their objects, lists, adds and
+                changes boards (/devices), and reads the audit log (GET /audit)
+
+Changes take the same checks as hes_cli.py (the same functions do the work). Answers:
+400 bad input, 404 no such meter / group / schedule / model / board, 409 the name
+exists. PATCH changes only the fields in the body; null clears a field where that
+means something (a meter's device_id, a model's profiles, a board's local_port).
+Meter LLS passwords and board secrets are never returned; a board secret generated
+by POST /devices is returned once. With --devices-file, every board change rewrites
+the broker's devices.json (enabled boards, atomic); the broker reloads it.
 
 Lists come newest first (meters, groups and schedules: by name) as
   {"items": [...], "next": "<cursor>" | null}
@@ -20,8 +33,9 @@ maximum 1,000,000 rows). Times are ISO 8601 with offset, in --tz; a time without
 offset in a query (?from=2026-12-01T00:00) is taken in --tz too. Values are stored
 as the meter reports them (Wh, W, V ...), scaled.
 
-Operator actions are written to the audit log, also when refused (wrong role,
-unknown meter, a read already running). Interactive docs: /docs.
+Operator and admin actions are written to the audit log, also when refused (wrong
+role, bad input, unknown meter, a read already running); secrets and passwords as ***.
+Interactive docs: /docs.
 Listens on 127.0.0.1 only by default: put a TLS proxy in front before opening it up.
 """
 import argparse
@@ -29,8 +43,10 @@ import base64
 import csv
 import io
 import json
+import logging
 import os
 import sys
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -42,6 +58,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg import errors as pg_errors
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
@@ -54,7 +71,10 @@ RANK = {"viewer": 0, "operator": 1, "admin": 2}
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
 READ_KINDS = ("instant", "profile", "clock", "objects")
 
+SECRET_FIELDS = {"password", "secret"}
+
 bearer = HTTPBearer(auto_error=False)
+log = logging.getLogger("hes_api")
 
 
 @dataclass
@@ -113,8 +133,9 @@ def decode_cursor(text, n):
 
 # ---------------------------------------------------------------- app
 
-def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
+def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None):
     zone = ZoneInfo(tz)
+    export_lock = threading.Lock()
 
     def configure(conn):
         conn.execute("SELECT set_config('timezone', %s, false)", (tz,))
@@ -166,8 +187,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
             p = authenticate(cred)
             if RANK[p.role] < RANK[role]:
                 if action:
-                    write_audit(p.name, action, request.path_params.get("serial"),
-                                {"reason": f"needs role {role}", "role": p.role}, False)
+                    target = next(iter(request.path_params.values()), None)
+                    write_audit(p.name, action, target, {"reason": f"needs role {role}", "role": p.role}, False)
                 raise HTTPException(403, f"needs role {role} (token {p.name} has {p.role})")
             return p
         return dep
@@ -250,7 +271,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
         return {"ok": True, "schema": int(v[0]) if v else None}
 
     # ------------------------------------------------------------ viewer
-    METER_COLS = """m.serial, m.model, m.device_id, m.enabled, m.location, m.online, m.last_seen_at, m.read_status,
+    METER_COLS = """m.serial, m.model, m.device_id, m.enabled, m.location, m.client_sap, m.server_addr, m.auth,
+                    m.password <> '' AS password_set, m.online, m.last_seen_at, m.read_status,
                     m.last_read_at, m.last_error_at, m.last_error,
                     CASE WHEN m.trace_until > now() THEN m.trace_until END AS trace_until,
                     c.drift_s AS clock_drift_s, c.ts AS clock_checked_at"""
@@ -280,7 +302,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
                     False, format, limit, cursor, "meters")
 
     @app.get("/meters/{serial}")
-    def meter(serial: str, _=Depends(viewer)):
+    def meter(serial: str, _=Depends(viewer)):  # also called after a change
         with pool.connection() as conn:
             cur = conn.execute(f"SELECT {METER_COLS} {METER_FROM} WHERE m.serial = %s", (serial,))
             names = [d.name for d in cur.description]
@@ -548,6 +570,282 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10):
                          FROM meter_traces WHERE meter_id = %s AND visit_id = %s) t""",
                     [], [mid, visit], [("t.seq", "integer")], False, format, limit, cursor, f"trace-{visit}")
 
+    # ------------------------------------------------------------ configuration changes
+    def masked(body, **extra):
+        """Request body (fields the client sent) for the audit log, secrets as ***."""
+        d = body.model_dump(exclude_unset=True, mode="json") if body is not None else {}
+        d.update(extra)
+        return {k: ("***" if k in SECRET_FIELDS and v is not None else v) for k, v in d.items()}
+
+    def change(p, action, target, details, fn):
+        """Run fn(conn) in one transaction with its audit row; a refusal is audited too.
+        UsageError -> 400, NotFound -> 404, Conflict / unique key -> 409, other constraint -> 400."""
+        try:
+            with pool.connection() as conn, conn.transaction():
+                result = fn(conn)
+                hes_cli.audit(conn, p.name, "api", action, target, details or None)
+            return result
+        except hes_cli.UsageError as e:
+            status = 404 if isinstance(e, hes_cli.NotFound) else 409 if isinstance(e, hes_cli.Conflict) else 400
+            refuse(p, action, target, details, status, str(e))
+        except pg_errors.IntegrityError as e:
+            msg = e.diag.message_primary or str(e).strip()
+            if e.diag.message_detail:
+                msg += f" ({e.diag.message_detail})"
+            refuse(p, action, target, details, 409 if isinstance(e, pg_errors.UniqueViolation) else 400, msg)
+
+    def write_devices_file():
+        """After a board change: the broker's devices.json, when --devices-file is set."""
+        if not devices_file:
+            return None
+        try:
+            with export_lock, pool.connection() as conn:
+                n = hes_cli.export_devices(conn, devices_file)
+            return f"written ({n} enabled boards)"
+        except OSError as e:
+            log.error("devices file %s not written: %s", devices_file, e)
+            return f"not written: {e}"
+
+    def one(select, vals, what):
+        with pool.connection() as conn:
+            cur = conn.execute(select, vals)
+            names = [d.name for d in cur.description]
+            row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"no {what}")
+        return {n: cell(v) for n, v in zip(names, row) if not n.startswith("_k")}
+
+    # meters (operator) ------------------------------------------------
+    class MeterFields(BaseModel):
+        model: Optional[str] = None
+        device_id: Optional[str] = Field(None, description="board; PATCH null takes the meter off its board")
+        client_sap: Optional[int] = Field(None, ge=0, le=32767, description="DLMS client SAP (32)")
+        server_addr: Optional[int] = Field(None, ge=0, description="DLMS server address (1)")
+        auth: Optional[str] = Field(None, description="none or low")
+        password: Optional[str] = Field(None, description="LLS password (never returned)")
+        location: Optional[str] = None
+
+    class MeterCreate(MeterFields):
+        serial: str
+        model: str
+
+    class MeterUpdate(MeterFields):
+        enabled: Optional[bool] = None
+
+    def meter_fields(body):
+        return {k: getattr(body, k) for k in hes_cli.METER_FIELDS}
+
+    @app.post("/meters", status_code=201)
+    def add_meter(body: MeterCreate, p: Principal = Depends(require("operator", "add-meter"))):
+        change(p, "add-meter", body.serial, masked(body),
+               lambda c: hes_cli.add_meter(c, body.serial, meter_fields(body), body.device_id))
+        return meter(body.serial)
+
+    @app.patch("/meters/{serial}")
+    def update_meter(serial: str, body: MeterUpdate, p: Principal = Depends(require("operator", "set-meter"))):
+        dev = body.device_id if "device_id" in body.model_fields_set else hes_cli.KEEP
+        change(p, "set-meter", serial, masked(body),
+               lambda c: hes_cli.update_meter(c, serial, meter_fields(body), dev, body.enabled))
+        return meter(serial)
+
+    @app.post("/meters/{serial}/forget-layout")
+    def forget_layout(serial: str, p: Principal = Depends(require("operator", "forget-layout"))):
+        """Drop the meter's cached profile columns and scalers: the next read gets them again."""
+        n, n2 = change(p, "forget-layout", serial, {}, lambda c: hes_cli.forget_layout(c, serial))
+        return {"serial": serial, "profile_column_lists": n, "scalers": n2}
+
+    # groups (operator) ------------------------------------------------
+    class GroupCreate(BaseModel):
+        name: str
+        description: Optional[str] = None
+
+    class Serials(BaseModel):
+        serials: list[str] = Field(description="meter serials")
+
+    GROUP_ONE = """SELECT g.name, g.description,
+                          (SELECT count(*) FROM meter_group_members gm WHERE gm.group_id = g.group_id) AS meters,
+                          (SELECT count(*) FROM schedules s WHERE s.group_id = g.group_id) AS schedules,
+                          g.created_at FROM meter_groups g WHERE g.name = %s"""
+
+    @app.post("/groups", status_code=201)
+    def add_group(body: GroupCreate, p: Principal = Depends(require("operator", "add-group"))):
+        change(p, "add-group", body.name, masked(body), lambda c: hes_cli.add_group(c, body.name, body.description))
+        return one(GROUP_ONE, (body.name,), f"group {body.name}")
+
+    def members(name, body, p, add):
+        action = "group-add" if add else "group-remove"
+        n, total = change(p, action, name, masked(body),
+                          lambda c: hes_cli.group_members(c, name, body.serials, add))
+        return {"group": name, "added" if add else "removed": n, "meters": total}
+
+    @app.post("/groups/{name}/meters")
+    def group_add(name: str, body: Serials, p: Principal = Depends(require("operator", "group-add"))):
+        """Add meters to the group (meters already in it are skipped)."""
+        return members(name, body, p, True)
+
+    @app.delete("/groups/{name}/meters")
+    def group_remove(name: str, body: Serials, p: Principal = Depends(require("operator", "group-remove"))):
+        """Remove meters from the group (body: {"serials": [...]})."""
+        return members(name, body, p, False)
+
+    # schedules (operator) ---------------------------------------------
+    class ScheduleFields(BaseModel):
+        kind: Optional[str] = Field(None, description="instant, profile or clock")
+        every: Optional[str] = Field(None, description="30s, 15m, 4h, 1d")
+        at: Optional[str] = Field(None, description="HH:MM (meter time zone): fixed slots at, at+every, ...; "
+                                                    "PATCH null: back to 'every after the last job'")
+        spread: Optional[str] = Field(None, description="fixed slots only: meters spread over this (e.g. 3h)")
+        group: Optional[str] = Field(None, description="target: a group")
+        meter: Optional[str] = Field(None, description="target: one meter (serial)")
+        all: Optional[bool] = Field(None, description="PATCH: target all meters again")
+        priority: Optional[int] = None
+        enabled: Optional[bool] = None
+
+    class ScheduleCreate(ScheduleFields):
+        name: str
+        kind: str
+        every: str
+
+    SCHEDULE_ONE = """SELECT s.name, s.kind, s.every, s.at, s.spread, g.name AS "group", m.serial AS meter,
+                             s.priority, s.enabled, s.last_run_at, s.last_jobs
+                      FROM schedules s LEFT JOIN meter_groups g USING (group_id)
+                      LEFT JOIN meters m ON m.meter_id = s.meter_id WHERE s.name = %s"""
+
+    def schedule_changes(body):
+        ch = {k: getattr(body, k) for k in hes_cli.SCHEDULE_OPTS if k != "no_at"}
+        ch["no_at"] = "at" in body.model_fields_set and body.at is None
+        return ch
+
+    @app.post("/schedules", status_code=201)
+    def add_schedule(body: ScheduleCreate, p: Principal = Depends(require("operator", "add-schedule"))):
+        change(p, "add-schedule", body.name, masked(body),
+               lambda c: hes_cli.add_schedule(c, body.name, schedule_changes(body)))
+        return one(SCHEDULE_ONE, (body.name,), f"schedule {body.name}")
+
+    @app.patch("/schedules/{name}")
+    def update_schedule(name: str, body: ScheduleFields,
+                        p: Principal = Depends(require("operator", "set-schedule"))):
+        change(p, "set-schedule", name, masked(body),
+               lambda c: hes_cli.update_schedule(c, name, schedule_changes(body)))
+        return one(SCHEDULE_ONE, (name,), f"schedule {name}")
+
+    @app.delete("/schedules/{name}")
+    def delete_schedule(name: str, p: Principal = Depends(require("operator", "delete-schedule"))):
+        """Its past jobs keep their history."""
+        change(p, "delete-schedule", name, {}, lambda c: hes_cli.delete_schedule(c, name))
+        return {"name": name, "deleted": True}
+
+    # models (admin) ---------------------------------------------------
+    class ModelCreate(BaseModel):
+        name: str
+        objects: list[dict] = Field(description='obis_list.json entries: {"obis", "class", "name", "enabled"}')
+        manufacturer: Optional[str] = None
+        description: Optional[str] = None
+        replace: bool = Field(False, description="load the OBIS list of an existing model again")
+
+    class ModelUpdate(BaseModel):
+        instant_profile: Optional[str] = Field(None, description="instant reads through this profile; null: "
+                                                                 "register by register")
+        scaler_profile: Optional[str] = Field(None, description="scalers of the instant profile's columns; null: none")
+        manufacturer: Optional[str] = None
+        description: Optional[str] = None
+
+    class ObjectUpdate(BaseModel):
+        enabled: Optional[bool] = None
+        name: Optional[str] = None
+
+    class LearnRequest(BaseModel):
+        from_meter: str = Field(description="serial of a meter whose object list was read (objects job)")
+        manufacturer: Optional[str] = None
+        description: Optional[str] = None
+        prune: bool = Field(False, description="remove model objects the meter does not have")
+
+    MODEL_ONE = """SELECT mm.model, mm.manufacturer, mm.description, mm.instant_profile, mm.scaler_profile,
+                          (SELECT count(*) FROM model_objects o WHERE o.model = mm.model) AS objects,
+                          (SELECT count(*) FROM model_objects o WHERE o.model = mm.model AND o.enabled)
+                            AS enabled_objects,
+                          (SELECT count(*) FROM meters m WHERE m.model = mm.model) AS meters, mm.created_at
+                   FROM meter_models mm WHERE mm.model = %s"""
+
+    @app.post("/models", status_code=201)
+    def add_model(body: ModelCreate, p: Principal = Depends(require("admin", "add-model"))):
+        details = masked(body)
+        details["objects"] = len(body.objects)      # the count, not the whole list
+        change(p, "add-model", body.name, details,
+               lambda c: hes_cli.save_model(c, body.name, body.objects, body.manufacturer, body.description,
+                                            body.replace))
+        return one(MODEL_ONE, (body.name,), f"model {body.name}")
+
+    @app.patch("/models/{name}")
+    def update_model(name: str, body: ModelUpdate, p: Principal = Depends(require("admin", "set-model"))):
+        fs = body.model_fields_set
+        change(p, "set-model", name, masked(body),
+               lambda c: hes_cli.update_model(
+                   c, name, body.instant_profile if "instant_profile" in fs else hes_cli.KEEP,
+                   body.scaler_profile if "scaler_profile" in fs else hes_cli.KEEP,
+                   body.manufacturer, body.description))
+        return one(MODEL_ONE, (name,), f"model {name}")
+
+    @app.patch("/models/{name}/objects/{obis}")
+    def update_object(name: str, obis: str, body: ObjectUpdate,
+                      p: Principal = Depends(require("admin", "set-object"))):
+        change(p, "set-object", name, masked(body, obis=obis),
+               lambda c: hes_cli.update_object(c, name, obis, body.enabled, body.name))
+        return one("SELECT obis, class_id, name, read_group, enabled, sort FROM model_objects "
+                   "WHERE model = %s AND obis = %s", (name, obis), f"object {obis} in model {name}")
+
+    @app.post("/models/{name}/learn")
+    def learn_model(name: str, body: LearnRequest, p: Principal = Depends(require("admin", "learn-model"))):
+        """Model from the meter's object list: readable classes only; electricity registers,
+        clock, serial and block load profile enabled. An existing model is merged: its names
+        and on/off choices are kept, new objects added."""
+        r = change(p, "learn-model", name, masked(body),
+                   lambda c: hes_cli.learn_model(c, name, body.from_meter, body.manufacturer, body.description,
+                                                 body.prune))
+        return {k: cell(v) for k, v in r.items()}
+
+    # boards (admin) ---------------------------------------------------
+    class DeviceFields(BaseModel):
+        secret: Optional[str] = Field(None, description="HMAC login secret, at least 8 characters (never returned)")
+        local_port: Optional[int] = Field(None, description="optional legacy port 1024-65535; PATCH null removes it")
+        notes: Optional[str] = None
+
+    class DeviceCreate(DeviceFields):
+        device_id: str
+        secret: Optional[str] = Field(None, description="omit to have one generated: returned once")
+
+    class DeviceUpdate(DeviceFields):
+        enabled: Optional[bool] = None
+
+    DEVICE_SELECT = """SELECT d.device_id, d.enabled, d.local_port, m.serial AS meter, d.notes,
+                              d.created_at, d.updated_at, d.device_id AS _k0
+                       FROM devices d LEFT JOIN meters m USING (device_id)"""
+
+    @app.get("/devices")
+    def devices(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                _=Depends(admin)):
+        """Boards (secrets are never returned)."""
+        return page(DEVICE_SELECT, [], [], [("d.device_id", "text")], False, format, limit, cursor, "devices")
+
+    @app.post("/devices", status_code=201)
+    def add_device(body: DeviceCreate, p: Principal = Depends(require("admin", "add-device"))):
+        secret = change(p, "add-device", body.device_id, masked(body),
+                        lambda c: hes_cli.add_device(c, body.device_id, body.secret, body.local_port, body.notes))
+        out = one(DEVICE_SELECT + " WHERE d.device_id = %s", (body.device_id,), f"device {body.device_id}")
+        if secret:
+            out["secret"] = secret      # generated here: shown this once
+        out["devices_file"] = write_devices_file()
+        return out
+
+    @app.patch("/devices/{device_id}")
+    def update_device(device_id: str, body: DeviceUpdate, p: Principal = Depends(require("admin", "set-device"))):
+        port = body.local_port if "local_port" in body.model_fields_set else hes_cli.KEEP
+        change(p, "set-device", device_id, masked(body),
+               lambda c: hes_cli.update_device(c, device_id, body.secret, port, body.enabled, body.notes))
+        out = one(DEVICE_SELECT + " WHERE d.device_id = %s", (device_id,), f"device {device_id}")
+        out["devices_file"] = write_devices_file()
+        return out
+
     # ------------------------------------------------------------ admin
     @app.get("/audit")
     def audit_log(actor: Optional[str] = None, action: Optional[str] = None, target: Optional[str] = None,
@@ -580,6 +878,9 @@ def build_parser():
     p.add_argument("--tz", default=os.environ.get("HES_METER_TZ") or "Asia/Kolkata",
                    help="time zone of times in answers and of queries without an offset (default $HES_METER_TZ)")
     p.add_argument("--pool", type=int, default=10, help="database connections (10)")
+    p.add_argument("--devices-file", default=os.environ.get("HES_DEVICES_FILE"),
+                   help="broker devices.json rewritten after each board change (default $HES_DEVICES_FILE; "
+                        "unset: not written, run hes_cli.py export-devices)")
     p.add_argument("--log-level", default="info")
     return p
 
@@ -590,7 +891,8 @@ def main(argv=None):
         print("error: no database: pass --db URL or set HES_DB", file=sys.stderr)
         return 2
     import uvicorn
-    uvicorn.run(create_app(a.db, a.tz, a.pool), host=a.host, port=a.port, log_level=a.log_level,
+    logging.basicConfig(level=a.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    uvicorn.run(create_app(a.db, a.tz, a.pool, a.devices_file), host=a.host, port=a.port, log_level=a.log_level,
                 proxy_headers=False)
     return 0
 

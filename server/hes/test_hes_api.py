@@ -127,7 +127,8 @@ def audit_rows(conn, action=None):
     return q(conn, sql + (" AND action = %s" if action else "") + " ORDER BY ts", *([action] if action else []))
 
 
-app = hes_api.create_app(DB, tz="Asia/Kolkata")
+DEVFILE = os.path.join(tempfile.mkdtemp(), "devices.json")
+app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
@@ -145,7 +146,9 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     body = r.json()
     check("viewer lists meters by serial", r.status_code == 200 and [m["serial"] for m in body["items"]] == ["A1", "B2"]
           and body["next"] is None, r.text)
-    check("meter list never carries the LLS password", "SuperSecretPw" not in r.text and "password" not in r.text)
+    check("meter list never carries the LLS password, only password_set",
+          "SuperSecretPw" not in r.text and all("password" not in m for m in body["items"])
+          and body["items"][0]["password_set"] is True and body["items"][1]["password_set"] is False)
     check("last_used_at set on use",
           q(conn, "SELECT last_used_at IS NOT NULL FROM api_tokens WHERE name = 'grafana'")[0][0])
     a = body["items"][0]
@@ -329,6 +332,177 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("no token value anywhere in the audit log",
           not any(t in json.dumps([list(map(str, x)) for x in q(conn, "SELECT * FROM audit_log")])
                   for t in (VIEW, OPER, ADMIN)))
+
+    # ---------------------------------------------------------------- configuration: meters (operator)
+    def call(method, url, tok, body=None):
+        return client.request(method, url, headers=H(tok), json=body)
+
+    r = call("POST", "/meters", VIEW, {"serial": "C3", "model": "M"})
+    check("viewer cannot add a meter: 403, audited",
+          r.status_code == 403 and audit_rows(conn, "add-meter")[-1][4] is False, r.text)
+    r = call("POST", "/meters", OPER, {"serial": "C3", "model": "M", "password": "pw-c3-secret", "location": "Pole 1"})
+    m = r.json()
+    check("operator adds a meter: 201, defaults, password_set, no password back",
+          r.status_code == 201 and m["serial"] == "C3" and m["client_sap"] == 32 and m["server_addr"] == 1
+          and m["auth"] == "low" and m["password_set"] is True and m["location"] == "Pole 1"
+          and "pw-c3-secret" not in r.text, r.text)
+    au = audit_rows(conn, "add-meter")[-1]
+    check("add-meter audited: actor, target, password as ***",
+          au[0] == "ops" and au[3] == "C3" and au[4] is True and au[5]["password"] == "***", au)
+    r = call("POST", "/meters", OPER, {"serial": "C3", "model": "M"})
+    check("duplicate serial: 409", r.status_code == 409 and "already exists" in r.json()["detail"], r.text)
+    r = call("POST", "/meters", OPER, {"serial": "D4", "model": "NOPE"})
+    check("unknown model: 400 naming it", r.status_code == 400 and "NOPE" in r.json()["detail"], r.text)
+    check("bad auth: 400", call("POST", "/meters", OPER, {"serial": "D4", "model": "M", "auth": "hls"}).status_code == 400)
+    check("bad serial: 400", call("POST", "/meters", OPER, {"serial": "bad serial", "model": "M"}).status_code == 400)
+    check("refused adds are audited", [x[4] for x in audit_rows(conn, "add-meter")].count(False) == 5)
+
+    r = call("PATCH", "/meters/C3", OPER, {"location": "Pole 7", "enabled": False, "auth": "none"})
+    m = r.json()
+    check("PATCH changes only the fields sent",
+          r.status_code == 200 and m["location"] == "Pole 7" and m["enabled"] is False and m["auth"] == "none"
+          and m["password_set"] is True and m["model"] == "M", r.text)
+    check("PATCH with nothing to change: 400", call("PATCH", "/meters/C3", OPER, {}).status_code == 400)
+    check("PATCH unknown meter: 404", call("PATCH", "/meters/NOPE", OPER, {"location": "x"}).status_code == 404)
+    r = call("PATCH", "/meters/A1", OPER, {"device_id": None})
+    check("device_id null takes the meter off its board", r.status_code == 200 and r.json()["device_id"] is None, r.text)
+    r = call("PATCH", "/meters/C3", OPER, {"device_id": "DEV1"})
+    check("meter onto the now free board", r.status_code == 200 and r.json()["device_id"] == "DEV1", r.text)
+    r = call("PATCH", "/meters/A1", OPER, {"device_id": "DEV1"})
+    check("board already used by another meter: 409", r.status_code == 409, r.text)
+    call("PATCH", "/meters/C3", OPER, {"device_id": None})
+    call("PATCH", "/meters/A1", OPER, {"device_id": "DEV1"})
+    conn.execute("INSERT INTO meter_scalers (meter_id, obis, scaler, unit) VALUES (%s, '1.0.1.8.0.255', 1, 30)", (a1,))
+    r = call("POST", "/meters/A1/forget-layout", OPER)
+    check("forget-layout drops cached scalers", r.status_code == 200 and r.json()["scalers"] == 1, r.text)
+
+    # ---------------------------------------------------------------- configuration: groups (operator)
+    r = call("POST", "/groups", OPER, {"name": "east", "description": "east feeder"})
+    check("add group: 201", r.status_code == 201 and r.json()["name"] == "east" and r.json()["meters"] == 0, r.text)
+    check("duplicate group: 409", call("POST", "/groups", OPER, {"name": "east"}).status_code == 409)
+    check("bad group name: 400", call("POST", "/groups", OPER, {"name": "a b"}).status_code == 400)
+    r = call("POST", "/groups/east/meters", OPER, {"serials": ["A1", "C3"]})
+    check("group-add two meters", r.status_code == 200 and r.json() == {"group": "east", "added": 2, "meters": 2},
+          r.text)
+    r = call("POST", "/groups/east/meters", OPER, {"serials": ["A1"]})
+    check("group-add again: none added", r.json()["added"] == 0, r.text)
+    r = call("POST", "/groups/east/meters", OPER, {"serials": ["B2", "NOPE"]})
+    check("unknown serial: 404 and nothing added (one transaction)",
+          r.status_code == 404 and client.get("/groups/east/meters", headers=H(VIEW)).json()["items"].__len__() == 2,
+          r.text)
+    r = call("DELETE", "/groups/east/meters", OPER, {"serials": ["C3"]})
+    check("group-remove", r.status_code == 200 and r.json() == {"group": "east", "removed": 1, "meters": 1}, r.text)
+    check("unknown group: 404", call("POST", "/groups/west/meters", OPER, {"serials": ["A1"]}).status_code == 404)
+
+    # ---------------------------------------------------------------- configuration: schedules (operator)
+    r = call("POST", "/schedules", OPER, {"name": "east-clock", "kind": "clock", "every": "1d", "at": "02:00",
+                                          "spread": "1h", "group": "east"})
+    sc = r.json()
+    check("add schedule: fixed slots for a group",
+          r.status_code == 201 and sc["every"] == "1d" and sc["at"] == "02:00" and sc["spread"] == "1h"
+          and sc["group"] == "east" and sc["meter"] is None and sc["enabled"] is True, r.text)
+    check("duplicate schedule: 409", call("POST", "/schedules", OPER, {"name": "east-clock", "kind": "clock",
+                                                                     "every": "1d"}).status_code == 409)
+    bad = [{"kind": "clock", "every": "30s"}, {"kind": "clock", "every": "1h", "spread": "5m"},
+           {"kind": "learn", "every": "1h"}, {"kind": "clock", "every": "1h", "group": "east", "meter": "A1"},
+           {"kind": "clock", "every": "4x"}, {"kind": "clock", "every": "1h", "at": "25:00"}]
+    codes = [call("POST", "/schedules", OPER, {"name": "bad", **b}).status_code for b in bad]
+    check("bad schedules: 400 (every < 1m, spread without at, kind, two targets, duration, time)",
+          codes == [400] * 6, codes)
+    r = call("PATCH", "/schedules/east-clock", OPER, {"at": None})
+    check("PATCH at null: back to 'every after the last job', spread cleared",
+          r.status_code == 200 and r.json()["at"] is None and r.json()["spread"] == "0s"
+          and r.json()["every"] == "1d", r.text)
+    r = call("PATCH", "/schedules/east-clock", OPER, {"meter": "C3", "priority": 3})
+    check("PATCH target one meter", r.json()["meter"] == "C3" and r.json()["group"] is None
+          and r.json()["priority"] == 3, r.text)
+    r = call("PATCH", "/schedules/east-clock", OPER, {"all": True, "enabled": False})
+    check("PATCH all meters, disabled", r.json()["meter"] is None and r.json()["group"] is None
+          and r.json()["enabled"] is False, r.text)
+    check("PATCH no change: 400", call("PATCH", "/schedules/east-clock", OPER, {"enabled": False}).status_code == 400)
+    check("PATCH unknown schedule: 404", call("PATCH", "/schedules/nope", OPER, {"enabled": True}).status_code == 404)
+    r = call("DELETE", "/schedules/east-clock", OPER)
+    check("delete schedule, then 404", r.status_code == 200 and r.json()["deleted"] is True
+          and call("DELETE", "/schedules/east-clock", OPER).status_code == 404, r.text)
+
+    # ---------------------------------------------------------------- configuration: models (admin)
+    objs = [{"obis": "1.0.1.8.0.255", "class": 3, "name": "kWh"}, {"obis": "0.0.1.0.0.255", "class": 8,
+                                                                 "enabled": False}]
+    check("operator cannot add a model: 403", call("POST", "/models", OPER, {"name": "M2", "objects": objs})
+          .status_code == 403)
+    check("operator cannot list boards: 403", client.get("/devices", headers=H(OPER)).status_code == 403)
+    r = call("POST", "/models", ADMIN, {"name": "M2", "objects": objs, "manufacturer": "ACME"})
+    check("admin adds a model from an OBIS list", r.status_code == 201 and r.json()["objects"] == 2
+          and r.json()["enabled_objects"] == 1 and r.json()["manufacturer"] == "ACME", r.text)
+    check("model exists: 409", call("POST", "/models", ADMIN, {"name": "M2", "objects": objs}).status_code == 409)
+    r = call("POST", "/models", ADMIN, {"name": "M2", "objects": objs[:1], "replace": True})
+    check("replace: OBIS list loaded again, manufacturer kept",
+          r.status_code == 201 and r.json()["objects"] == 1 and r.json()["manufacturer"] == "ACME", r.text)
+    check("bad OBIS in the list: 400", call("POST", "/models", ADMIN, {"name": "M3", "objects": [{"obis": "1.2.3"}]})
+          .status_code == 400)
+    check("add-model audit stores the object count, not the list",
+          audit_rows(conn, "add-model")[-2][5]["objects"] == 1)
+    r = call("PATCH", "/models/M2", ADMIN, {"instant_profile": "1.0.94.91.0.255", "scaler_profile": "1.0.94.91.3.255"})
+    check("PATCH model profiles", r.json()["instant_profile"] == "1.0.94.91.0.255"
+          and r.json()["scaler_profile"] == "1.0.94.91.3.255", r.text)
+    r = call("PATCH", "/models/M2", ADMIN, {"instant_profile": None})
+    check("PATCH instant_profile null: register by register, scaler profile kept",
+          r.json()["instant_profile"] is None and r.json()["scaler_profile"] == "1.0.94.91.3.255", r.text)
+    check("PATCH model: bad OBIS 400, unknown model 404",
+          call("PATCH", "/models/M2", ADMIN, {"scaler_profile": "1.0"}).status_code == 400
+          and call("PATCH", "/models/NOPE", ADMIN, {"description": "x"}).status_code == 404)
+    r = call("PATCH", "/models/M2/objects/1.0.1.8.0.255", ADMIN, {"enabled": False, "name": "Import"})
+    check("PATCH object: off and renamed", r.status_code == 200 and r.json()["enabled"] is False
+          and r.json()["name"] == "Import", r.text)
+    check("PATCH unknown object: 404", call("PATCH", "/models/M2/objects/9.9.9.9.9.9", ADMIN, {"enabled": True})
+          .status_code == 404)
+    r = call("POST", "/models/L/learn", ADMIN, {"from_meter": "A1"})
+    check("learn a model from A1's object list: readable classes only",
+          r.status_code == 200 and r.json()["created"] is True and r.json()["objects"] == 3
+          and r.json()["object_list_read_at"].endswith("+05:30"), r.text)
+    check("learn from a meter without an object list: 400",
+          call("POST", "/models/L2/learn", ADMIN, {"from_meter": "B2"}).status_code == 400)
+
+    # ---------------------------------------------------------------- configuration: boards (admin)
+    def devfile():
+        with open(DEVFILE, encoding="utf-8") as f:
+            return json.load(f)
+
+    r = client.get("/devices", headers=H(ADMIN))
+    check("admin lists boards with their meter, no secret",
+          r.status_code == 200 and r.json()["items"][0]["device_id"] == "DEV1" and r.json()["items"][0]["meter"] == "A1"
+          and "dev1-secret" not in r.text and "secret" not in r.json()["items"][0], r.text)
+    r = call("POST", "/devices", ADMIN, {"device_id": "DEV2", "notes": "pole 7"})
+    d = r.json()
+    gen = d.get("secret", "")
+    check("add board: generated secret returned once, devices.json written",
+          r.status_code == 201 and len(gen) == 32 and d["devices_file"].startswith("written (2")
+          and devfile().get("DEV2") == {"secret": gen}, r.text)
+    check("the generated secret is not listed afterwards", gen not in client.get("/devices", headers=H(ADMIN)).text)
+    r = call("POST", "/devices", ADMIN, {"device_id": "DEV3", "secret": "my-own-secret-3", "local_port": 4061})
+    check("add board with own secret: not echoed, legacy port in devices.json",
+          r.status_code == 201 and "secret" not in r.json() and devfile()["DEV3"] == {"secret": "my-own-secret-3",
+                                                                                   "localPort": 4061}, r.text)
+    codes = [call("POST", "/devices", ADMIN, b).status_code for b in
+             ({"device_id": "DEV2"}, {"device_id": "DEV4", "secret": "short"}, {"device_id": "bad id"},
+              {"device_id": "DEV4", "local_port": 4061})]
+    check("board: duplicate 409, short secret 400, bad id 400, port in use 409", codes == [409, 400, 400, 409], codes)
+    r = call("PATCH", "/devices/DEV3", ADMIN, {"local_port": None, "secret": "rotated-secret-3"})
+    check("PATCH board: legacy port removed, secret rotated, devices.json follows",
+          r.status_code == 200 and r.json()["local_port"] is None and "rotated" not in r.text
+          and devfile()["DEV3"] == {"secret": "rotated-secret-3"}, r.text)
+    r = call("PATCH", "/devices/DEV3", ADMIN, {"enabled": False})
+    check("disabled board leaves devices.json", r.status_code == 200 and "DEV3" not in devfile()
+          and sorted(devfile()) == ["DEV1", "DEV2"], devfile())
+    check("PATCH unknown board: 404", call("PATCH", "/devices/NOPE", ADMIN, {"enabled": True}).status_code == 404)
+    check("devices.json is written owner-only (0600)", os.name == "nt" or (os.stat(DEVFILE).st_mode & 0o777) == 0o600)
+    dump = json.dumps([list(map(str, x)) for x in q(conn, "SELECT * FROM audit_log")])
+    check("no meter password or board secret in the audit log",
+          not any(x in dump for x in ("pw-c3-secret", "my-own-secret-3", "rotated-secret-3", gen)))
+    acts = {a: (oks.count(True), oks.count(False)) for a in ("set-meter", "group-add", "add-schedule", "set-device")
+            for oks in [[x[4] for x in audit_rows(conn, a)]]}
+    check("changes and refusals audited per action",
+          acts == {"set-meter": (5, 3), "group-add": (2, 2), "add-schedule": (1, 7), "set-device": (2, 1)}, acts)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

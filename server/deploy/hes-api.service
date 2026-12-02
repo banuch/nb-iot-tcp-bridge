@@ -1,0 +1,24 @@
+# HES API (hes_api.py) on 127.0.0.1:8010, behind nginx (deploy/nginx-hes.conf).
+# Install: see README "Running the HES under systemd". Paths are the banuch checkout;
+# change WorkingDirectory / EnvironmentFile / ExecStart for another one.
+[Unit]
+Description=HES API (hes_api.py)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/nb-iot-tcp-bridge/server
+# HES_DB=postgresql://... (and optionally HES_METER_TZ)
+EnvironmentFile=/root/nb-iot-tcp-bridge/server/.hes_env
+# board changes over the API rewrite the broker's devices.json; the broker reloads it
+Environment=HES_DEVICES_FILE=/root/nb-iot-tcp-bridge/server/devices.json
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/nb-iot-tcp-bridge/server/.venv/bin/python hes/hes_api.py --host 127.0.0.1 --port 8010
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

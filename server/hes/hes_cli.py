@@ -11,7 +11,7 @@ Commands:
   add-device ID [--secret S] [--local-port N] [--notes T]
                                              add a board; prints a generated secret
                                              if --secret is not given
-  set-device ID [--secret S] [--local-port N|--no-local-port] [--enable|--disable]
+  set-device ID [--secret S] [--local-port N|--no-local-port] [--enable|--disable] [--notes T]
   add-model NAME --list obis_list.json [--manufacturer M] [--description D] [--replace]
                                              model + its OBIS objects (obis_list.json format)
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
@@ -96,7 +96,18 @@ SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
 
 
 class UsageError(Exception):
-    pass
+    """Bad input: the CLI prints it (exit 2), the API answers 400."""
+
+
+class NotFound(UsageError):
+    """No such meter / group / schedule / model / device (API: 404)."""
+
+
+class Conflict(UsageError):
+    """The name exists already (API: 409)."""
+
+
+KEEP = object()     # update_*: leave this field as it is (None means: clear it)
 
 
 # ---------------- pure helpers (tested without a database) ------------------
@@ -275,95 +286,150 @@ def cmd_init_db(conn, a):
     print(f"schema ready (timescaledb {ts})")
 
 
-def cmd_add_device(conn, a):
-    check_device_id(a.id)
-    generated = a.secret is None
-    secret = a.secret if not generated else secrets.token_hex(16)
+# Each change is a plain function (validates, raises UsageError / NotFound / Conflict,
+# does not print, does not commit): the cmd_* wrappers print, hes_api.py answers JSON.
+# Both write the audit row in the same transaction.
+
+def add_device(conn, device_id, secret=None, local_port=None, notes=None):
+    """Returns the secret when it was generated here (shown once), else None."""
+    check_device_id(device_id)
+    generated = secret is None
+    secret = secrets.token_hex(16) if generated else secret
     check_secret(secret)
     conn.execute("INSERT INTO devices (device_id, secret, local_port, notes) VALUES (%s, %s, %s, %s)",
-                 (a.id, secret, a.local_port, a.notes or ""))
+                 (device_id, secret, local_port, notes or ""))
+    return secret if generated else None
+
+
+def update_device(conn, device_id, secret=None, local_port=KEEP, enabled=None, notes=None):
+    """local_port None: no legacy port."""
+    sets, vals = [], []
+    if secret is not None:
+        check_secret(secret)
+        sets.append("secret = %s"); vals.append(secret)
+    if local_port is not KEEP:
+        sets.append("local_port = %s"); vals.append(local_port)
+    if enabled is not None:
+        sets.append("enabled = %s"); vals.append(enabled)
+    if notes is not None:
+        sets.append("notes = %s"); vals.append(notes)
+    if not sets:
+        raise UsageError("nothing to change")
+    cur = conn.execute(f"UPDATE devices SET {', '.join(sets)}, updated_at = now() WHERE device_id = %s",
+                       (*vals, device_id))
+    if cur.rowcount != 1:
+        raise NotFound(f"no device {device_id}")
+
+
+def export_devices(conn, path):
+    """Write the broker's devices.json (enabled boards, atomic). Returns the count."""
+    rows = conn.execute("SELECT device_id, secret, local_port FROM devices WHERE enabled ORDER BY device_id").fetchall()
+    write_atomic(path, json.dumps(devices_json(rows), indent=2) + "\n")
+    return len(rows)
+
+
+def cmd_add_device(conn, a):
+    secret = add_device(conn, a.id, a.secret, a.local_port, a.notes)
     print(f"device {a.id} added" + (f", legacy port {a.local_port}" if a.local_port else ""))
-    if generated:
+    if secret:
         print(f"secret: {secret}   (set the same in the board's secrets.h / NVS)")
 
 
 def cmd_set_device(conn, a):
-    sets, vals = [], []
-    if a.secret is not None:
-        check_secret(a.secret)
-        sets.append("secret = %s"); vals.append(a.secret)
-    if a.no_local_port:
-        sets.append("local_port = NULL")
-    elif a.local_port is not None:
-        sets.append("local_port = %s"); vals.append(a.local_port)
-    if a.enabled is not None:
-        sets.append("enabled = %s"); vals.append(a.enabled)
-    if not sets:
-        raise UsageError("nothing to change")
-    cur = conn.execute(f"UPDATE devices SET {', '.join(sets)}, updated_at = now() WHERE device_id = %s",
-                       (*vals, a.id))
-    if cur.rowcount != 1:
-        raise UsageError(f"no device {a.id}")
+    update_device(conn, a.id, secret=a.secret, enabled=a.enabled, notes=a.notes,
+                  local_port=None if a.no_local_port else (a.local_port if a.local_port is not None else KEEP))
     print(f"device {a.id} updated")
 
 
-def cmd_add_model(conn, a):
-    with open(a.list, encoding="utf-8") as f:
-        objs = parse_obis_list(json.load(f))
-    exists = conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (a.name,)).fetchone()
-    if exists and not a.replace:
-        raise UsageError(f"model {a.name} exists (use --replace to load its OBIS list again)")
+def save_model(conn, name, items, manufacturer=None, description=None, replace=False):
+    """Model + its objects from an obis_list.json array. Returns (objects, enabled)."""
+    check_name(name, "model")
+    objs = parse_obis_list(items)
+    exists = conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (name,)).fetchone()
+    if exists and not replace:
+        raise Conflict(f"model {name} exists (replace it to load its OBIS list again)")
     conn.execute("""INSERT INTO meter_models (model, manufacturer, description) VALUES (%s, %s, %s)
                     ON CONFLICT (model) DO UPDATE SET
                       manufacturer = COALESCE(NULLIF(EXCLUDED.manufacturer, ''), meter_models.manufacturer),
                       description  = COALESCE(NULLIF(EXCLUDED.description, ''), meter_models.description)""",
-                 (a.name, a.manufacturer or "", a.description or ""))
-    conn.execute("DELETE FROM model_objects WHERE model = %s", (a.name,))
+                 (name, manufacturer or "", description or ""))
+    conn.execute("DELETE FROM model_objects WHERE model = %s", (name,))
     with conn.cursor() as cur:
         cur.executemany("""INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s)""", [(a.name, *o) for o in objs])
-    on = sum(1 for o in objs if o[4])
-    print(f"model {a.name}: {len(objs)} objects ({on} enabled)")
+                           VALUES (%s, %s, %s, %s, %s, %s, %s)""", [(name, *o) for o in objs])
+    return len(objs), sum(1 for o in objs if o[4])
 
 
-def meter_fields(a):
-    sets, vals = [], []
-    for col, val in (("model", a.model), ("client_sap", a.client), ("server_addr", a.server),
-                     ("auth", a.auth), ("password", a.password), ("location", a.location)):
-        if val is not None:
-            sets.append(col); vals.append(val)
-    return sets, vals
+def cmd_add_model(conn, a):
+    with open(a.list, encoding="utf-8") as f:
+        items = json.load(f)
+    n, on = save_model(conn, a.name, items, a.manufacturer, a.description, a.replace)
+    print(f"model {a.name}: {n} objects ({on} enabled)")
+
+
+METER_FIELDS = ("model", "client_sap", "server_addr", "auth", "password", "location")
+AUTHS = ("none", "low")
+
+
+def meter_sets(fields):
+    """{column: value} (None = not given) -> ([column], [value]), validated."""
+    cols, vals = [], []
+    for col in METER_FIELDS:
+        val = fields.get(col)
+        if val is None:
+            continue
+        if col == "auth" and val not in AUTHS:
+            raise UsageError(f"auth must be one of {', '.join(AUTHS)}")
+        cols.append(col); vals.append(val)
+    return cols, vals
+
+
+def add_meter(conn, serial, fields, device_id=None):
+    """fields: {model, client_sap, server_addr, auth, password, location}. Returns meter_id."""
+    check_name(serial, "meter serial")
+    if not fields.get("model"):
+        raise UsageError("model is required")
+    cols, vals = meter_sets(fields)
+    if device_id:
+        check_device_id(device_id)
+        cols.append("device_id"); vals.append(device_id)
+    names = ", ".join(["serial", *cols])
+    marks = ", ".join(["%s"] * (len(cols) + 1))
+    return conn.execute(f"INSERT INTO meters ({names}) VALUES ({marks}) RETURNING meter_id",
+                        (serial, *vals)).fetchone()[0]
+
+
+def update_meter(conn, serial, fields, device_id=KEEP, enabled=None):
+    """device_id None: take the meter off its board."""
+    cols, vals = meter_sets(fields)
+    sets = [f"{c} = %s" for c in cols]
+    if device_id is not KEEP:
+        if device_id is not None:
+            check_device_id(device_id)
+        sets.append("device_id = %s"); vals.append(device_id)
+    if enabled is not None:
+        sets.append("enabled = %s"); vals.append(enabled)
+    if not sets:
+        raise UsageError("nothing to change")
+    cur = conn.execute(f"UPDATE meters SET {', '.join(sets)}, updated_at = now() WHERE serial = %s",
+                       (*vals, serial))
+    if cur.rowcount != 1:
+        raise NotFound(f"no meter {serial}")
+
+
+def meter_args(a):
+    return {"model": a.model, "client_sap": a.client, "server_addr": a.server, "auth": a.auth,
+            "password": a.password, "location": a.location}
 
 
 def cmd_add_meter(conn, a):
-    if a.device:
-        check_device_id(a.device)
-    sets, vals = meter_fields(a)
-    if a.device:
-        sets.append("device_id"); vals.append(a.device)
-    cols = ", ".join(["serial", *sets])
-    marks = ", ".join(["%s"] * (len(sets) + 1))
-    meter_id = conn.execute(f"INSERT INTO meters ({cols}) VALUES ({marks}) RETURNING meter_id",
-                            (a.serial, *vals)).fetchone()[0]
+    meter_id = add_meter(conn, a.serial, meter_args(a), a.device)
     print(f"meter {a.serial} added (meter_id {meter_id})" + (f" on device {a.device}" if a.device else ""))
 
 
 def cmd_set_meter(conn, a):
-    cols, vals = meter_fields(a)
-    sets = [f"{c} = %s" for c in cols]
-    if a.no_device:
-        sets.append("device_id = NULL")
-    elif a.device:
-        check_device_id(a.device)
-        sets.append("device_id = %s"); vals.append(a.device)
-    if a.enabled is not None:
-        sets.append("enabled = %s"); vals.append(a.enabled)
-    if not sets:
-        raise UsageError("nothing to change")
-    cur = conn.execute(f"UPDATE meters SET {', '.join(sets)}, updated_at = now() WHERE serial = %s",
-                       (*vals, a.serial))
-    if cur.rowcount != 1:
-        raise UsageError(f"no meter {a.serial}")
+    update_meter(conn, a.serial, meter_args(a), enabled=a.enabled,
+                 device_id=None if a.no_device else (a.device or KEEP))
     print(f"meter {a.serial} updated")
 
 
@@ -429,111 +495,150 @@ def cmd_list(conn, a):
 def meter_id_of(conn, serial):
     row = conn.execute("SELECT meter_id FROM meters WHERE serial = %s", (serial,)).fetchone()
     if not row:
-        raise UsageError(f"no meter {serial}")
+        raise NotFound(f"no meter {serial}")
     return row[0]
 
 
 def group_id_of(conn, name):
     row = conn.execute("SELECT group_id FROM meter_groups WHERE name = %s", (name,)).fetchone()
     if not row:
-        raise UsageError(f"no group {name}")
+        raise NotFound(f"no group {name}")
     return row[0]
 
 
-def cmd_add_group(conn, a):
-    check_name(a.name, "group")
-    if conn.execute("SELECT 1 FROM meter_groups WHERE name = %s", (a.name,)).fetchone():
-        raise UsageError(f"group {a.name} exists")
-    conn.execute("INSERT INTO meter_groups (name, description) VALUES (%s, %s)", (a.name, a.description or ""))
-    print(f"group {a.name} added")
+def add_group(conn, name, description=None):
+    check_name(name, "group")
+    if conn.execute("SELECT 1 FROM meter_groups WHERE name = %s", (name,)).fetchone():
+        raise Conflict(f"group {name} exists")
+    conn.execute("INSERT INTO meter_groups (name, description) VALUES (%s, %s)", (name, description or ""))
 
 
-def cmd_group_members(conn, a):
-    gid = group_id_of(conn, a.name)
-    mids = [meter_id_of(conn, s) for s in a.serials]
+def group_members(conn, name, serials, add):
+    """Add (add=True) or remove meters. Returns (changed, meters in the group)."""
+    gid = group_id_of(conn, name)
+    if not serials:
+        raise UsageError("no meters given")
+    mids = [meter_id_of(conn, s) for s in serials]
     n = 0
     for mid in mids:
-        if a.cmd == "group-add":
+        if add:
             n += conn.execute("""INSERT INTO meter_group_members (group_id, meter_id) VALUES (%s, %s)
                                  ON CONFLICT DO NOTHING""", (gid, mid)).rowcount
         else:
             n += conn.execute("DELETE FROM meter_group_members WHERE group_id = %s AND meter_id = %s",
                               (gid, mid)).rowcount
     total = conn.execute("SELECT count(*) FROM meter_group_members WHERE group_id = %s", (gid,)).fetchone()[0]
+    return n, total
+
+
+def cmd_add_group(conn, a):
+    add_group(conn, a.name, a.description)
+    print(f"group {a.name} added")
+
+
+def cmd_group_members(conn, a):
+    n, total = group_members(conn, a.name, a.serials, a.cmd == "group-add")
     print(f"group {a.name}: {n} meter(s) {'added' if a.cmd == 'group-add' else 'removed'}, {total} in the group")
 
 
-def schedule_values(conn, a, cur):
-    """Apply the options to the current values (dict), validate, return the new dict."""
+SCHEDULE_KINDS = ("instant", "profile", "clock")
+
+
+def schedule_values(conn, ch, cur):
+    """Apply the changes to the current values (dict), validate, return the new dict.
+    ch keys (missing / None = keep): kind, every ('4h'), at ('HH:MM'), no_at, spread ('3h'),
+    all (target all meters), group, meter (serial), priority, enabled."""
+    g = lambda k: ch.get(k)  # noqa: E731
     v = dict(cur)
-    if a.kind:
-        v["kind"] = a.kind
-    if a.every:
-        v["every"] = parse_duration(a.every)
-    if getattr(a, "no_at", False):
+    if g("kind"):
+        if g("kind") not in SCHEDULE_KINDS:
+            raise UsageError(f"kind must be one of {', '.join(SCHEDULE_KINDS)}")
+        v["kind"] = g("kind")
+    if g("every"):
+        v["every"] = parse_duration(g("every"))
+    if g("no_at"):
         v["at"] = None
-        if not a.spread:
+        if not g("spread"):
             v["spread"] = timedelta(0)
-    if a.at:
-        v["at"] = parse_at(a.at)
-    if a.spread:
-        v["spread"] = parse_duration(a.spread)
-    if getattr(a, "all", False):
+    if g("at"):
+        v["at"] = parse_at(g("at"))
+    if g("spread"):
+        v["spread"] = parse_duration(g("spread"))
+    if sum(bool(g(k)) for k in ("all", "group", "meter")) > 1:
+        raise UsageError("give one target: all, group or meter")
+    if g("all"):
         v["group_id"] = v["meter_id"] = None
-    if a.group:
-        v["group_id"], v["meter_id"] = group_id_of(conn, a.group), None
-    if a.meter:
-        v["group_id"], v["meter_id"] = None, meter_id_of(conn, a.meter)
-    if a.priority is not None:
-        v["priority"] = a.priority
-    if a.enabled is not None:
-        v["enabled"] = a.enabled
+    if g("group"):
+        v["group_id"], v["meter_id"] = group_id_of(conn, g("group")), None
+    if g("meter"):
+        v["group_id"], v["meter_id"] = None, meter_id_of(conn, g("meter"))
+    if g("priority") is not None:
+        v["priority"] = g("priority")
+    if g("enabled") is not None:
+        v["enabled"] = g("enabled")
     if not v.get("kind"):
-        raise UsageError("--kind is required")
+        raise UsageError("kind is required")
     if v.get("every") is None:
-        raise UsageError("--every is required")
+        raise UsageError("every is required")
     if v["every"] < timedelta(minutes=1):
-        raise UsageError("--every must be at least 1m")
+        raise UsageError("every must be at least 1m")
     if v["at"] is None and v["spread"]:
-        raise UsageError("--spread needs --at (fixed slots)")
+        raise UsageError("spread needs at (fixed slots)")
     if v["spread"] >= v["every"]:
-        raise UsageError("--spread must be shorter than --every")
+        raise UsageError("spread must be shorter than every")
     return v
 
 
 SCHEDULE_DEFAULTS = {"kind": None, "every": None, "at": None, "spread": timedelta(0), "group_id": None,
                      "meter_id": None, "priority": 0, "enabled": True}
 SCHEDULE_COLS = list(SCHEDULE_DEFAULTS)
+SCHEDULE_OPTS = ("kind", "every", "at", "no_at", "spread", "all", "group", "meter", "priority", "enabled")
+
+
+def add_schedule(conn, name, ch):
+    check_name(name, "schedule")
+    if conn.execute("SELECT 1 FROM schedules WHERE name = %s", (name,)).fetchone():
+        raise Conflict(f"schedule {name} exists (change it instead)")
+    v = schedule_values(conn, ch, SCHEDULE_DEFAULTS)
+    conn.execute(f"""INSERT INTO schedules (name, {', '.join(SCHEDULE_COLS)})
+                     VALUES (%s, {', '.join(['%s'] * len(SCHEDULE_COLS))})""",
+                 (name, *(v[c] for c in SCHEDULE_COLS)))
+
+
+def update_schedule(conn, name, ch):
+    row = conn.execute(f"SELECT {', '.join(SCHEDULE_COLS)} FROM schedules WHERE name = %s",
+                       (name,)).fetchone()
+    if not row:
+        raise NotFound(f"no schedule {name}")
+    cur = dict(zip(SCHEDULE_COLS, row))
+    v = schedule_values(conn, ch, cur)
+    if v == cur:
+        raise UsageError("nothing to change")
+    conn.execute(f"""UPDATE schedules SET {', '.join(f'{c} = %s' for c in SCHEDULE_COLS)}, updated_at = now()
+                     WHERE name = %s""", (*(v[c] for c in SCHEDULE_COLS), name))
+
+
+def delete_schedule(conn, name):
+    if conn.execute("DELETE FROM schedules WHERE name = %s", (name,)).rowcount != 1:
+        raise NotFound(f"no schedule {name}")
+
+
+def schedule_args(a):
+    return {k: getattr(a, k, None) for k in SCHEDULE_OPTS}
 
 
 def cmd_add_schedule(conn, a):
-    check_name(a.name, "schedule")
-    if conn.execute("SELECT 1 FROM schedules WHERE name = %s", (a.name,)).fetchone():
-        raise UsageError(f"schedule {a.name} exists (use set-schedule)")
-    v = schedule_values(conn, a, SCHEDULE_DEFAULTS)
-    conn.execute(f"""INSERT INTO schedules (name, {', '.join(SCHEDULE_COLS)})
-                     VALUES (%s, {', '.join(['%s'] * len(SCHEDULE_COLS))})""",
-                 (a.name, *(v[c] for c in SCHEDULE_COLS)))
+    add_schedule(conn, a.name, schedule_args(a))
     print(f"schedule {a.name} added")
 
 
 def cmd_set_schedule(conn, a):
-    row = conn.execute(f"SELECT {', '.join(SCHEDULE_COLS)} FROM schedules WHERE name = %s",
-                       (a.name,)).fetchone()
-    if not row:
-        raise UsageError(f"no schedule {a.name}")
-    cur = dict(zip(SCHEDULE_COLS, row))
-    v = schedule_values(conn, a, cur)
-    if v == cur:
-        raise UsageError("nothing to change")
-    conn.execute(f"""UPDATE schedules SET {', '.join(f'{c} = %s' for c in SCHEDULE_COLS)}, updated_at = now()
-                     WHERE name = %s""", (*(v[c] for c in SCHEDULE_COLS), a.name))
+    update_schedule(conn, a.name, schedule_args(a))
     print(f"schedule {a.name} updated")
 
 
 def cmd_delete_schedule(conn, a):
-    if conn.execute("DELETE FROM schedules WHERE name = %s", (a.name,)).rowcount != 1:
-        raise UsageError(f"no schedule {a.name}")
+    delete_schedule(conn, a.name)
     print(f"schedule {a.name} deleted")
 
 
@@ -597,7 +702,7 @@ DIFF_STATUSES = ("meter_only", "model_only", "class_differs")
 def meter_model_of(conn, serial):
     row = conn.execute("SELECT meter_id, model, objects_read_at FROM meters WHERE serial = %s", (serial,)).fetchone()
     if not row:
-        raise UsageError(f"no meter {serial}")
+        raise NotFound(f"no meter {serial}")
     return row
 
 
@@ -624,33 +729,36 @@ def cmd_objects(conn, a):
     table(out, ["obis", "class", "class_name", "status", "in_model", "name"])
 
 
-def cmd_learn_model(conn, a):
-    check_name(a.name, "model")
-    mid, _model, read_at = meter_model_of(conn, a.from_meter)
+def learn_model(conn, name, serial, manufacturer=None, description=None, prune=False):
+    """Model from the meter's object list (readable classes). An existing model is merged:
+    its names and on/off choices are kept, new objects added; prune removes objects the
+    meter does not have. Returns a summary dict."""
+    check_name(name, "model")
+    mid, _model, read_at = meter_model_of(conn, serial)
     if read_at is None:
-        raise UsageError(f"no object list for meter {a.from_meter} yet: hes_cli.py enqueue {a.from_meter} objects")
+        raise UsageError(f"no object list for meter {serial} yet: queue an objects read "
+                         f"(hes_cli.py enqueue {serial} objects)")
     meter = {r[0]: (r[1], r[2]) for r in conn.execute(
         "SELECT obis, class_id, description FROM meter_objects WHERE meter_id = %s", (mid,))
         if r[1] in SUPPORTED_CLASSES}
     if not meter:
-        raise UsageError(f"meter {a.from_meter} has no object of a readable class")
-    exists = conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (a.name,)).fetchone()
+        raise UsageError(f"meter {serial} has no object of a readable class")
+    exists = conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (name,)).fetchone()
     conn.execute("""INSERT INTO meter_models (model, manufacturer, description) VALUES (%s, %s, %s)
                     ON CONFLICT (model) DO UPDATE SET
                       manufacturer = COALESCE(NULLIF(EXCLUDED.manufacturer, ''), meter_models.manufacturer),
                       description  = COALESCE(NULLIF(EXCLUDED.description, ''), meter_models.description)""",
-                 (a.name, a.manufacturer or "", a.description or f"learned from meter {a.from_meter}"))
+                 (name, manufacturer or "", description or f"learned from meter {serial}"))
     model = {r[0]: r[1] for r in conn.execute("SELECT obis, class_id FROM model_objects WHERE model = %s",
-                                                (a.name,))}
+                                                (name,))}
     # IS 15959 instantaneous + scaler profile: instant jobs read them (unless set already)
-    if (meter.get(INSTANT_PROFILE_OBIS, (0,))[0] == 7 and meter.get(SCALER_PROFILE_OBIS, (0,))[0] == 7
-            and conn.execute("""UPDATE meter_models SET instant_profile = %s, scaler_profile = %s
-                                WHERE model = %s AND instant_profile IS NULL""",
-                             (INSTANT_PROFILE_OBIS, SCALER_PROFILE_OBIS, a.name)).rowcount):
-        print(f"  instant reads through the instantaneous profile {INSTANT_PROFILE_OBIS} "
-              f"(scalers {SCALER_PROFILE_OBIS}); set-model {a.name} --no-instant-profile to read registers")
+    instant_profile_set = bool(
+        meter.get(INSTANT_PROFILE_OBIS, (0,))[0] == 7 and meter.get(SCALER_PROFILE_OBIS, (0,))[0] == 7
+        and conn.execute("""UPDATE meter_models SET instant_profile = %s, scaler_profile = %s
+                            WHERE model = %s AND instant_profile IS NULL""",
+                         (INSTANT_PROFILE_OBIS, SCALER_PROFILE_OBIS, name)).rowcount)
     sort = conn.execute("SELECT coalesce(max(sort), -1) FROM model_objects WHERE model = %s",
-                        (a.name,)).fetchone()[0]
+                        (name,)).fetchone()[0]
     added = changed = 0
     for obis in sorted(meter, key=obis_key):
         cls, desc = meter[obis]
@@ -658,70 +766,100 @@ def cmd_learn_model(conn, a):
             sort += 1
             conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
                             VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                         (a.name, obis, cls, object_name(desc), SUPPORTED_CLASSES[cls], default_enabled(obis, cls),
+                         (name, obis, cls, object_name(desc), SUPPORTED_CLASSES[cls], default_enabled(obis, cls),
                           sort))
             added += 1
         elif model[obis] != cls:        # the meter is the authority on the class
             conn.execute("UPDATE model_objects SET class_id = %s, read_group = %s WHERE model = %s AND obis = %s",
-                         (cls, SUPPORTED_CLASSES[cls], a.name, obis))
+                         (cls, SUPPORTED_CLASSES[cls], name, obis))
             changed += 1
     gone = sorted((o for o in model if o not in meter), key=obis_key)
-    if gone and a.prune:
-        conn.execute("DELETE FROM model_objects WHERE model = %s AND obis = ANY(%s)", (a.name, gone))
+    if gone and prune:
+        conn.execute("DELETE FROM model_objects WHERE model = %s AND obis = ANY(%s)", (name, gone))
     total, on = conn.execute("SELECT count(*), count(*) FILTER (WHERE enabled) FROM model_objects WHERE model = %s",
-                             (a.name,)).fetchone()
-    print(f"model {a.name} {'merged' if exists else 'created'} from meter {a.from_meter} "
-          f"(object list read {read_at:%Y-%m-%d %H:%M}): {total} objects, {on} enabled")
-    if exists:
-        print(f"  {added} added, {changed} class changed, {len(model) - changed - len(gone)} kept as they were")
+                             (name,)).fetchone()
+    return {"model": name, "created": not exists, "from_meter": serial, "object_list_read_at": read_at,
+            "objects": total, "enabled": on, "added": added, "class_changed": changed,
+            "kept": len(model) - changed - len(gone), "not_in_meter": gone, "pruned": bool(gone and prune),
+            "instant_profile_set": instant_profile_set}
+
+
+def cmd_learn_model(conn, a):
+    r = learn_model(conn, a.name, a.from_meter, a.manufacturer, a.description, a.prune)
+    if r["instant_profile_set"]:
+        print(f"  instant reads through the instantaneous profile {INSTANT_PROFILE_OBIS} "
+              f"(scalers {SCALER_PROFILE_OBIS}); set-model {a.name} --no-instant-profile to read registers")
+    print(f"model {a.name} {'created' if r['created'] else 'merged'} from meter {a.from_meter} "
+          f"(object list read {r['object_list_read_at']:%Y-%m-%d %H:%M}): {r['objects']} objects, "
+          f"{r['enabled']} enabled")
+    if not r["created"]:
+        print(f"  {r['added']} added, {r['class_changed']} class changed, {r['kept']} kept as they were")
+    gone = r["not_in_meter"]
     if gone:
         print(f"  {len(gone)} not in the meter, {'removed' if a.prune else 'kept (--prune removes them)'}: "
               + ", ".join(gone[:10]) + (" ..." if len(gone) > 10 else ""))
     print(f"  tune with: hes_cli.py set-object {a.name} OBIS --enable|--disable;  list objects --model {a.name}")
 
 
-def cmd_set_object(conn, a):
+def update_object(conn, model, obis, enabled=None, name=None):
     sets, vals = [], []
-    if a.enabled is not None:
-        sets.append("enabled = %s"); vals.append(a.enabled)
-    if a.label is not None:
-        sets.append("name = %s"); vals.append(a.label)
+    if enabled is not None:
+        sets.append("enabled = %s"); vals.append(enabled)
+    if name is not None:
+        sets.append("name = %s"); vals.append(name)
     if not sets:
-        raise UsageError("nothing to change: --enable, --disable or --name")
+        raise UsageError("nothing to change: enabled or name")
     if conn.execute(f"UPDATE model_objects SET {', '.join(sets)} WHERE model = %s AND obis = %s",
-                    (*vals, a.model, a.obis)).rowcount != 1:
-        raise UsageError(f"no object {a.obis} in model {a.model}")
+                    (*vals, model, obis)).rowcount != 1:
+        raise NotFound(f"no object {obis} in model {model}")
+
+
+def cmd_set_object(conn, a):
+    update_object(conn, a.model, a.obis, a.enabled, a.label)
     print(f"model {a.model}: {a.obis} updated")
 
 
-def cmd_set_model(conn, a):
+def update_model(conn, name, instant_profile=KEEP, scaler_profile=KEEP, manufacturer=None, description=None):
+    """Profiles: an OBIS code, or None to clear. Returns (instant_profile, scaler_profile)."""
     sets, vals = [], []
-    for col, val, off in (("instant_profile", a.instant_profile, a.no_instant_profile),
-                          ("scaler_profile", a.scaler_profile, a.no_scaler_profile)):
-        if off:
-            sets.append(f"{col} = NULL")
-        elif val:
+    for col, val in (("instant_profile", instant_profile), ("scaler_profile", scaler_profile)):
+        if val is KEEP:
+            continue
+        if val is not None:
             check_obis(val)
-            sets.append(f"{col} = %s"); vals.append(val)
-    if a.manufacturer is not None:
-        sets.append("manufacturer = %s"); vals.append(a.manufacturer)
-    if a.description is not None:
-        sets.append("description = %s"); vals.append(a.description)
+        sets.append(f"{col} = %s"); vals.append(val)
+    if manufacturer is not None:
+        sets.append("manufacturer = %s"); vals.append(manufacturer)
+    if description is not None:
+        sets.append("description = %s"); vals.append(description)
     if not sets:
         raise UsageError("nothing to change")
     row = conn.execute(f"UPDATE meter_models SET {', '.join(sets)} WHERE model = %s "
-                       "RETURNING instant_profile, scaler_profile", (*vals, a.name)).fetchone()
+                       "RETURNING instant_profile, scaler_profile", (*vals, name)).fetchone()
     if not row:
-        raise UsageError(f"no model {a.name}")
+        raise NotFound(f"no model {name}")
+    return row
+
+
+def cmd_set_model(conn, a):
+    pick = lambda val, off: None if off else (val or KEEP)  # noqa: E731
+    row = update_model(conn, a.name, pick(a.instant_profile, a.no_instant_profile),
+                       pick(a.scaler_profile, a.no_scaler_profile), a.manufacturer, a.description)
     print(f"model {a.name} updated: instant reads "
           + (f"through profile {row[0]}" + (f", scalers from {row[1]}" if row[1] else "") if row[0]
              else "register by register"))
 
 
-def cmd_forget_layout(conn, a):
-    mid = meter_id_of(conn, a.serial)
+def forget_layout(conn, serial):
+    """Drop the meter's cached profile columns and scalers. Returns (column lists, scalers)."""
+    mid = meter_id_of(conn, serial)
     n = conn.execute("DELETE FROM meter_profile_columns WHERE meter_id = %s", (mid,)).rowcount
     n2 = conn.execute("DELETE FROM meter_scalers WHERE meter_id = %s", (mid,)).rowcount
+    return n, n2
+
+
+def cmd_forget_layout(conn, a):
+    n, n2 = forget_layout(conn, a.serial)
     print(f"meter {a.serial}: {n} cached profile column list(s) and {n2} scaler(s) dropped")
 
 
@@ -876,15 +1014,14 @@ def cmd_import_devices(conn, a):
 
 
 def cmd_export_devices(conn, a):
-    rows = conn.execute("SELECT device_id, secret, local_port FROM devices WHERE enabled ORDER BY device_id").fetchall()
-    write_atomic(a.out, json.dumps(devices_json(rows), indent=2) + "\n")
-    print(f"{len(rows)} enabled devices written to {a.out}")
+    n = export_devices(conn, a.out)
+    print(f"{n} enabled devices written to {a.out}")
 
 
 def cmd_add_token(conn, a):
     check_name(a.name, "token")
     if conn.execute("SELECT 1 FROM api_tokens WHERE name = %s", (a.name,)).fetchone():
-        raise UsageError(f"token {a.name} exists (revoke it and add one with another name)")
+        raise Conflict(f"token {a.name} exists (revoke it and add one with another name)")
     expires = parse_duration(a.expires) if a.expires else None
     token = new_token()
     conn.execute("""INSERT INTO api_tokens (name, role, token_hash, created_by, expires_at)
@@ -897,7 +1034,7 @@ def cmd_add_token(conn, a):
 def cmd_revoke_token(conn, a):
     if conn.execute("UPDATE api_tokens SET revoked_at = now() WHERE name = %s AND revoked_at IS NULL",
                     (a.name,)).rowcount != 1:
-        raise UsageError(f"no active token {a.name}")
+        raise NotFound(f"no active token {a.name}")
     print(f"token {a.name} revoked")
 
 
@@ -963,6 +1100,7 @@ def build_parser():
     s.add_argument("id"); s.add_argument("--secret")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--local-port", type=int); g.add_argument("--no-local-port", action="store_true")
+    s.add_argument("--notes")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--enable", dest="enabled", action="store_const", const=True)
     g.add_argument("--disable", dest="enabled", action="store_const", const=False)
