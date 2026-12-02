@@ -547,13 +547,42 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                       SELECT ts, drift_s FROM clock_checks cc WHERE cc.meter_id = m.meter_id ORDER BY ts DESC LIMIT 1
                     ) c ON true"""
 
+    # sort name -> (expression, cast, neutral value for NULL / empty, empty test or None)
+    METER_SORTS = {
+        "serial": ("m.serial", "text", None, None),
+        "model": ("m.model", "text", None, None),
+        "location": ("m.location", "text", "''", "m.location = ''"),
+        "last_read_at": ("m.last_read_at", "timestamptz", "'epoch'::timestamptz", "m.last_read_at IS NULL"),
+        "last_seen_at": ("m.last_seen_at", "timestamptz", "'epoch'::timestamptz", "m.last_seen_at IS NULL"),
+        "clock_drift_s": ("abs(c.drift_s)", "float8", "0", "c.drift_s IS NULL"),
+    }
+
+    @app.get("/meters/locations")
+    def meter_locations(_=Depends(viewer)):
+        """Distinct non-empty meter locations with their meter counts."""
+        with pool.connection() as conn:
+            rows = conn.execute("""SELECT location, count(*) FROM meters WHERE location <> ''
+                                   GROUP BY location ORDER BY location""").fetchall()
+        return {"items": [{"location": r[0], "meters": r[1]} for r in rows], "next": None}
+
     @app.get("/meters")
     def meters(problems: bool = Query(False, description="enabled meters offline / unknown link, or last read error / partial"),
                group: Optional[str] = None, model: Optional[str] = None,
                read_status: Optional[str] = Query(None, pattern="^(never|ok|partial|error)$"),
                online: Optional[bool] = None,
+               q: Optional[str] = Query(None, description="serial starts with this"),
+               location: Optional[str] = Query(None, description="location contains this (any case)"),
+               sort: str = Query("serial", pattern="^(" + "|".join(METER_SORTS) + ")$",
+                                 description="sort column; empty values sort last, clock_drift_s by size"),
+               dir: str = Query("asc", pattern="^(asc|desc)$"),
                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         where, vals = [], []
+        if q:
+            where.append("m.serial LIKE %s"); vals.append(q.replace("\\", "\\\\").replace("%", "\\%")
+                                                           .replace("_", "\\_") + "%")
+        if location:
+            where.append("m.location ILIKE %s"); vals.append("%" + location.replace("\\", "\\\\")
+                                                              .replace("%", "\\%").replace("_", "\\_") + "%")
         if problems:
             where.append("m.enabled AND (m.online IS NOT TRUE OR m.read_status IN ('error', 'partial'))")
         if group:
@@ -565,8 +594,18 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             where.append("m.read_status = %s"); vals.append(read_status)
         if online is not None:
             where.append("m.online = %s"); vals.append(online)
-        return page(f"SELECT {METER_COLS}, m.serial AS _k0 {METER_FROM}", where, vals, [("m.serial", "text")],
-                    False, format, limit, cursor, "meters")
+        expr, cast, neutral, is_empty = METER_SORTS[sort]
+        desc = dir == "desc"
+        keys = []
+        if is_empty:  # empty values last in both directions: the flag sorts in the page direction too
+            keys.append((f"({is_empty}) = {'false' if desc else 'true'}", "boolean"))
+            expr = f"coalesce({expr}, {neutral})" if neutral != "''" else expr
+        if sort != "serial":
+            keys.append((expr, cast))
+        keys.append(("m.serial", "text"))
+        kcols = ", ".join(f"{e} AS _k{i}" for i, (e, _c) in enumerate(keys))
+        return page(f"SELECT {METER_COLS}, {kcols} {METER_FROM}", where, vals, keys,
+                    desc, format, limit, cursor, "meters")
 
     @app.get("/meters/{serial}")
     def meter(serial: str, _=Depends(viewer)):  # also called after a change
@@ -783,6 +822,37 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         if not job_id:
             refuse(p, "enqueue", serial, details, 409, f"a {body.kind} read of meter {serial} is already running")
         return {"job_id": job_id, "serial": serial, "kind": body.kind, "status": "queued"}
+
+    BULK_MAX = 500
+
+    class BulkJobRequest(BaseModel):
+        serials: list[str] = Field(description=f"meters to read (1..{BULK_MAX})")
+        kind: str = Field(description="instant, profile (after the last stored row), clock or objects")
+
+    @app.post("/jobs/bulk", status_code=202)
+    def queue_bulk(body: BulkJobRequest, p: Principal = Depends(require("operator", "enqueue"))):
+        """Queue one read per meter. Meters with that read already running are skipped."""
+        serials = list(dict.fromkeys(s for s in body.serials if s))  # unique, in order
+        details = {"kind": body.kind, "meters": len(serials)}
+        if body.kind not in READ_KINDS:
+            refuse(p, "enqueue", None, details, 400, f"kind must be one of {', '.join(READ_KINDS)}")
+        if not 1 <= len(serials) <= BULK_MAX:
+            refuse(p, "enqueue", None, details, 400, f"give 1..{BULK_MAX} serials")
+        queued, running, unknown = [], [], []
+        with pool.connection() as conn:
+            ids = dict(conn.execute("SELECT serial, meter_id FROM meters WHERE serial = ANY(%s)", (serials,)).fetchall())
+            with conn.transaction():
+                for s in serials:
+                    if s not in ids:
+                        unknown.append(s)
+                        continue
+                    job_id = hes_cli.enqueue_job(conn, ids[s], body.kind, {}, "api", p.name)
+                    if job_id:
+                        queued.append({"serial": s, "job_id": job_id})
+                        hes_cli.audit(conn, p.name, "api", "enqueue", s, {"kind": body.kind, "job_id": job_id, "bulk": True})
+                    else:
+                        running.append(s)
+        return {"kind": body.kind, "queued": queued, "running": running, "unknown": unknown}
 
     @app.post("/meters/{serial}/trace")
     def trace(serial: str, body: TraceRequest, p: Principal = Depends(require("operator", "trace"))):

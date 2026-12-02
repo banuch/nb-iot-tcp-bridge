@@ -326,6 +326,51 @@ a.split-item:hover { text-decoration: none; } a.split-item:hover b { text-decora
 .tip-title { font-weight: 600; margin-bottom: 4px; }
 .tip-row { display: flex; align-items: center; gap: 7px; }
 .tip-row b { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
+/* ------------------------------------------------------------ meter inventory */
+.th-sort { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-transform: inherit; letter-spacing: inherit; gap: 4px; }
+.th-sort:hover { background: none; color: var(--text); }
+.th-sort .arrow { opacity: .35; font-size: 11px; }
+.th-sort.on { color: var(--accent); } .th-sort.on .arrow { opacity: 1; }
+td.sel, th:first-child:has(> input[type=checkbox]) { width: 1%; padding-right: 0; }
+.input-icon { position: relative; display: flex; align-items: center; }
+.input-icon .icon { position: absolute; left: 9px; color: var(--muted); pointer-events: none; }
+.input-icon input { padding-left: 30px; width: 100%; }
+.search-field { min-width: 200px; }
+.bulk-bar {
+  position: sticky; top: calc(var(--top-h) + 8px); z-index: 5; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 14px;
+  margin-bottom: 12px; padding: 10px 14px; border-radius: var(--radius); border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel)); box-shadow: var(--shadow);
+}
+.bulk-bar > span { align-self: center; }
+.bulk-bar label.field { min-width: 0; }
+.toolbar-end { margin-left: auto; display: flex; gap: 8px; align-items: flex-end; }
+
+/* ------------------------------------------------------------ meter detail */
+.read-ctl { display: flex; gap: 8px; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 0 16px; overflow-x: auto; scrollbar-width: thin; }
+.tab {
+  border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px; margin-bottom: -1px;
+  color: var(--muted); white-space: nowrap; font-weight: 500;
+}
+.tab:hover { background: none; color: var(--text); }
+.tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+button.link.strong { font-weight: 700; }
+.phase-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.phase-card {
+  background: var(--panel); border: 1px solid var(--line); border-top: 3px solid var(--line); border-radius: var(--radius);
+  padding: 10px 14px 6px; box-shadow: var(--shadow);
+}
+.phase-card.ph-r { border-top-color: var(--phase-r); } .phase-card.ph-y { border-top-color: var(--phase-y); } .phase-card.ph-b { border-top-color: var(--phase-b); }
+.phase-head { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
+.ph-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--viz-none); }
+.ph-r .ph-dot { background: var(--phase-r); } .ph-y .ph-dot { background: var(--phase-y); } .ph-b .ph-dot { background: var(--phase-b); }
+.reading { display: grid; grid-template-columns: 1fr auto; column-gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.phase-head + .reading { border-top: 0; }
+.reading-name { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reading-val { grid-row: span 2; align-self: center; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+.reading-val .unit { font-size: 12px; font-weight: 500; color: var(--muted); }
+.reading-ts { font-size: 11px; color: var(--muted); }
+
 @media (max-width: 1100px) { .span-8, .span-4, .span-6 { grid-column: span 12; } }
 @media (max-width: 640px) {
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
