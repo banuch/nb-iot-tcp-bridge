@@ -119,6 +119,25 @@ function yesNo(v, goodWhenTrue = true) {
   return h('span', { class: (v === goodWhenTrue) ? 'ok' : 'bad' }, v ? 'yes' : 'no');
 }
 function badge(text, cls = '') { return h('span', { class: 'badge ' + cls }, text); }
+// meter clock offset (meter - network time, s) as "−6 h 39 m", "+12 s"
+function fmtDrift(d) {
+  if (d === null || d === undefined) return '';
+  const a = Math.abs(d), sign = d < 0 ? '−' : d > 0 ? '+' : '';
+  if (a < 60) return sign + Math.round(a) + ' s';
+  const hh = Math.floor(a / 3600), mm = Math.floor((a % 3600) / 60), ss = Math.round(a % 60);
+  return sign + (hh ? `${hh} h ${mm} m` : `${mm} m${ss ? ' ' + ss + ' s' : ''}`);
+}
+const CLOCK_WARN_S = 300;
+function driftBadge(d) {
+  if (d === null || d === undefined) return h('span', { class: 'muted' }, 'not checked');
+  return badge(fmtDrift(d) + (d < 0 ? ' behind' : d > 0 ? ' ahead' : ''), Math.abs(d) > CLOCK_WARN_S ? 'warn' : 'good');
+}
+const TIME_SRC = {
+  session: ['clock read in the same session', ''], earlier: ['offset from an earlier clock check (this session\'s read failed)', 'info'],
+  jump: ['the clock offset changed since the last check: time uncertain', 'warn'],
+  backfill: ['stored before network time existed: offset from the nearest clock check', 'info'],
+  none: ['no clock check: network time = meter time', 'warn'],
+};
 function onlinePill(v) {
   if (v === null || v === undefined) return badge('Unknown');
   return v ? badge('Online', 'ok') : badge('Offline', 'bad');
@@ -897,7 +916,7 @@ async function viewDashboard() {
         title: 'Enabled meters with a successful read in the last 24 hours' }),
       kpi({ label: 'Clock drift > 5 min', value: fmtNum(ck.drifting), ic: 'clock', tone: ck.drifting ? 'warn' : 'good',
         sub: `of ${fmtNum(ck.checked)} meters checked`,
-        href: meters.clock_drift.length ? '#/meters/' + enc(meters.clock_drift[0].serial) : null }));
+        href: '#/meters' + qs({ drift_over: meters.drift_threshold_s || CLOCK_WARN_S }) }));
 
     const readsBody = jobs.buckets.length && (jobs.totals.done + jobs.totals.failed + jobs.totals.cancelled)
       ? h('div', {}, legend([['m-good', 'Successful'], ['m-bad', 'Failed'], ['m-none', 'Cancelled']]), readsChart(jobs.buckets, jobs.bucket))
@@ -958,12 +977,11 @@ async function viewDashboard() {
     const driftCard = card('Clock drift', `Meters off by more than ${Math.round(meters.drift_threshold_s / 60)} min (last check)`,
       table([
         ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial), class: 'mono' }, x.serial)],
-        ['Drift', x => {
-          const a = Math.abs(x.drift_s), hh = Math.floor(a / 3600), mm = Math.round((a % 3600) / 60);
-          return `${x.drift_s < 0 ? 'behind' : 'ahead'} ${hh ? hh + ' h ' : ''}${mm} min`;
-        }],
+        ['Offset', x => driftBadge(x.drift_s)],
         ['Checked', x => fmtTime(x.checked_at)],
-      ], meters.clock_drift, 'No meter clock is off by more than the threshold.'), null, 'span-6');
+      ], meters.clock_drift, 'No meter clock is off by more than the threshold.'),
+      meters.clock_drift.length ? h('a', { href: '#/meters' + qs({ drift_over: meters.drift_threshold_s }), class: 'small' }, 'All such meters')
+        : null, 'span-6');
 
     body.replaceChildren(kpis, h('div', { class: 'dash-grid' }, readsCard, linkCard, rateCard, perfCard, modelCard, eventsCard, driftCard));
   }
@@ -1017,6 +1035,8 @@ async function viewMeters() {
   const search = h('input', { type: 'search', placeholder: 'Serial starts with…', value: rq('q'), 'aria-label': 'Search serial' });
   const loc = h('input', { type: 'search', list: 'meter-locations', placeholder: 'Any location', value: rq('location') });
   const problems = checkbox('Problems only', rq('problems') === 'true');
+  const driftOver = Number(rq('drift_over')) || CLOCK_WARN_S;
+  const clockOff = checkbox(`Clock off > ${fmtDrift(driftOver).replace(/^[+−]/, '')}`, rq('drift_over') !== '');
   const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], rq('group'));
   const model = select([['', 'All models'], ...models.items.map(m => m.model)], rq('model'));
   const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], rq('online'));
@@ -1025,6 +1045,7 @@ async function viewMeters() {
   const params = () => ({
     q: search.value.trim(), location: loc.value.trim(), group: group.value, model: model.value,
     online: online.value, read_status: readStatus.value, problems: problems[1].checked ? 'true' : '',
+    drift_over: clockOff[1].checked ? driftOver : '',
     sort: st.sort === 'serial' ? '' : st.sort, dir: st.dir === 'desc' ? 'desc' : '',
   });
 
@@ -1090,7 +1111,9 @@ async function viewMeters() {
     ['Enabled', m => enabledPill(m.enabled)],
     ['Last read', m => statusBadge(m.read_status)],
     [sortHead('Read at', 'last_read_at', 'desc'), m => fmtTime(m.last_read_at)],
-    [sortHead('Clock drift s', 'clock_drift_s', 'desc'), m => m.clock_drift_s === null ? '' : Math.round(m.clock_drift_s), 'num'],
+    [sortHead('Clock offset', 'clock_drift_s'), m => m.clock_drift_s === null ? '' :
+      h('span', { class: Math.abs(m.clock_drift_s) > CLOCK_WARN_S ? 'warn-text' : '', title: Math.round(m.clock_drift_s) + ' s' },
+        fmtDrift(m.clock_drift_s)), 'num'],
     [sortHead('Location', 'location'), m => m.location],
     ['Last error', m => m.last_error || '', 'wrap'],
   ].filter(Boolean);
@@ -1111,11 +1134,11 @@ async function viewMeters() {
   cleanups.push(() => clearTimeout(t));
   search.addEventListener('input', later);
   loc.addEventListener('input', later);
-  [problems[1], group, model, online, readStatus].forEach(el => el.addEventListener('change', refresh));
+  [problems[1], clockOff[1], group, model, online, readStatus].forEach(el => el.addEventListener('change', refresh));
   const exportBtn = csvBtn(b => downloadCsv(b, '/meters', params(), 'meters.csv'));
   const reset = h('button', { type: 'button', class: 'link', onclick: () => {
     search.value = loc.value = group.value = model.value = online.value = readStatus.value = '';
-    problems[1].checked = false;
+    problems[1].checked = clockOff[1].checked = false;
     refresh();
   } }, 'Reset filters');
   refresh();
@@ -1125,7 +1148,7 @@ async function viewMeters() {
     h('div', { class: 'panel toolbar' },
       h('label', { class: 'field search-field' }, 'Search', h('span', { class: 'input-icon' }, icon('search', 'sm'), search)),
       field('Location', loc), datalist('meter-locations', locs.items.map(l => l.location)),
-      field('Group', group), field('Model', model), field('Link', online), field('Last read', readStatus), problems[0], reset),
+      field('Group', group), field('Model', model), field('Link', online), field('Last read', readStatus), problems[0], clockOff[0], reset),
     bulk ? bulkBar : null,
     listWrap);
 }
@@ -1228,6 +1251,8 @@ async function viewMeter(serial, tab) {
         h('span', { class: 'muted small' }, fmtTime(m.last_read_at)))),
       h('div', { class: 'fact' }, h('span', {}, 'Board'), h('span', { class: 'mono' }, m.device_id || '—')),
       h('div', { class: 'fact' }, h('span', {}, 'State'), h('span', {}, enabledPill(m.enabled))),
+      h('div', { class: 'fact', title: 'Meter clock minus network time at the last clock check. The HES never sets the meter clock.' },
+        h('span', {}, 'Meter clock'), h('span', {}, driftBadge(m.clock_drift_s))),
       m.trace_until ? h('div', { class: 'fact' }, h('span', {}, 'Trace'), badge('on until ' + fmtTime(m.trace_until), 'info')) : null)));
 
   const body = h('div', { class: 'tab-body', role: 'tabpanel' });
@@ -1290,8 +1315,6 @@ async function meterOverview(ctx) {
   const { m, serial } = ctx;
   const status = panel('Status', h('dl', { class: 'kv' },
     h('dt', {}, 'Last error'), h('dd', {}, m.last_error ? `${fmtTime(m.last_error_at)} ${m.last_error}` : h('span', { class: 'muted' }, 'none')),
-    h('dt', {}, 'Clock drift'), h('dd', {}, m.clock_drift_s === null ? h('span', { class: 'muted' }, 'not checked') :
-      `${Math.round(m.clock_drift_s)} s (checked ${fmtTime(m.clock_checked_at)})`),
     h('dt', {}, 'Trace'), h('dd', {}, m.trace_until ? badge('on until ' + fmtTime(m.trace_until), 'info') : 'off'),
     h('dt', {}, 'Groups'), h('dd', {}, m.groups.length ? m.groups.map((g, i) =>
       [i ? ', ' : '', h('a', { href: '#/groups/' + enc(g) }, g)]) : h('span', { class: 'muted' }, 'none')),
@@ -1308,10 +1331,37 @@ async function meterOverview(ctx) {
   await load();
   ctx.live(load);
   const more = (label, id) => h('button', { type: 'button', class: 'link small', onclick: () => ctx.show(id) }, label);
-  return h('div', {}, status,
+  return h('div', {}, status, await clockPanel(ctx),
     h('div', { class: 'grid-2' },
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent jobs'), more('All jobs', 'jobs')), jobsWrap),
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent events'), more('All events', 'events')), evWrap)));
+}
+
+// meter clock: offset at the last check, jumps, offset over 7 days. The HES never writes the
+// meter clock (it needs a higher-level password): it keeps both times instead.
+async function clockPanel(ctx) {
+  const { m, serial } = ctx;
+  const since = new Date(Date.now() - 7 * 86400000).toISOString();
+  const [checks, jumps] = await Promise.all([
+    api('GET', `/meters/${enc(serial)}/clock` + qs({ from: since, limit: 2000 })),
+    api('GET', '/events' + qs({ serial, kind: 'clock_jump', limit: 5 })),
+  ]);
+  const last = checks.items[0];
+  const pts = checks.items.filter(c => c.drift_s !== null).slice().reverse()
+    .map(c => ({ t: Date.parse(c.ts), v: Math.round(c.drift_s), label: c.ts }));
+  const facts = h('dl', { class: 'kv' },
+    h('dt', {}, 'Offset'), h('dd', {}, driftBadge(m.clock_drift_s),
+      m.clock_drift_s === null ? null : h('span', { class: 'muted small' }, ` ${Math.round(m.clock_drift_s)} s, meter minus network time`)),
+    h('dt', {}, 'Last check'), h('dd', {}, last ? `${fmtTime(last.ts)} (meter showed ${fmtTime(last.meter_time)})` :
+      h('span', { class: 'muted' }, 'none: checked on every instant or profile read')),
+    h('dt', {}, 'Jumps'), h('dd', {}, jumps.items.length ? jumps.items.map((e, i) => [i ? '; ' : '', fmtTime(e.ts),
+      ` ${fmtDrift(e.data?.previous_drift_s)} → ${fmtDrift(e.data?.drift_s)}`])
+      : h('span', { class: 'muted' }, 'none recorded')),
+    h('dt', {}, 'How times are kept'), h('dd', { class: 'small' }, 'The HES does not set the meter clock. Instant values are ' +
+      'stamped with network time when read. Load profile rows keep the meter\'s own time and also get network time ' +
+      '(meter time minus the offset of the same session\'s clock check).'));
+  return h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Meter clock')), facts,
+    pts.length > 1 ? [legend([['m-good', 'Offset (s), last 7 days']]), timeChart(pts, 'Clock offset', 's')] : null);
 }
 
 // --- tab: instantaneous values, grouped by phase (IEC 62056-61: OBIS C 21-40 L1, 41-60 L2, 61-80 L3)
@@ -1361,8 +1411,9 @@ function meterInstant(ctx) {
     h('div', { class: 'phase-head' }, h('strong', {}, title)), rs.map(line)) : null;
   const newest = readings.reduce((a, r) => (r.ts > a ? r.ts : a), '');
   return h('div', {},
-    h('p', { class: 'muted small' }, 'Latest stored value of each object, each with its own read time (meter time zone). Newest read: ',
-      fmtTime(newest), '.'),
+    h('p', { class: 'muted small' }, 'Latest stored value of each object, each with the network time it was read at ' +
+      '(not the meter clock', ctx.m.clock_drift_s !== null && Math.abs(ctx.m.clock_drift_s) > 60 ?
+      [', which is ', fmtDrift(ctx.m.clock_drift_s), ' off'] : null, '). Newest read: ', fmtTime(newest), '.'),
     cards.length ? h('div', { class: 'phase-grid' }, cards) : null,
     h('div', { class: 'phase-grid' }, group('Totals', totals), group('Energy registers', energy)),
     other.length ? [h('div', { class: 'section-title' }, 'Other objects'), table([
@@ -1443,7 +1494,9 @@ async function meterProfile(ctx) {
       b ? h('div', { class: 'actions' }, b) : null);
   }
   const profiles = [...new Set(recent.items.map(r => r.profile_obis))];
-  const latest = recent.items[0].ts;
+  let tmode = 'network';
+  const tcol = r => tmode === 'network' ? r.ts_net : r.ts;
+  let latest = tcol(recent.items[0]);
   const prof = select(profiles.map(p => [p, names[p] ? `${names[p]} (${p})` : p]), profiles[0]);
   const from = h('input', { type: 'datetime-local', value: shiftLocal(latest, -86400000) });
   const to = h('input', { type: 'datetime-local', value: shiftLocal(latest, 60000) });
@@ -1451,14 +1504,32 @@ async function meterProfile(ctx) {
     h('button', { type: 'button', onclick: () => { from.value = shiftLocal(latest, -days * 86400000); to.value = shiftLocal(latest, 60000); load(); } }, l)));
   const channel = select([], '');
   const out = h('div', {}, skeleton());
-  const params = () => ({ profile: prof.value, from: from.value, to: to.value });
+  const params = () => ({ profile: prof.value, from: from.value, to: to.value, time: tmode });
+  const tseg = h('div', { class: 'seg sm', role: 'group', 'aria-label': 'Time base' });
+  const drawSeg = () => tseg.replaceChildren(...[['network', 'Network time'], ['meter', 'Meter time']].map(([k, l]) =>
+    h('button', { type: 'button', 'aria-pressed': k === tmode ? 'true' : 'false',
+      title: k === 'network' ? 'Server (NTP) time: meter time minus the clock offset' : 'The meter\'s own clock, as it stamped the rows',
+      onclick: () => {
+        if (k === tmode) return;
+        // keep the same instants: move from / to by the offset of the newest row
+        const r0 = recent.items[0], d = Date.parse(r0.ts_net) - Date.parse(r0.ts);
+        const mv = v => v ? shiftLocal(v + (r0.ts.match(/[+-]\d\d:\d\d$/) || [''])[0], k === 'network' ? d : -d) : v;
+        from.value = mv(from.value); to.value = mv(to.value);
+        tmode = k; latest = tcol(r0); drawSeg(); reload();
+      } }, l)));
+  drawSeg();
   let rows = [];
+  const srcCell = r => r.time_src && r.time_src !== 'session'
+    ? h('span', { title: TIME_SRC[r.time_src]?.[0] || r.time_src }, badge(r.time_src, TIME_SRC[r.time_src]?.[1] || '')) : '';
   function draw() {
     const ch = channel.value;
-    const pts = rows.filter(r => typeof r.vals[ch] === 'number').map(r => ({ t: Date.parse(r.ts), v: r.vals[ch], label: r.ts }));
+    const pts = rows.filter(r => typeof r.vals[ch] === 'number').map(r => ({ t: Date.parse(tcol(r)), v: r.vals[ch], label: tcol(r) }));
     const unit = rows.find(r => r.units && r.units[ch])?.units[ch] || '';
     const chans = channel.options.length ? [...channel.options].map(o => o.value) : [];
-    const tbl = table([['Time', r => fmtTime(r.ts)],
+    const net = tmode === 'network';
+    const tbl = table([[net ? 'Network time' : 'Meter time', r => fmtTime(tcol(r))],
+      [net ? 'Meter time' : 'Network time', r => h('span', { class: 'muted' }, fmtTime(net ? r.ts : r.ts_net))],
+      ['Clock', srcCell],
       ...chans.map(c => [`${names[c] || c}${rows.find(r => r.units && r.units[c]) ? ' (' + rows.find(r => r.units && r.units[c]).units[c] + ')' : ''}`,
         r => typeof r.vals[c] === 'number' ? nf3.format(r.vals[c]) : fmtVal(r.vals[c]), 'num'])], rows, 'No rows in this range.');
     out.replaceChildren(
@@ -1485,12 +1556,12 @@ async function meterProfile(ctx) {
   let readRange = null;
   if (opRead) {
     readRange = h('button', { type: 'button', title: 'Read this range from the meter again',
-      onclick: () => ctx.queueRead(readRange, 'profile', { from: from.value || undefined, to: to.value || undefined }) },
+      onclick: () => ctx.queueRead(readRange, 'profile', { from: from.value || undefined, to: to.value || undefined, time: tmode }) },
     icon('play', 'sm'), 'Read range from meter');
   }
   reload();
   return h('div', {},
-    h('div', { class: 'panel toolbar' }, profiles.length > 1 ? field('Profile', prof) : null, field('From', from), field('To', to),
+    h('div', { class: 'panel toolbar' }, profiles.length > 1 ? field('Profile', prof) : null, h('div', { class: 'field' }, 'Time', tseg), field('From', from), field('To', to),
       h('div', { class: 'field' }, 'Quick range', span), field('Channel', channel), h('div', { class: 'toolbar-end' }, readRange, exp)),
     out);
 }
@@ -1962,7 +2033,7 @@ async function viewEvents() {
   refresh();
   live(loadSummary);
   return h('div', {},
-    pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift, link changes.',
+    pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift and jumps, link changes.',
       actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/events', params(), 'events.csv'))] }),
     summary,
     h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), kinds, field('Group', group), field('Meter', serial)),

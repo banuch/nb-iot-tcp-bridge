@@ -435,3 +435,4 @@ button.sev.on { border-color: var(--accent); }
   .form-grid { grid-template-columns: 1fr; }
   .grid-2 { grid-template-columns: 1fr; }
 }
+.warn-text { color: var(--warn); font-weight: 600; }

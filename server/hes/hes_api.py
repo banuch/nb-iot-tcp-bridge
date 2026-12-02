@@ -72,7 +72,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 8
+API_SCHEMA_VERSION = 9
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -611,6 +611,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                read_status: Optional[str] = Query(None, pattern="^(never|ok|partial|error)$"),
                online: Optional[bool] = None,
                q: Optional[str] = Query(None, description="serial starts with this"),
+               drift_over: Optional[float] = Query(None, ge=0, description="last clock check off by more than this many seconds"),
                location: Optional[str] = Query(None, description="location contains this (any case)"),
                sort: str = Query("serial", pattern="^(" + "|".join(METER_SORTS) + ")$",
                                  description="sort column; empty values sort last, clock_drift_s by size"),
@@ -620,6 +621,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         if q:
             where.append("m.serial LIKE %s"); vals.append(q.replace("\\", "\\\\").replace("%", "\\%")
                                                            .replace("_", "\\_") + "%")
+        if drift_over is not None:
+            where.append("abs(c.drift_s) > %s"); vals.append(drift_over)
         if location:
             where.append("m.location ILIKE %s"); vals.append("%" + location.replace("\\", "\\\\")
                                                               .replace("%", "\\%").replace("_", "\\_") + "%")
@@ -687,16 +690,26 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     @app.get("/meters/{serial}/load-profile")
     def load_profile(serial: str, start: Optional[datetime] = Query(None, alias="from"),
                      end: Optional[datetime] = Query(None, alias="to"), profile: Optional[str] = None,
+                     time: str = Query("meter", pattern="^(meter|network)$",
+                                       description="which time from / to and the order use: meter (ts, the "
+                                                   "meter's clock) or network (ts_net, ts - drift_s)"),
                      format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
                      _=Depends(viewer)):
+        """Profile rows: ts is the meter's own capture time, ts_net the same instant in network
+        time (ts - drift_s); time_src says where drift_s came from (session, earlier, jump,
+        backfill, none)."""
         with pool.connection() as conn:
             mid, _model = meter_row(conn, serial)
+        col = "coalesce(ts_net, ts)" if time == "network" else "ts"
         where, vals = ["meter_id = %s"], [mid]
-        time_range("ts", start, end, where, vals)
+        time_range(col, start, end, where, vals)
         if profile:
             where.append("profile_obis = %s"); vals.append(profile)
-        return page("""SELECT ts, profile_obis, vals, units, received_at, ts AS _k0, profile_obis AS _k1
-                       FROM load_profile""", where, vals, [("ts", "timestamptz"), ("profile_obis", "text")], True,
+        keys = [(col, "timestamptz"), ("profile_obis", "text")] + ([("ts", "timestamptz")] if time == "network" else [])
+        kcols = ", ".join(f"{e} AS _k{i}" for i, (e, _c) in enumerate(keys))
+        return page(f"""SELECT ts, coalesce(ts_net, ts) AS ts_net, drift_s, time_src, profile_obis, vals, units,
+                               received_at, {kcols}
+                        FROM load_profile""", where, vals, keys, True,
                     format, limit, cursor, f"load-profile-{serial}")
 
     @app.get("/meters/{serial}/clock")
@@ -896,6 +909,9 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         kind: str = Field(description="instant, profile, clock or objects (the association object list)")
         start: Optional[datetime] = Field(None, alias="from", description="profile only: range start")
         end: Optional[datetime] = Field(None, alias="to", description="profile only: range end")
+        time: str = Field("meter", pattern="^(meter|network)$",
+                          description="from / to in meter time (the meter's clock), or network time: "
+                                      "turned into meter time with the last clock check")
 
     class TraceRequest(BaseModel):
         hours: Optional[float] = Field(None, description=f"trace for this long (max {hes_cli.MAX_TRACE_HOURS})")
@@ -921,6 +937,18 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             row = conn.execute("SELECT meter_id FROM meters WHERE serial = %s", (serial,)).fetchone()
             if not row:
                 refuse(p, "enqueue", serial, details, 404, f"no meter {serial}")
+            if params and body.time == "network":
+                # the meter selects rows by its own clock: meter time = network time + drift
+                chk = conn.execute("""SELECT drift_s FROM clock_checks WHERE meter_id = %s AND drift_s IS NOT NULL
+                                      ORDER BY ts DESC LIMIT 1""", (row[0],)).fetchone()
+                if not chk:
+                    refuse(p, "enqueue", serial, details, 409,
+                           f"no clock check of meter {serial} yet: give from / to in meter time (or read its clock first)")
+                shift = timedelta(seconds=chk[0])
+                for k, v in (("from", body.start), ("to", body.end)):
+                    if v:
+                        params[k] = (local(v) + shift).astimezone(zone).isoformat()
+                details["drift_s"] = chk[0]
             with conn.transaction():
                 job_id = hes_cli.enqueue_job(conn, row[0], body.kind, params, "api", p.name)
                 if job_id:

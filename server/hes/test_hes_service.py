@@ -274,6 +274,11 @@ def main():
                         WHERE m.serial = 'M1' ORDER BY ts""")
         want_ts = [(P0 + timedelta(minutes=15 * i)).replace(tzinfo=ZoneInfo(TZ)) for i in range(3)]
         check("M1: 3 profile rows at meter-local times", [r[0] for r in lp] == want_ts, [r[0] for r in lp])
+        net = q(conn, """SELECT ts, ts_net, drift_s, time_src FROM load_profile l JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M1' ORDER BY ts""")
+        check("M1: profile rows keep meter time, get network time = meter time - offset (meter 90 s behind)",
+              all(r[3] == "session" and r[2] == clk[0][1] and r[1] == r[0] - timedelta(seconds=r[2])
+                  and 85 < (r[1] - r[0]).total_seconds() < 120 for r in net), net)
         check("M1: profile column scaled with unit",
               [r[1] for r in lp] == [{"1.0.32.7.0.255": v} for v in (230.0, 230.1, 230.2)]
               and lp[0][2] == {"1.0.32.7.0.255": "V"}, lp)
@@ -336,6 +341,24 @@ def main():
         n = q(conn, """SELECT count(*) FROM meter_events e JOIN meters m USING (meter_id)
                        WHERE m.serial = 'M1' AND e.kind = 'clock_drift'""")[0][0]
         check("clock drift: no second event within a day", n == 1, n)
+
+        # ---- clock jump: the offset of the last check differs by far more than --clock-jump
+        prev_meter = q(conn, """INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s)
+                                SELECT now(), meter_id, now() - interval '2000 s', -2000
+                                FROM meters WHERE serial = 'M1' RETURNING meter_time""")[0][0]
+        conn.execute("DELETE FROM load_profile WHERE meter_id = (SELECT meter_id FROM meters WHERE serial = 'M1')")
+        cli("enqueue", "M1", "profile")
+        service("--once").run_once()
+        ev = q(conn, """SELECT e.severity, e.data FROM meter_events e JOIN meters m USING (meter_id)
+                        WHERE m.serial = 'M1' AND e.kind = 'clock_jump'""")
+        check("clock jump: one clock_jump warning with both offsets",
+              len(ev) == 1 and ev[0][0] == "warning" and ev[0][1]["previous_drift_s"] == -2000
+              and -120 < ev[0][1]["drift_s"] < -85, ev)
+        net = q(conn, """SELECT ts, time_src FROM load_profile l JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M1' ORDER BY ts""")
+        check("clock jump: rows captured after the previous check marked jump, older ones session",
+              len(net) == 3 and all(src == ("jump" if ts > prev_meter else "session") for ts, src in net)
+              and any(src == "jump" for _, src in net), (net, prev_meter))
 
         # ---- exclusive claim: 8 workers race for one meter with two due jobs
         cli("enqueue", "M1", "instant")
@@ -477,6 +500,20 @@ def main():
               hes_service.redact(b"HelloHello", b"Hello") == b"**********"
               and hes_service.redact(b"", b"Hello") == b""
               and hes_service.redact(b"Hello", b"") == b"Hello")
+        S = hes_service.Service
+        t = datetime(2026, 12, 2, 12, 0, tzinfo=ZoneInfo(TZ))
+        check("network_time: none / session / jump",
+              S.network_time(t, {"drift": None, "src": "none", "jump_after": None}) == (t, None, "none")
+              and S.network_time(t, {"drift": -100.0, "src": "session", "jump_after": None})
+              == (t + timedelta(seconds=100), -100.0, "session")
+              and S.network_time(t, {"drift": -100.0, "src": "session", "jump_after": t - timedelta(minutes=1)})[2] == "jump"
+              and S.network_time(t, {"drift": -100.0, "src": "session", "jump_after": t})[2] == "session")
+        now_ = datetime.now(timezone.utc)
+        check("earlier_clock: last check up to 24 h old, else none",
+              S.earlier_clock({"ts": now_ - timedelta(hours=2), "drift_s": -5.0})
+              == {"drift": -5.0, "src": "earlier", "jump_after": None}
+              and S.earlier_clock({"ts": now_ - timedelta(hours=30), "drift_s": -5.0})["src"] == "none"
+              and S.earlier_clock(None)["src"] == "none")
         for serial in ("M1", "M2", "M6"):
             assert cli("trace", serial, "--hours", "1")[0] == 0
         conn.execute("UPDATE meters SET trace_until = now() - interval '1 minute' WHERE serial = 'M6'")  # expired

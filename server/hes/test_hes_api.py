@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 8", r.status_code == 200 and r.json() == {"ok": True, "schema": 8}, r.text)
+    check("health: no token needed, schema 9", r.status_code == 200 and r.json() == {"ok": True, "schema": 9}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -847,6 +847,52 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     order = [x["serial"] for x in top]
     check("/stats/events: meters with most errors first", order.index("Q11") < order.index("Q10") < order.index("B2")
           and top[order.index("Q11")]["errors"] == 2 and all(a["errors"] >= b["errors"] for a, b in zip(top, top[1:])), top)
+
+    # ---------------------------------------------------------------- clock: meter time and network time
+    a1 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'A1'")[0][0]
+    conn.execute("DELETE FROM load_profile WHERE meter_id = %s", (a1,))
+    conn.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units, ts_net, drift_s, time_src)
+                    SELECT timestamptz '2026-12-01 00:00+05:30' + i * interval '15 minutes', %s, '1.0.99.1.0.255',
+                           jsonb_build_object('1.0.1.29.0.255', i), '{}',
+                           timestamptz '2026-12-01 00:00+05:30' + i * interval '15 minutes' + interval '23962 s',
+                           -23962, CASE WHEN i = 3 THEN 'jump' ELSE 'session' END
+                    FROM generate_series(0, 3) i""", (a1,))
+    r = client.get("/meters/A1/load-profile", headers=H(VIEW))
+    lp = r.json()["items"]
+    check("load profile: meter time, network time, offset and source per row",
+          len(lp) == 4 and lp[0]["ts"] == "2026-12-01T00:45:00+05:30" and lp[0]["ts_net"] == "2026-12-01T07:24:22+05:30"
+          and lp[0]["drift_s"] == -23962 and lp[0]["time_src"] == "jump" and lp[1]["time_src"] == "session", lp[:2])
+    r = client.get("/meters/A1/load-profile", headers=H(VIEW),
+                   params={"time": "network", "from": "2026-12-01T06:50:00", "to": "2026-12-01T07:20:00"})
+    check("load profile ?time=network: from / to on network time",
+          [x["ts"][11:16] for x in r.json()["items"]] == ["00:30", "00:15"], r.text)
+    r = client.get("/meters/A1/load-profile", headers=H(VIEW), params={"from": "2026-12-01T06:50:00"})
+    check("load profile default (meter time): same range finds nothing", r.json()["items"] == [], r.text)
+    paged, _n = all_pages(client, "/meters/A1/load-profile", VIEW, time="network", limit=1)
+    check("load profile ?time=network: paging by 1 gives all 4 once, newest first",
+          [x["ts"][11:16] for x in paged] == ["00:45", "00:30", "00:15", "00:00"], paged)
+    r = client.get("/meters/A1/load-profile", headers=H(VIEW), params={"format": "csv"})
+    check("load profile csv: both times", r.text.splitlines()[0].startswith("ts,ts_net,drift_s,time_src,"), r.text[:200])
+    check("load profile: bad time 422",
+          client.get("/meters/A1/load-profile", headers=H(VIEW), params={"time": "x"}).status_code == 422)
+
+    r = client.get("/meters", headers=H(VIEW), params={"drift_over": 10})
+    check("/meters?drift_over=10: A1 (-12.5 s) and S1 (-6 h 39 m)",
+          [m["serial"] for m in r.json()["items"]] == ["A1", "S1"], r.text)
+    r = client.get("/meters", headers=H(VIEW), params={"drift_over": 20})
+    check("/meters?drift_over=20: only S1", [m["serial"] for m in r.json()["items"]] == ["S1"], r.text)
+
+    conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
+    r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "profile", "time": "network",
+                                                              "from": "2026-12-01T10:00:00", "to": "2026-12-01T11:00:00"})
+    jp = q(conn, "SELECT params FROM jobs WHERE job_id = %s", r.json()["job_id"])[0][0]
+    check("profile read in network time: range turned into meter time with the last check (-12.5 s)",
+          r.status_code == 202 and jp == {"from": "2026-12-01T09:59:47.500000+05:30", "to": "2026-12-01T10:59:47.500000+05:30"},
+          (r.text, jp))
+    r = client.post("/meters/B2/jobs", headers=H(OPER), json={"kind": "profile", "time": "network", "from": "2026-12-01T10:00:00"})
+    check("profile read in network time without a clock check: 409", r.status_code == 409, r.text)
+    r = client.post("/meters/B2/jobs", headers=H(OPER), json={"kind": "profile", "from": "2026-12-01T10:00:00"})
+    check("profile read in meter time (default): unchanged", r.status_code == 202, r.text)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

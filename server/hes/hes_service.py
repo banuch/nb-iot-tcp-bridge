@@ -84,7 +84,7 @@ from hes_cli import SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -174,6 +174,14 @@ class Service:
         return psycopg.connect(self.cfg.db, autocommit=True, row_factory=dict_row)
 
     # ------------------------------------------------------------ time helpers
+    @staticmethod
+    def earlier_clock(prev):
+        """The offset to use when this session's clock read fails: the last check, if it is
+        at most a day old."""
+        if prev is not None and prev["ts"] > datetime.now(timezone.utc) - timedelta(hours=24):
+            return {"drift": prev["drift_s"], "src": "earlier", "jump_after": None}
+        return {"drift": None, "src": "none", "jump_after": None}
+
     def meter_time(self, value):
         """GXDateTime / datetime from the meter -> aware datetime in the meter's zone.
         Meter clocks are local time; the deviation the meter sends is not trusted."""
@@ -594,6 +602,12 @@ class Service:
         return "clock " + (f"{d:+.0f} s" if d is not None else "?")
 
     def clock_check(self, conn, w, m, objects):
+        """Read the meter clock: stores a clock check and sets m["_clock"], the offset the
+        session's meter-timed rows get their network time from (see store_profile)."""
+        prev = conn.execute("""SELECT ts, meter_time, drift_s FROM clock_checks
+                               WHERE meter_id = %s AND drift_s IS NOT NULL ORDER BY ts DESC LIMIT 1""",
+                            (m["meter_id"],)).fetchone()
+        m["_clock"] = self.earlier_clock(prev)
         obis = next((o["obis"] for o in objects if o["read_group"] == "clock"), DEFAULT_CLOCK)
         e = Entry(obis, 8)
         try:
@@ -608,6 +622,16 @@ class Service:
         drift = round((meter - server).total_seconds(), 1)
         conn.execute("INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s) VALUES (%s, %s, %s, %s)"
                      " ON CONFLICT DO NOTHING", (server, m["meter_id"], meter, drift))
+        m["_clock"] = {"drift": drift, "src": "session", "jump_after": None}
+        jump = self.cfg.clock_jump
+        if prev is not None and jump > 0 and abs(drift - prev["drift_s"]) > jump:
+            # set by someone, or the RTC was reset: rows captured since the last check are uncertain
+            m["_clock"]["jump_after"] = prev["meter_time"]
+            self.event(conn, m["meter_id"], "clock_jump", "warning",
+                       f"meter clock offset changed from {prev['drift_s']:+.0f} s to {drift:+.0f} s "
+                       f"since the check of {self.local_naive(prev['ts']):%Y-%m-%d %H:%M}",
+                       data={"drift_s": drift, "previous_drift_s": prev["drift_s"],
+                             "previous_check": prev["ts"].isoformat()})
         limit = self.cfg.drift_warn
         if limit > 0 and abs(drift) > limit and not conn.execute(
                 """SELECT 1 FROM meter_events WHERE meter_id = %s AND kind = 'clock_drift'
@@ -948,12 +972,23 @@ class Service:
                                    VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""", result["_readings"])
             if "_profile" in result:
                 new = 0
+                clk = m.get("_clock") or {"drift": None, "src": "none", "jump_after": None}
                 for ts, mid, obis, vals, units in result["_profile"]:
-                    new += cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
-                                          VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
-                                       (ts, mid, obis, Jsonb(vals), Jsonb(units))).rowcount
+                    ts_net, drift, src = self.network_time(ts, clk)
+                    new += cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units,
+                                                                    ts_net, drift_s, time_src)
+                                          VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                       (ts, mid, obis, Jsonb(vals), Jsonb(units), ts_net, drift, src)).rowcount
                 result["rows_received"] = result["rows"]
                 result["rows"] = new
+
+    @staticmethod
+    def network_time(ts, clk):
+        """(ts_net, drift_s, time_src) of a row the meter stamped with its own clock ts."""
+        if clk["drift"] is None:
+            return ts, None, "none"
+        src = "jump" if clk["jump_after"] is not None and ts > clk["jump_after"] else clk["src"]
+        return ts - timedelta(seconds=clk["drift"]), clk["drift"], src
 
     def last_profile_rows(self, conn, meter):
         """Start of the next profile read per profile object: last stored capture + 1 s."""
@@ -1126,6 +1161,9 @@ def build_parser():
     p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
     p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
     p.add_argument("--poll", type=float, default=2, help="seconds an idle worker waits before looking again (2)")
+    p.add_argument("--clock-jump", type=float, default=60,
+                   help="seconds the meter clock offset may change between two checks before a "
+                        "clock_jump event and the rows in between are marked uncertain (60, 0 = off)")
     p.add_argument("--drift-warn", type=float, default=120,
                    help="seconds of clock drift that raise a clock_drift event, at most one a day (120, 0 = off)")
     p.add_argument("--link-events", action="store_true",
