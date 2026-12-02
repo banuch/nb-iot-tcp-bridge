@@ -8,6 +8,7 @@ const TOKEN_KEY = 'hes_token';
 let me = null;               // {name, role}
 let cleanups = [];           // timers of the current view, cleared on navigation
 let liveFns = [];            // live parts of the current view, refreshed at the auto-refresh rate
+let routeQuery = new URLSearchParams();   // ?a=b after the route (#/meters?online=false)
 
 // ------------------------------------------------------------------ small storage helpers (per browser)
 function pref(key, fallback) {
@@ -291,7 +292,7 @@ function pagedList(path, params, columns, emptyText) {
 // Each item: [id, label, icon, href or null (planned), minimum role, why planned]
 const NAV = [
   ['Overview', [
-    ['dashboard', 'Dashboard', 'dashboard', null, 'viewer', 'KPI cards and charts from live counts: the next update.'],
+    ['dashboard', 'Dashboard', 'dashboard', '#/dashboard', 'viewer'],
     ['network', 'Network overview', 'network', null, 'viewer', 'Needs per-board connection statistics from the broker.'],
     ['live', 'Live monitoring', 'activity', null, 'viewer', 'Needs a live event stream from the HES service.'],
   ]],
@@ -321,7 +322,7 @@ const NAV = [
     ['firmware', 'Firmware management', 'upload', null, 'admin', 'Firmware upgrade is not supported by the HES.'],
   ]],
   ['Analytics', [
-    ['an-success', 'Communication success rate', 'pie', null, 'viewer', 'Comes with the dashboard update.'],
+    ['an-success', 'Communication success rate', 'pie', null, 'viewer', 'The dashboard shows the daily success rate and success per read type; a per-meter and per-group analysis is not available yet.'],
     ['an-energy', 'Energy consumption', 'bars', null, 'viewer', 'Not available yet.'],
     ['an-availability', 'Meter availability', 'check', null, 'viewer', 'Not available yet.'],
     ['an-completeness', 'Data completeness', 'chart', null, 'viewer', 'Not available yet.'],
@@ -510,7 +511,7 @@ function renderLogin(message) {
         sessionStorage.removeItem(TOKEN_KEY);
         throw err.status === 401 ? new Error('That token is not valid (wrong, expired or revoked).') : err;
       }
-      if (!location.hash || location.hash === '#/login') go('#/meters');
+      if (!location.hash || location.hash === '#/login') go('#/dashboard');
       start();
     });
   } },
@@ -528,6 +529,7 @@ function renderLogin(message) {
 // ------------------------------------------------------------------ routing
 // [pattern, view, nav id, crumb from the match]
 const ROUTES = [
+  [/^#\/dashboard\/?$/, viewDashboard, 'dashboard'],
   [/^#\/meters\/?$/, viewMeters, 'meters'],
   [/^#\/meters\/new$/, viewMeterNew, 'meters', () => 'Add meter'],
   [/^#\/meters\/([^/]+)$/, viewMeter, 'meters', s => s],
@@ -548,10 +550,13 @@ function route() {
   cleanups = [];
   liveFns = [];
   if (!me) return;
-  if (!location.hash || location.hash === '#/' || location.hash === '#/login') { go('#/meters'); return; }
+  if (!location.hash || location.hash === '#/' || location.hash === '#/login') { go('#/dashboard'); return; }
   const view = $('view');
+  const [path, query] = location.hash.split('?');
+  routeQuery = new URLSearchParams(query || '');
+  hideTip();
   for (const [re, fn, navId, crumb] of ROUTES) {
-    const m = location.hash.match(re);
+    const m = path.match(re);
     if (m) {
       const args = m.slice(1).map(decodeURIComponent);
       const id = navId || args[0];
@@ -590,14 +595,383 @@ function viewPlanned(id) {
       'It is not connected to the backend yet; nothing on this page reads or changes data.'));
 }
 
+// ------------------------------------------------------------------ charts (hand-drawn SVG / HTML, no library)
+const SVGNS = 'http://www.w3.org/2000/svg';
+function s(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) el.setAttribute(k, v);
+  for (const c of kids.flat(Infinity)) if (c !== null && c !== undefined && c !== false)
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return el;
+}
+const nf = new Intl.NumberFormat();
+const fmtNum = v => (v === null || v === undefined) ? '—' : nf.format(v);
+const fmtPct = v => (v === null || v === undefined) ? '—' : v.toFixed(1) + ' %';
+
+function niceTicks(max, count = 4) {
+  if (!(max > 0)) return [0, 1];
+  const raw = max / count, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(st => st >= raw);
+  const ticks = [];
+  for (let v = 0; v <= max + step * 0.001 || ticks.length < 2; v += step) ticks.push(+v.toFixed(10));
+  if (ticks[ticks.length - 1] < max) ticks.push(ticks[ticks.length - 1] + step);
+  return ticks;
+}
+
+// one shared tooltip; rows: [swatch class or null, label, value]
+function showTip(evt, title, rows) {
+  const tip = $('tip');
+  tip.replaceChildren(h('div', { class: 'tip-title' }, title), ...rows.map(([cls, label, value]) =>
+    h('div', { class: 'tip-row' }, cls ? h('span', { class: 'sw ' + cls }) : h('span', { class: 'sw none' }),
+      h('span', {}, label), h('b', {}, value))));
+  tip.hidden = false;
+  const pad = 14, r = tip.getBoundingClientRect();
+  let x = evt.clientX + pad, y = evt.clientY + pad;
+  if (x + r.width > innerWidth - 8) x = evt.clientX - r.width - pad;
+  if (y + r.height > innerHeight - 8) y = evt.clientY - r.height - pad;
+  tip.style.left = Math.max(8, x) + 'px';
+  tip.style.top = Math.max(8, y) + 'px';
+}
+function hideTip() { $('tip').hidden = true; }
+
+// A box that draws its chart at its own width (and again when that changes)
+function chartBox(label, draw) {
+  const box = h('div', { class: 'chart', role: 'img', 'aria-label': label });
+  let w = 0;
+  const ro = new ResizeObserver(() => {
+    const nw = Math.floor(box.clientWidth);
+    if (nw > 0 && nw !== w) { w = nw; box.replaceChildren(draw(w)); }
+  });
+  ro.observe(box);
+  cleanups.push(() => ro.disconnect());
+  return box;
+}
+function legend(items) {   // [[class, label]]
+  return h('div', { class: 'legend' }, items.map(([cls, label]) => h('span', {}, h('span', { class: 'sw ' + cls }), label)));
+}
+// rectangle with rounded top corners (data end), square at the baseline
+function barPath(x, y, w, hgt, r) {
+  r = Math.min(r, w / 2, hgt);
+  return `M${x} ${y + hgt}V${y + r}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r}V${y + hgt}Z`;
+}
+
+// Stacked columns: successful / failed / cancelled reads per bucket
+function readsChart(buckets, bucket) {
+  const series = [['done', 'Successful', 'm-good'], ['failed', 'Failed', 'm-bad'], ['cancelled', 'Cancelled', 'm-none']];
+  const label = b => bucket === 'hour' ? b.start.slice(11, 16) : b.start.slice(5, 10);
+  const full = b => bucket === 'hour' ? b.start.slice(0, 16).replace('T', ' ') : b.start.slice(0, 10);
+  return chartBox('Reads per ' + bucket + ': successful, failed and cancelled', w => {
+    const H = 220, L = 40, R = 8, T = 10, B = 24, iw = w - L - R, ih = H - T - B;
+    const ticks = niceTicks(Math.max(1, ...buckets.map(b => b.done + b.failed + b.cancelled)));
+    const top = ticks[ticks.length - 1], y = v => T + ih - (v / top) * ih;
+    const slot = iw / Math.max(1, buckets.length), bw = Math.max(2, Math.min(24, slot * 0.68));
+    const svg = s('svg', { viewBox: `0 0 ${w} ${H}`, width: w, height: H, class: 'viz' });
+    ticks.forEach(t => svg.append(s('line', { x1: L, x2: w - R, y1: y(t), y2: y(t), class: t ? 'grid' : 'axis-line' }),
+      s('text', { x: L - 6, y: y(t) + 4, class: 'tick', 'text-anchor': 'end' }, fmtNum(t))));
+    const every = Math.max(1, Math.ceil(52 / slot));
+    buckets.forEach((b, i) => {
+      const cx = L + slot * i + slot / 2;
+      if (i % every === 0) svg.append(s('text', { x: cx, y: H - 6, class: 'tick', 'text-anchor': 'middle' }, label(b)));
+      let base = 0;
+      const segs = series.filter(([k]) => b[k] > 0);
+      segs.forEach(([k, , cls], j) => {
+        const y0 = y(base), y1 = y(base + b[k]);
+        const gap = j > 0 ? 2 : 0;                    // 2px surface gap between stacked segments
+        const hh = Math.max(0, y0 - y1 - gap);
+        svg.append(j === segs.length - 1
+          ? s('path', { d: barPath(cx - bw / 2, y1, bw, hh, 3), class: cls })
+          : s('rect', { x: cx - bw / 2, y: y1, width: bw, height: hh, class: cls }));
+        base += b[k];
+      });
+      const hit = s('rect', { x: L + slot * i, y: T, width: slot, height: ih, class: 'hit' });
+      hit.addEventListener('mousemove', e => showTip(e, full(b), [
+        ...series.map(([k, name, cls]) => [cls, name, fmtNum(b[k])]),
+        [null, 'Success rate', fmtPct(b.success_rate)]]));
+      hit.addEventListener('mouseleave', hideTip);
+      svg.append(hit);
+    });
+    return svg;
+  });
+}
+
+// Line: daily success rate, 0–100 %, crosshair + tooltip
+function rateChart(buckets) {
+  return chartBox('Daily read success rate', w => {
+    const H = 200, L = 40, R = 12, T = 10, B = 24, iw = w - L - R, ih = H - T - B;
+    const n = buckets.length, x = i => L + (n <= 1 ? iw / 2 : (i / (n - 1)) * iw), y = v => T + ih - (v / 100) * ih;
+    const svg = s('svg', { viewBox: `0 0 ${w} ${H}`, width: w, height: H, class: 'viz' });
+    [0, 25, 50, 75, 100].forEach(t => svg.append(s('line', { x1: L, x2: w - R, y1: y(t), y2: y(t), class: t ? 'grid' : 'axis-line' }),
+      s('text', { x: L - 6, y: y(t) + 4, class: 'tick', 'text-anchor': 'end' }, t + '%')));
+    const every = Math.max(1, Math.ceil(56 / (iw / Math.max(1, n - 1))));
+    buckets.forEach((b, i) => { if (i % every === 0 || i === n - 1) svg.append(s('text', { x: x(i), y: H - 6, class: 'tick', 'text-anchor': i === n - 1 ? 'end' : 'middle' }, b.start.slice(5, 10))); });
+    // line broken where a day had no reads
+    let d = '', pen = false;
+    buckets.forEach((b, i) => {
+      if (b.success_rate === null) { pen = false; return; }
+      d += (pen ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(b.success_rate).toFixed(1);
+      pen = true;
+    });
+    svg.append(s('path', { d, class: 'line' }));
+    buckets.forEach((b, i) => { if (b.success_rate !== null) svg.append(s('circle', { cx: x(i), cy: y(b.success_rate), r: 4, class: 'dot' })); });
+    const cross = s('line', { y1: T, y2: T + ih, class: 'crosshair', visibility: 'hidden' });
+    svg.append(cross);
+    const hit = s('rect', { x: L, y: T, width: iw, height: ih, class: 'hit' });
+    hit.addEventListener('mousemove', e => {
+      const box = svg.getBoundingClientRect(), px = (e.clientX - box.left) * (w / box.width);
+      const i = Math.max(0, Math.min(n - 1, Math.round(n <= 1 ? 0 : ((px - L) / iw) * (n - 1))));
+      const b = buckets[i];
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      showTip(e, b.start.slice(0, 10), [['m-good', 'Success rate', fmtPct(b.success_rate)],
+        [null, 'Successful', fmtNum(b.done)], [null, 'Failed', fmtNum(b.failed)]]);
+    });
+    hit.addEventListener('mouseleave', () => { hideTip(); cross.setAttribute('visibility', 'hidden'); });
+    svg.append(hit);
+    return svg;
+  });
+}
+
+// Horizontal bars (HTML): rows [label, value, tooltip rows, href]
+function hbars(rows, emptyText, cls = 'm-good') {
+  if (!rows.length) return empty(emptyText, '', 'bars');
+  const max = Math.max(1, ...rows.map(r => r[1]));
+  return h('div', { class: 'hbars' }, rows.map(([label, value, tip, href]) => {
+    const fill = h('span', { class: 'hbar-fill ' + cls });
+    fill.style.width = Math.max(1, (value / max) * 100) + '%';
+    const row = h(href ? 'a' : 'div', { class: 'hbar', href: href || null },
+      h('span', { class: 'hbar-label', title: label }, label), h('span', { class: 'hbar-track' }, fill),
+      h('span', { class: 'hbar-val' }, fmtNum(value)));
+    if (tip) {
+      row.addEventListener('mousemove', e => showTip(e, label, tip));
+      row.addEventListener('mouseleave', hideTip);
+    }
+    return row;
+  }));
+}
+
+// One 100 % bar split into parts: [[class, label, value, href]]
+function splitBar(parts) {
+  const total = parts.reduce((a, p) => a + p[2], 0);
+  const bar = h('div', { class: 'split' });
+  parts.filter(p => p[2] > 0).forEach(([cls, label, v]) => {
+    const seg = h('span', { class: 'split-seg ' + cls });
+    seg.style.flexGrow = String(v);
+    seg.addEventListener('mousemove', e => showTip(e, label, [[cls, 'Meters', fmtNum(v)],
+      [null, 'Share', fmtPct(total ? 100 * v / total : null)]]));
+    seg.addEventListener('mouseleave', hideTip);
+    bar.append(seg);
+  });
+  if (!total) bar.append(h('span', { class: 'split-seg m-none' }));
+  return h('div', {}, bar, h('div', { class: 'split-legend' }, parts.map(([cls, label, v, href]) =>
+    h(href ? 'a' : 'span', { class: 'split-item', href: href || null }, h('span', { class: 'sw ' + cls }),
+      h('span', { class: 'muted' }, label), h('b', {}, fmtNum(v)),
+      h('span', { class: 'muted small' }, total ? ' ' + Math.round(100 * v / total) + '%' : '')))));
+}
+
+// ------------------------------------------------------------------ dashboard
+const DASH_RANGES = [['today', 'Today'], ['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days']];
+
+// from / bucket for a range, from the API's own clock and time zone (summary.as_of)
+function dashRange(range, asOf) {
+  const day = asOf.slice(0, 10), off = asOf.slice(19).replace(/^\.\d+/, '') || 'Z';
+  const minusDays = n => {
+    const d = new Date(day + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() - n);
+    return d.toISOString().slice(0, 10) + 'T00:00:00' + off;
+  };
+  if (range === '24h') {
+    const t = new Date(Date.now() - 864e5);
+    t.setSeconds(0, 0);
+    return { from: t.toISOString(), bucket: 'hour' };
+  }
+  if (range === '7d') return { from: minusDays(6), bucket: 'day' };
+  if (range === '30d') return { from: minusDays(29), bucket: 'day' };
+  return { from: minusDays(0), bucket: 'hour' };
+}
+
+function trend(cur, prev, upIsGood, unit = '') {
+  if (prev === null || prev === undefined || cur === null || cur === undefined) return null;
+  const d = Math.round((cur - prev) * 10) / 10;
+  if (d === 0) return h('span', { class: 'trend' }, '= same as yesterday');
+  const good = (d > 0) === upIsGood;
+  return h('span', { class: 'trend ' + (good ? 'ok' : 'bad') }, (d > 0 ? '▲ ' : '▼ ') + fmtNum(Math.abs(d)) + unit + ' vs yesterday');
+}
+function kpi({ label, value, ic, tone = '', sub = null, tr = null, href = null, title = null }) {
+  return h(href ? 'a' : 'div', { class: 'kpi ' + tone, href, title },
+    h('div', { class: 'kpi-top' }, h('span', { class: 'kpi-icon' }, icon(ic, 'sm')), h('span', { class: 'kpi-label' }, label)),
+    h('div', { class: 'kpi-value' }, value), sub ? h('div', { class: 'kpi-sub' }, sub) : null, tr);
+}
+function card(title, sub, body, extra = null, cls = '') {
+  return h('section', { class: 'panel card ' + cls },
+    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, title), sub ? h('div', { class: 'muted small' }, sub) : null), extra),
+    body);
+}
+
+async function viewDashboard() {
+  let range = pref('dash_range', 'today');
+  if (!DASH_RANGES.some(r => r[0] === range)) range = 'today';
+  const body = h('div', {}, skeleton());
+  const updated = h('span', { class: 'muted small updated' });
+  const refreshBtn = h('button', { type: 'button', class: 'sm', title: 'Refresh now' }, icon('refresh', 'sm'), 'Refresh');
+  const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Time range' }, DASH_RANGES.map(([k, label]) =>
+    h('button', { type: 'button', 'aria-pressed': String(k === range), onclick: e => {
+      range = k; setPref('dash_range', k);
+      seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.currentTarget)));
+      load(true);
+    } }, label)));
+  let models = 'model', last = 0, busy = false, data = null;
+
+  async function load(force) {
+    if (busy || (!force && Date.now() - last < 15000)) return;   // never more often than every 15 s
+    busy = true;
+    refreshBtn.disabled = true;
+    try {
+      const sum = await api('GET', '/stats/summary');
+      const r = dashRange(range, sum.as_of);
+      const [jobs, rateDays, meters, events] = await Promise.all([
+        api('GET', '/stats/jobs' + qs({ from: r.from, bucket: r.bucket })),
+        // the trend: 7 days by day (30 with the 30-day range)
+        api('GET', '/stats/jobs' + qs({ from: dashRange(range === '30d' ? '30d' : '7d', sum.as_of).from, bucket: 'day' })),
+        api('GET', '/stats/meters'),
+        api('GET', '/stats/events' + qs({ from: r.from })),
+      ]);
+      data = { sum, jobs, rateDays, meters, events, r };
+      last = Date.now();
+      draw();
+      updated.textContent = 'Updated ' + sum.as_of.slice(11, 19);
+    } catch (e) {
+      if (e.status !== 401) {
+        if (data) toast('Dashboard refresh failed: ' + e.message, 'error');
+        else body.replaceChildren(errorState(e.message, () => load(true)));
+      }
+    } finally {
+      busy = false;
+      refreshBtn.disabled = false;
+    }
+  }
+  refreshBtn.addEventListener('click', () => load(true));
+
+  function draw() {
+    const { sum, jobs, rateDays, meters, events } = data;
+    hideTip();
+    const m = sum.meters, rd = sum.reads, qu = sum.queue, ev = sum.events, ck = sum.clock;
+    const rangeLabel = DASH_RANGES.find(x => x[0] === range)[1].toLowerCase();
+    const kpis = h('div', { class: 'kpis' },
+      kpi({ label: 'Registered meters', value: fmtNum(m.total), ic: 'meter', href: '#/meters',
+        sub: `${fmtNum(m.enabled)} enabled` }),
+      kpi({ label: 'Online', value: fmtNum(m.online), ic: 'radio', tone: 'good', href: '#/meters?online=true',
+        sub: m.enabled ? `${Math.round(100 * m.online / m.enabled)}% of enabled` : null }),
+      kpi({ label: 'Offline', value: fmtNum(m.offline), ic: 'failed', tone: m.offline ? 'bad' : '', href: '#/meters?online=false',
+        sub: `${fmtNum(m.link_unknown)} link unknown` }),
+      kpi({ label: 'Reads in progress', value: fmtNum(qu.running), ic: 'activity',
+        title: 'Reads the HES service is running now (the broker does not report its TCP sessions to the database)',
+        sub: 'active sessions of the HES service' }),
+      kpi({ label: 'Successful reads today', value: fmtNum(rd.done_today), ic: 'check', tone: 'good',
+        tr: trend(rd.done_today, rd.done_prev, true) }),
+      kpi({ label: 'Failed reads today', value: fmtNum(rd.failed_today), ic: 'alert', tone: rd.failed_today ? 'bad' : '',
+        href: '#/meters?read_status=error', tr: trend(rd.failed_today, rd.failed_prev, false) }),
+      kpi({ label: 'Success rate today', value: fmtPct(rd.success_rate_today), ic: 'pie',
+        tone: rd.success_rate_today === null ? '' : rd.success_rate_today >= 95 ? 'good' : rd.success_rate_today >= 80 ? 'warn' : 'bad',
+        tr: trend(rd.success_rate_today, rd.success_rate_prev, true, ' pts') }),
+      kpi({ label: 'Pending commands', value: fmtNum(qu.queued_due + qu.queued_later), ic: 'queue',
+        tone: qu.queued_due ? 'warn' : '', sub: `${fmtNum(qu.queued_due)} due now · ${fmtNum(qu.queued_later)} later` }),
+      kpi({ label: 'Errors (24 h)', value: fmtNum(ev.errors_24h), ic: 'bell', tone: ev.errors_24h ? 'bad' : 'good',
+        sub: `${fmtNum(ev.warnings_24h)} warnings`, tr: trend(ev.errors_24h, ev.errors_prev, false),
+        title: 'Error-level HES events in the last 24 hours, compared with the 24 hours before' }),
+      kpi({ label: 'Read coverage (24 h)', value: fmtPct(m.coverage_24h), ic: 'chart',
+        tone: m.coverage_24h === null ? '' : m.coverage_24h >= 95 ? 'good' : m.coverage_24h >= 80 ? 'warn' : 'bad',
+        sub: `${fmtNum(m.read_24h)} of ${fmtNum(m.enabled)} enabled meters read`,
+        title: 'Enabled meters with a successful read in the last 24 hours' }),
+      kpi({ label: 'Clock drift > 5 min', value: fmtNum(ck.drifting), ic: 'clock', tone: ck.drifting ? 'warn' : 'good',
+        sub: `of ${fmtNum(ck.checked)} meters checked`,
+        href: meters.clock_drift.length ? '#/meters/' + enc(meters.clock_drift[0].serial) : null }));
+
+    const readsBody = jobs.buckets.length && (jobs.totals.done + jobs.totals.failed + jobs.totals.cancelled)
+      ? h('div', {}, legend([['m-good', 'Successful'], ['m-bad', 'Failed'], ['m-none', 'Cancelled']]), readsChart(jobs.buckets, jobs.bucket))
+      : empty('No reads finished in this range.', 'Reads appear here when the HES service runs them.', 'chart');
+    const readsCard = card(`Reads per ${jobs.bucket}`, `${fmtNum(jobs.totals.done)} successful, ${fmtNum(jobs.totals.failed)} failed` +
+      ` (${fmtPct(jobs.totals.success_rate)}) · ${rangeLabel}`, readsBody, null, 'span-8');
+
+    const linkCard = card('Meter link state', 'Enabled meters, from the broker', h('div', {},
+      splitBar([['m-good', 'Online', m.online, '#/meters?online=true'], ['m-bad', 'Offline', m.offline, '#/meters?online=false'],
+        ['m-none', 'Unknown', m.link_unknown, null]]),
+      h('h3', { class: 'sub-h' }, 'Last read'),
+      splitBar([['m-good', 'OK', m.read_ok, '#/meters?read_status=ok'], ['m-warn', 'Partial', m.read_partial, '#/meters?read_status=partial'],
+        ['m-bad', 'Error', m.read_error, '#/meters?read_status=error'], ['m-none', 'Never', m.read_never, '#/meters?read_status=never']])),
+      null, 'span-4');
+
+    const rateCard = card('Success rate trend', `Per day, last ${rateDays.buckets.length} days`,
+      rateDays.totals.done + rateDays.totals.failed ? rateChart(rateDays.buckets)
+        : empty('No reads finished in these days.', '', 'chart'), null, 'span-6');
+
+    const KIND = { instant: 'Instant values', profile: 'Load profile', clock: 'Clock', objects: 'Object list' };
+    const perfCard = card('Polling performance by read type', `Reads finished · ${rangeLabel}`, jobs.kinds.length ? table([
+      ['Read type', k => KIND[k.kind] || k.kind], ['Successful', k => fmtNum(k.done), 'num'], ['Failed', k => fmtNum(k.failed), 'num'],
+      ['Success rate', k => {
+        const fill = h('span', { class: 'hbar-fill m-good' });
+        fill.style.width = (k.success_rate || 0) + '%';
+        return h('span', { class: 'rate-cell' }, h('span', { class: 'hbar-track' }, fill), fmtPct(k.success_rate));
+      }],
+      ['Median time', k => k.median_s === null ? '—' : k.median_s + ' s', 'num'],
+    ], jobs.kinds) : empty('No reads finished in this range.', '', 'queue'), null, 'span-6');
+
+    const modelBody = h('div');
+    const drawModels = () => modelBody.replaceChildren(models === 'model'
+      ? hbars(meters.by_model.map(x => [x.model, x.meters, [[null, 'Manufacturer', x.manufacturer || '(not set)'],
+        [null, 'Enabled', fmtNum(x.enabled)], [null, 'Online', fmtNum(x.online)], [null, 'Last read OK', fmtNum(x.read_ok)]],
+        '#/models/' + enc(x.model)]), 'No meters yet.')
+      : hbars(meters.by_manufacturer.map(x => [x.manufacturer, x.meters, [[null, 'Models', fmtNum(x.models)],
+        [null, 'Enabled', fmtNum(x.enabled)], [null, 'Online', fmtNum(x.online)], [null, 'Last read OK', fmtNum(x.read_ok)]]]), 'No meters yet.'));
+    drawModels();
+    const modelSeg = h('div', { class: 'seg sm', role: 'group', 'aria-label': 'Group meters by' },
+      [['model', 'Model'], ['manufacturer', 'Manufacturer']].map(([k, label]) => h('button', { type: 'button',
+        'aria-pressed': String(k === models), onclick: e => {
+          models = k;
+          modelSeg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.currentTarget)));
+          drawModels();
+        } }, label)));
+    const modelCard = card('Meters by model', 'Registered meters per model or manufacturer', modelBody, modelSeg, 'span-6');
+
+    const sev = events.by_severity;
+    const SEV = [['error', 'Errors', 'm-bad', 'failed'], ['warning', 'Warnings', 'm-warn', 'alert'], ['info', 'Info', 'm-none', 'bell']];
+    const eventsCard = card('HES events', `By severity and kind · ${rangeLabel === 'today' ? 'today' : 'last ' + rangeLabel}`, h('div', {},
+      h('div', { class: 'sev-row' }, SEV.map(([k, label, cls, ic]) => h('div', { class: 'sev ' + cls },
+        icon(ic, 'sm'), h('span', {}, label), h('b', {}, fmtNum(sev[k]))))),
+      h('h3', { class: 'sub-h' }, 'By kind'),
+      hbars(events.by_kind.map(x => [x.kind.replace(/_/g, ' '), x.events, [[null, 'Meters', fmtNum(x.meters)],
+        ['m-bad', 'Errors', fmtNum(x.errors)], ['m-warn', 'Warnings', fmtNum(x.warnings)], ['m-none', 'Info', fmtNum(x.info)]]]),
+      'No events in this range.', 'm-accent')), null, 'span-6');
+
+    const driftCard = card('Clock drift', `Meters off by more than ${Math.round(meters.drift_threshold_s / 60)} min (last check)`,
+      table([
+        ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial), class: 'mono' }, x.serial)],
+        ['Drift', x => {
+          const a = Math.abs(x.drift_s), hh = Math.floor(a / 3600), mm = Math.round((a % 3600) / 60);
+          return `${x.drift_s < 0 ? 'behind' : 'ahead'} ${hh ? hh + ' h ' : ''}${mm} min`;
+        }],
+        ['Checked', x => fmtTime(x.checked_at)],
+      ], meters.clock_drift, 'No meter clock is off by more than the threshold.'), null, 'span-6');
+
+    body.replaceChildren(kpis, h('div', { class: 'dash-grid' }, readsCard, linkCard, rateCard, perfCard, modelCard, eventsCard, driftCard));
+  }
+
+  await load(true);
+  live(() => load(false));
+  return h('div', {},
+    pageHead('Dashboard', { sub: 'Network health and data acquisition at a glance', actions: [seg, refreshBtn] }),
+    h('div', { class: 'dash-meta' }, updated, h('span', { class: 'muted small' },
+      ' · Times in the meter time zone · counts refresh with the header\'s auto-refresh (at most every 15 s)')),
+    body);
+}
+
 // ------------------------------------------------------------------ meters
 async function viewMeters() {
   const [groups, models] = await Promise.all([api('GET', '/groups?limit=1000'), api('GET', '/models?limit=1000')]);
   const problems = checkbox('Problems only', false);
   const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], '');
   const model = select([['', 'All models'], ...models.items.map(m => m.model)], '');
-  const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], '');
-  const readStatus = select([['', 'Any last read'], ['ok', 'ok'], ['partial', 'partial'], ['error', 'error'], ['never', 'never']], '');
+  const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], routeQuery.get('online') || '');
+  const readStatus = select([['', 'Any last read'], ['ok', 'ok'], ['partial', 'partial'], ['error', 'error'], ['never', 'never']],
+    routeQuery.get('read_status') || '');
   const list = h('div');
   const columns = [
     ['Serial', m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono' }, m.serial)],

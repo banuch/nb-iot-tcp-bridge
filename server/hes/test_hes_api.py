@@ -531,6 +531,119 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("no inline script or style in the page (CSP would block it)",
           "<script>" not in r.text and "style=" not in client.get("/ui/").text
           and "<style" not in client.get("/ui/").text)
+    # ---------------------------------------------------------------- dashboard statistics
+    check("/stats/summary needs a token", client.get("/stats/summary").status_code == 401)
+    with TestClient(hes_api.create_app(DB, tz="Asia/Kolkata", stats_cache_s=0)) as live:
+        def stats(url, **params):
+            r = live.get(url, headers=H(VIEW), params=params)
+            assert r.status_code == 200, (url, r.text)
+            return r.json()
+
+        before = stats("/stats/summary")
+        cli("add-meter", "S1", "--model", "M")
+        s1 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'S1'")[0][0]
+        # today, the same stretch of yesterday (counted as *_prev), yesterday later in the day (neither)
+        rows = [("instant", "done", "now()"), ("instant", "done", "now()"), ("profile", "done", "now()"),
+                ("clock", "failed", "now()"),
+                ("instant", "done", "date_trunc('day', now()) - interval '1 day' + (now() - date_trunc('day', now())) / 2"),
+                ("instant", "failed", "date_trunc('day', now()) - interval '1 day' + (now() - date_trunc('day', now())) / 2"),
+                ("instant", "done", "now() - interval '1 day' + interval '1 second'")]
+        for kind, status, fin in rows:
+            conn.execute(f"""INSERT INTO jobs (meter_id, kind, status, started_at, finished_at, source)
+                             VALUES (%s, %s, %s, {fin} - interval '5 seconds', {fin}, 'api')""", (s1, kind, status))
+        conn.execute("""INSERT INTO jobs (meter_id, kind, status, due_at, source) VALUES
+                          (%s, 'instant', 'queued', now() - interval '1 minute', 'api'),
+                          (%s, 'clock', 'queued', now() + interval '1 hour', 'api')""", (s1, s1))
+        conn.execute("INSERT INTO jobs (meter_id, kind, status, started_at, source) VALUES (%s, 'profile', 'running', now(), 'api')",
+                     (s1,))
+        conn.execute("""INSERT INTO meter_events (ts, meter_id, kind, severity) VALUES
+                          (now(), %s, 'job_failed', 'error'), (now(), %s, 'association_failed', 'error'),
+                          (now() - interval '30 hours', %s, 'job_failed', 'error'),
+                          (now(), %s, 'clock_drift', 'warning')""", (s1, s1, s1, s1))
+        conn.execute("INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s) VALUES (now(), %s, now(), -23961)", (s1,))
+        after = stats("/stats/summary")
+        d = lambda grp, key: after[grp][key] - before[grp][key]  # noqa: E731
+        check("summary: reads today and the same stretch of yesterday",
+              (d("reads", "done_today"), d("reads", "failed_today"), d("reads", "done_prev"), d("reads", "failed_prev"))
+              == (3, 1, 1, 1), after["reads"])
+        rd = after["reads"]
+        check("summary: success rate = done / (done + failed)",
+              rd["success_rate_today"] == round(100 * rd["done_today"] / (rd["done_today"] + rd["failed_today"]), 1), rd)
+        check("summary: running, due and later jobs",
+              (d("queue", "running"), d("queue", "queued_due"), d("queue", "queued_later")) == (1, 1, 1), after["queue"])
+        check("summary: errors last 24 h vs the 24 h before",
+              (d("events", "errors_24h"), d("events", "errors_prev"), d("events", "warnings_24h")) == (2, 1, 1),
+              after["events"])
+        check("summary: meter whose clock is off more than 5 min",
+              d("clock", "drifting") == 1 and d("clock", "checked") == 1 and after["clock"]["threshold_s"] == 300,
+              after["clock"])
+        m = after["meters"]
+        exp = q(conn, """SELECT count(*), count(*) FILTER (WHERE enabled), count(*) FILTER (WHERE enabled AND online),
+                                count(*) FILTER (WHERE enabled AND online = false),
+                                count(*) FILTER (WHERE enabled AND online IS NULL),
+                                count(*) FILTER (WHERE enabled AND read_status = 'never') FROM meters""")[0]
+        check("summary: meters by link and last-read state",
+              (m["total"], m["enabled"], m["online"], m["offline"], m["link_unknown"], m["read_never"]) == exp, m)
+        check("summary: as_of in --tz", after["as_of"].endswith("+05:30"), after["as_of"])
+
+        # explicit past window: fixed numbers
+        for i, (status, secs) in enumerate((("done", 10), ("done", 20), ("done", 60), ("failed", 5), ("cancelled", 1))):
+            conn.execute("""INSERT INTO jobs (meter_id, kind, status, started_at, finished_at, source)
+                            VALUES (%s, 'objects', %s, timestamptz '2026-01-10 10:20+05:30' - %s * interval '1 second',
+                                    '2026-01-10 10:20+05:30', 'cli')""", (s1, status, secs))
+        conn.execute("""INSERT INTO jobs (meter_id, kind, status, started_at, finished_at, source)
+                        VALUES (%s, 'clock', 'done', '2026-01-10 23:59+05:30', '2026-01-10 23:59:30+05:30', 'cli')""", (s1,))
+        j = stats("/stats/jobs", **{"from": "2026-01-10T00:00", "to": "2026-01-11T00:00"})
+        b10 = [b for b in j["buckets"] if b["start"].startswith("2026-01-10T10:00")]
+        check("jobs: 24 hour buckets from midnight in --tz, empty ones too",
+              len(j["buckets"]) == 24 and j["buckets"][0]["start"] == "2026-01-10T00:00:00+05:30"
+              and j["buckets"][1]["done"] == 0, j["buckets"][:2])
+        check("jobs: bucket counts done / failed / cancelled and its success rate",
+              b10 and (b10[0]["done"], b10[0]["failed"], b10[0]["cancelled"], b10[0]["success_rate"]) == (3, 1, 1, 75.0),
+              b10)
+        kinds = {k["kind"]: k for k in j["kinds"]}
+        check("jobs: per kind with the median duration of done reads",
+              kinds["objects"]["median_s"] == 20.0 and kinds["objects"]["done"] == 3 and kinds["clock"]["median_s"] == 30.0
+              and j["totals"] == {"done": 4, "failed": 1, "cancelled": 1, "success_rate": 80.0}, j["kinds"])
+        j = stats("/stats/jobs", bucket="day", **{"from": "2026-01-09T00:00", "to": "2026-01-12T00:00"})
+        check("jobs: day buckets", [b["done"] for b in j["buckets"]] == [0, 4, 0]
+              and j["buckets"][1]["start"] == "2026-01-10T00:00:00+05:30", j["buckets"])
+        j = stats("/stats/jobs")
+        check("jobs: default is today by the hour and matches the summary",
+              j["buckets"][0]["start"].endswith("T00:00:00+05:30")
+              and j["totals"]["done"] == stats("/stats/summary")["reads"]["done_today"], j["totals"])
+        r = live.get("/stats/jobs", headers=H(VIEW), params={"from": "2026-01-01T00:00", "to": "2026-01-09T00:00"})
+        check("jobs: hour buckets over more than 7 days -> 400", r.status_code == 400 and "7 days" in r.text, r.text)
+        r = live.get("/stats/jobs", headers=H(VIEW), params={"from": "2026-01-02T00:00", "to": "2026-01-01T00:00"})
+        check("jobs: to before from -> 400", r.status_code == 400, r.text)
+
+        mm = stats("/stats/meters")
+        models = {x["model"]: x for x in mm["by_model"]}
+        check("meters: per model and manufacturer",
+              models["M"]["meters"] == q(conn, "SELECT count(*) FROM meters WHERE model = 'M'")[0][0]
+              and sum(x["meters"] for x in mm["by_manufacturer"]) == sum(x["meters"] for x in mm["by_model"]), mm)
+        check("meters: worst clock drift listed", mm["clock_drift"] and mm["clock_drift"][0]["serial"] == "S1"
+              and mm["clock_drift"][0]["drift_s"] == -23961 and all(x["serial"] != "A1" for x in mm["clock_drift"]),
+              mm["clock_drift"])
+
+        conn.execute("""INSERT INTO meter_events (ts, meter_id, kind, severity) VALUES
+                          ('2026-01-10 08:00+05:30', %s, 'job_failed', 'error'),
+                          ('2026-01-10 09:00+05:30', %s, 'job_failed', 'error'),
+                          ('2026-01-10 09:30+05:30', %s, 'busy', 'info'),
+                          ('2026-01-11 09:30+05:30', %s, 'busy', 'info')""", (s1, a1, s1, s1))
+        ev = stats("/stats/events", **{"from": "2026-01-10T00:00", "to": "2026-01-11T00:00"})
+        check("events: per severity and per kind in the window",
+              ev["by_severity"] == {"error": 2, "warning": 0, "info": 1}
+              and ev["by_kind"][0] == {"kind": "job_failed", "events": 2, "meters": 2, "errors": 2, "warnings": 0,
+                                       "info": 0}, ev)
+        check("events: default is the last 24 h", stats("/stats/events")["by_severity"]["error"] >= 2)
+
+    # the main app caches stats answers for 15 s
+    first = client.get("/stats/summary", headers=H(VIEW)).json()
+    conn.execute("INSERT INTO meter_events (meter_id, kind, severity) VALUES (%s, 'job_failed', 'error')", (s1,))
+    again = client.get("/stats/summary", headers=H(VIEW)).json()
+    check("stats answers are cached (15 s)", again == first, (first["events"], again["events"]))
+
     # ---------------------------------------------------------------- HES service state (the page's banner)
     r = client.get("/service", headers=H(VIEW))
     check("/service: never ran -> not ok, with the due jobs",
