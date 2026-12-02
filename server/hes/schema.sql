@@ -345,4 +345,29 @@ CREATE TABLE IF NOT EXISTS meter_scalers (
   PRIMARY KEY (meter_id, obis)
 );
 
-INSERT INTO schema_meta VALUES ('version', '8') ON CONFLICT (key) DO UPDATE SET value = '8';
+-- ---- v9: network time next to meter time ---------------------------------------
+-- load_profile.ts is the meter's own capture time (its clock, the billing record) and
+-- stays the key. ts_net is the same instant in network (server, NTP) time:
+-- ts - drift_s, drift_s = meter clock - server time from a clock check. time_src says
+-- where drift_s came from: session (clock read in the same session), earlier (that read
+-- failed: last check of the 24 h before), jump (the offset changed between two checks,
+-- so rows captured in between are uncertain), backfill (rows stored before v9: the
+-- check nearest to when they were received), none (no check: ts_net = ts).
+ALTER TABLE load_profile ADD COLUMN IF NOT EXISTS ts_net timestamptz;
+ALTER TABLE load_profile ADD COLUMN IF NOT EXISTS drift_s double precision;
+ALTER TABLE load_profile ADD COLUMN IF NOT EXISTS time_src text
+  CHECK (time_src IN ('session', 'earlier', 'jump', 'backfill', 'none'));
+CREATE INDEX IF NOT EXISTS load_profile_net ON load_profile (meter_id, ts_net);
+CREATE INDEX IF NOT EXISTS clock_checks_meter ON clock_checks (meter_id, ts DESC);
+UPDATE load_profile l SET drift_s = c.d, ts_net = l.ts - make_interval(secs => c.d), time_src = 'backfill'
+FROM (SELECT x.meter_id, x.profile_obis, x.ts,
+             (SELECT cc.drift_s FROM clock_checks cc
+              WHERE cc.meter_id = x.meter_id AND cc.drift_s IS NOT NULL
+                AND cc.ts BETWEEN x.received_at - interval '24 hours' AND x.received_at + interval '24 hours'
+              ORDER BY abs(extract(epoch FROM cc.ts - x.received_at)) LIMIT 1) AS d
+      FROM load_profile x WHERE x.ts_net IS NULL) c
+WHERE l.ts_net IS NULL AND c.d IS NOT NULL
+  AND l.meter_id = c.meter_id AND l.profile_obis = c.profile_obis AND l.ts = c.ts;
+UPDATE load_profile SET ts_net = ts, time_src = 'none' WHERE ts_net IS NULL;
+
+INSERT INTO schema_meta VALUES ('version', '9') ON CONFLICT (key) DO UPDATE SET value = '9';
