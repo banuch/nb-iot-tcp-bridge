@@ -177,6 +177,15 @@ else:
     check("group-remove", code == 0 and "1 meter(s) removed, 0 in the group" in out)
     check("delete-schedule", run("delete-schedule", "instant-4h")[0] == 0
           and run("delete-schedule", "instant-4h")[0] == 2)
+    run("add-group", "tmp"); run("group-add", "tmp", "9120944")
+    run("add-schedule", "tmp-clock", "--kind", "clock", "--every", "1d", "--group", "tmp")
+    code, _, err = run("delete-group", "tmp")
+    check("delete-group refused while a schedule targets it", code == 2 and "tmp-clock" in err, err)
+    run("delete-schedule", "tmp-clock")
+    code, out, _ = run("delete-group", "tmp")
+    check("delete-group: membership goes, the meter stays",
+          code == 0 and "1 meter(s) were in it" in out and run("delete-group", "tmp")[0] == 2
+          and "9120944" in run("list", "meters")[1], out)
     run("init-db")
     code, out, _ = run("list", "schedules")
     check("init-db does not bring a deleted default back", "instant-4h" not in out and "profile-daily" in out)
