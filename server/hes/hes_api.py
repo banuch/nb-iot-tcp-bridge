@@ -72,7 +72,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 10
+API_SCHEMA_VERSION = 11
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -85,7 +85,7 @@ UI_HEADERS = {
     "Cache-Control": "no-cache",
 }
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
-READ_KINDS = ("instant", "profile", "clock", "objects")
+READ_KINDS = ("instant", "profile", "clock", "objects", "events")
 
 SECRET_FIELDS = {"password", "secret"}
 # database constraint -> plain answer ({} = the value from the constraint's detail)
@@ -810,6 +810,158 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         return fleet_profile(DAILY_PROFILE, a, a + timedelta(days=1), False, group, model, q, missing,
                              format, limit, cursor, f"daily-{date_.isoformat()}")
 
+    LOG_CATEGORIES = ("voltage", "current", "power", "transaction", "other", "non_rollover", "control")
+    LOG_SELECT = """SELECT l.ts, coalesce(l.ts_net, l.ts) AS ts_net, l.time_src, m.serial, l.log_obis, l.code,
+                           coalesce(c.name, 'code ' || l.code) AS name, c.category, c.action, c.alarm AS severity,
+                           l.vals, l.units, l.received_at,
+                           l.ts AS _k0, l.meter_id AS _k1, l.log_obis AS _k2, l.code AS _k3
+                    FROM meter_log l JOIN meters m USING (meter_id) LEFT JOIN event_codes c USING (code)"""
+    LOG_KEYS = [("l.ts", "timestamptz"), ("l.meter_id", "bigint"), ("l.log_obis", "text"), ("l.code", "integer")]
+    LogFrom = Query(None, alias="from", description="event time (meter time) at or after")
+    LogTo = Query(None, alias="to", description="event time (meter time) before")
+    LogObis = Query(None, pattern=r"^\d{1,3}(\.\d{1,3}){5}$", description="one event log, e.g. 0.0.99.98.2.255")
+    LogCategory = Query(None, pattern="^(" + "|".join(LOG_CATEGORIES) + ")$")
+
+    def log_filter(where, vals, log, category, code, severity, start, end):
+        if log:
+            where.append("l.log_obis = %s"); vals.append(log)
+        if category:
+            where.append("c.category = %s"); vals.append(category)
+        if code is not None:
+            where.append("l.code = %s"); vals.append(code)
+        if severity:
+            where.append("c.alarm = %s"); vals.append(severity)
+        time_range("l.ts", start, end, where, vals)
+
+    @app.get("/meters/{serial}/logs")
+    def meter_logs(serial: str, log: Optional[str] = LogObis, category: Optional[str] = LogCategory,
+                   code: Optional[int] = None,
+                   severity: Optional[str] = Query(None, pattern="^(info|warning|error)$",
+                                                   description="events whose code raises alarms of this severity"),
+                   start: Optional[datetime] = LogFrom, end: Optional[datetime] = LogTo,
+                   format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                   _=Depends(viewer)):
+        """The meter's own event log (IS 15959 0.0.99.98.x, read by events jobs), newest first:
+        event code and its name, category, occurred / restored, the values captured with it."""
+        with pool.connection() as conn:
+            mid, _model = meter_row(conn, serial)
+        where, vals = ["l.meter_id = %s"], [mid]
+        log_filter(where, vals, log, category, code, severity, start, end)
+        return page(LOG_SELECT, where, vals, LOG_KEYS, True, format, limit, cursor, f"meter-log-{serial}")
+
+    OPEN_SQL = """SELECT * FROM (
+                    SELECT DISTINCT ON (l.meter_id, least(c.code, c.pair))
+                           l.meter_id, l.ts, coalesce(l.ts_net, l.ts) AS ts_net, l.log_obis, l.code, c.name,
+                           c.category, c.action, (SELECT a.alarm FROM event_codes a
+                                                  WHERE a.code = least(c.code, c.pair)) AS severity, l.vals
+                    FROM meter_log l JOIN event_codes c USING (code)
+                    WHERE c.pair IS NOT NULL AND {where}
+                    ORDER BY l.meter_id, least(c.code, c.pair), l.ts DESC, (c.action = 'restored') DESC) x
+                  WHERE x.action = 'occurred'"""
+
+    @app.get("/meters/{serial}/logs/open")
+    def meter_logs_open(serial: str, _=Depends(viewer)):
+        """Conditions the meter logged as occurred and not (yet) as restored: the latest
+        event of each occurred / restored pair is an occurrence."""
+        with pool.connection() as conn:
+            mid, _model = meter_row(conn, serial)
+            cur = conn.execute(OPEN_SQL.format(where="l.meter_id = %s") + " ORDER BY x.ts DESC", (mid,))
+            names = [d.name for d in cur.description]
+            rows = cur.fetchall()
+            summary = conn.execute(
+                """SELECT count(*) AS events, max(l.ts) AS last_at, max(l.received_at) AS read_at
+                   FROM meter_log l WHERE l.meter_id = %s""", (mid,)).fetchone()
+        return {"open": [{n: cell(v) for n, v in zip(names, r) if n != "meter_id"} for r in rows],
+                "events": summary[0], "last_at": cell(summary[1]), "read_at": cell(summary[2])}
+
+    @app.get("/meters/{serial}/logs/outages")
+    def meter_outages(serial: str, start: Optional[datetime] = LogFrom, end: Optional[datetime] = LogTo,
+                      _=Depends(viewer)):
+        """Power failures (101) paired with the next restoration (102), meter time, newest
+        first (at most 500): start, end (null while still out) and minutes."""
+        with pool.connection() as conn:
+            mid, _model = meter_row(conn, serial)
+            where, vals = ["meter_id = %s", "code IN (101, 102)"], [mid]
+            time_range("ts", start, end, where, vals)
+            rows = conn.execute(f"""SELECT ts, code FROM meter_log WHERE {' AND '.join(where)}
+                                    ORDER BY ts, code""", vals).fetchall()
+        out, open_at = [], None
+        for ts, code in rows:
+            if code == 101:
+                if open_at is not None:                 # a failure with no restoration logged
+                    out.append({"start": open_at, "end": None})
+                open_at = ts
+            elif open_at is not None:
+                out.append({"start": open_at, "end": ts})
+                open_at = None
+        if open_at is not None:
+            out.append({"start": open_at, "end": None, "ongoing": True})
+        items = [{"start": cell(o["start"]), "end": cell(o["end"]), "ongoing": o.get("ongoing", False),
+                  "minutes": round((o["end"] - o["start"]).total_seconds() / 60, 1) if o["end"] else None}
+                 for o in reversed(out)][:500]
+        done = [i["minutes"] for i in items if i["minutes"] is not None]
+        return {"items": items, "count": len(items), "minutes": round(sum(done), 1)}
+
+    @app.get("/logs")
+    def fleet_logs(serial: Optional[str] = None, group: Optional[str] = None, model: Optional[str] = None,
+                   log: Optional[str] = LogObis, category: Optional[str] = LogCategory, code: Optional[int] = None,
+                   severity: Optional[str] = Query(None, pattern="^(info|warning|error)$",
+                                                   description="events whose code raises alarms of this severity"),
+                   start: Optional[datetime] = LogFrom, end: Optional[datetime] = LogTo,
+                   format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor,
+                   _=Depends(viewer)):
+        """Meter event log rows of all meters, newest first (meter time)."""
+        where, vals = [], []
+        if serial:
+            where.append("m.serial = %s"); vals.append(serial)
+        if model:
+            where.append("m.model = %s"); vals.append(model)
+        if group:
+            where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                    WHERE gm.meter_id = l.meter_id AND g.name = %s)"""); vals.append(group)
+        log_filter(where, vals, log, category, code, severity, start, end)
+        return page(LOG_SELECT, where, vals, LOG_KEYS, True, format, limit, cursor, "meter-log")
+
+    @app.get("/stats/logs")
+    def stats_logs(start: Optional[datetime] = Query(None, alias="from", description="default: 7 days ago"),
+                   end: Optional[datetime] = Query(None, alias="to", description="default: now"),
+                   group: Optional[str] = None, _=Depends(viewer)):
+        """Meter event log rows from..to (meter time, at most 400 days) per category and per
+        code (top 30), and the conditions open now (all time) per code."""
+        def build():
+            s, e = stats_range(start, end, timedelta(days=7), timedelta(days=400))
+            gw, gv = "", []
+            if group:
+                gw = """ AND EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                     WHERE gm.meter_id = l.meter_id AND g.name = %s)"""
+                gv = [group]
+            with pool.connection() as conn:
+                cats = dicts(conn, f"""SELECT coalesce(c.category, 'unknown') AS category, count(*) AS events,
+                                              count(DISTINCT l.meter_id) AS meters
+                                       FROM meter_log l LEFT JOIN event_codes c USING (code)
+                                       WHERE l.ts >= %s AND l.ts < %s{gw}
+                                       GROUP BY 1 ORDER BY count(*) DESC""", (s, e, *gv))
+                codes = dicts(conn, f"""SELECT l.code, coalesce(c.name, 'code ' || l.code) AS name, c.category,
+                                               c.action, c.alarm AS severity, count(*) AS events,
+                                               count(DISTINCT l.meter_id) AS meters, max(l.ts) AS last_at
+                                        FROM meter_log l LEFT JOIN event_codes c USING (code)
+                                        WHERE l.ts >= %s AND l.ts < %s{gw}
+                                        GROUP BY l.code, c.name, c.category, c.action, c.alarm
+                                        ORDER BY count(*) DESC, l.code LIMIT 30""", (s, e, *gv))
+                opened = dicts(conn, "SELECT y.code, y.name, y.category, y.severity, count(*) AS meters FROM ("
+                               + OPEN_SQL.format(where="true" + gw)
+                               + ") y GROUP BY y.code, y.name, y.category, y.severity ORDER BY count(*) DESC, y.code",
+                               gv)
+            return {"from": cell(s.astimezone(zone)), "to": cell(e.astimezone(zone)), "by_category": cats,
+                    "by_code": codes, "open": opened}
+        return cached(("logs", start, end, group), build)
+
+    @app.get("/event-codes")
+    def event_codes(_=Depends(viewer)):
+        """Event code names (IS 15959): category, occurred / restored and its pair, alarm severity."""
+        with pool.connection() as conn:
+            return {"items": dicts(conn, "SELECT code, category, name, action, pair, alarm FROM event_codes ORDER BY code")}
+
     @app.get("/meters/{serial}/clock")
     def clock(serial: str, start: Optional[datetime] = Query(None, alias="from"),
               end: Optional[datetime] = Query(None, alias="to"),
@@ -1004,15 +1156,16 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
 
     # ------------------------------------------------------------ operator
     class JobRequest(BaseModel):
-        kind: str = Field(description="instant, profile, clock or objects (the association object list)")
+        kind: str = Field(description="instant, profile, clock, objects (the association object list) "
+                                      "or events (the meter's event logs)")
         start: Optional[datetime] = Field(None, alias="from", description="profile only: range start")
         end: Optional[datetime] = Field(None, alias="to", description="profile only: range end")
         time: str = Field("meter", pattern="^(meter|network)$",
                           description="from / to in meter time (the meter's clock), or network time: "
                                       "turned into meter time with the last clock check")
         profiles: Optional[list[str]] = Field(None, max_length=20,
-                                              description="profile only: read just these profiles (OBIS), "
-                                                          "default all of the model's")
+                                              description="profile / events only: read just these profiles "
+                                                          "or event logs (OBIS), default all of the model's")
 
     class TraceRequest(BaseModel):
         hours: Optional[float] = Field(None, description=f"trace for this long (max {hes_cli.MAX_TRACE_HOURS})")
@@ -1036,8 +1189,10 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             if any(not OBIS_RE.fullmatch(o) for o in body.profiles):
                 refuse(p, "enqueue", serial, details, 400, "profiles must be OBIS codes like 1.0.98.1.0.255")
             params["profiles"] = list(dict.fromkeys(body.profiles))
-        if params and body.kind != "profile":
-            refuse(p, "enqueue", serial, details, 400, "from / to / profiles only apply to profile reads")
+        if (params.keys() - {"profiles"} and body.kind != "profile"
+                or "profiles" in params and body.kind not in ("profile", "events")):
+            refuse(p, "enqueue", serial, details, 400,
+                   "from / to only apply to profile reads, profiles to profile and events reads")
         with pool.connection() as conn:
             row = conn.execute("SELECT meter_id FROM meters WHERE serial = %s", (serial,)).fetchone()
             if not row:
@@ -1069,7 +1224,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         serials: Optional[list[str]] = Field(None, description=f"meters to read (1..{BULK_MAX})")
         group: Optional[str] = Field(None, description=f"or: every meter of this group (at most {GROUP_MAX})")
         kind: str = Field(description="instant, profile (after the last stored row), clock or objects")
-        profiles: Optional[list[str]] = Field(None, max_length=20, description="profile only: just these profiles")
+        profiles: Optional[list[str]] = Field(None, max_length=20,
+                                              description="profile / events only: just these profiles / logs")
 
     @app.post("/jobs/bulk", status_code=202)
     def queue_bulk(body: BulkJobRequest, p: Principal = Depends(require("operator", "enqueue"))):
@@ -1083,8 +1239,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         params = {}
         if body.profiles:
             details["profiles"] = body.profiles
-            if body.kind != "profile" or any(not OBIS_RE.fullmatch(o) for o in body.profiles):
-                refuse(p, "enqueue", body.group, details, 400, "profiles: OBIS codes, for profile reads only")
+            if body.kind not in ("profile", "events") or any(not OBIS_RE.fullmatch(o) for o in body.profiles):
+                refuse(p, "enqueue", body.group, details, 400, "profiles: OBIS codes, for profile and events reads only")
             params["profiles"] = list(dict.fromkeys(body.profiles))
         queued, running, unknown = [], [], []
         batch = uuid4()
@@ -1391,7 +1547,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
 
     # schedules (operator) ---------------------------------------------
     class ScheduleFields(BaseModel):
-        kind: Optional[str] = Field(None, description="instant, profile or clock")
+        kind: Optional[str] = Field(None, description="instant, profile, clock or events")
         every: Optional[str] = Field(None, description="30s, 15m, 4h, 1d")
         at: Optional[str] = Field(None, description="HH:MM (meter time zone): fixed slots at, at+every, ...; "
                                                     "PATCH null: back to 'every after the last job'")

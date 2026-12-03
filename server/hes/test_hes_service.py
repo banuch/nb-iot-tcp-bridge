@@ -51,6 +51,7 @@ DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
 BLOCK, BLOCK_SCALERS = "1.0.99.1.0.255", "1.0.94.91.4.255"      # IS 15959 block load + its scalers
 DAILY, BILLING = "1.0.99.2.0.255", "1.0.98.1.0.255"              # IS 15959 daily load, billing
+VOLT_LOG, POWER_LOG, EVENT_SCALERS = "0.0.99.98.0.255", "0.0.99.98.2.255", "1.0.94.91.7.255"   # IS 15959 events
 TZ = "Asia/Kolkata"
 SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 8)}
 results = []
@@ -145,6 +146,39 @@ def daily_billing_objects():
     return [vah, daily, bdate, tod1, md, bill]
 
 
+# [meter time, code, R current raw]: voltage log rows (event scaler: current x 0.01 A)
+VOLT_ROWS = [[NOW_LOCAL - timedelta(days=400), 7, 150], [NOW_LOCAL - timedelta(days=399), 8, 0],
+             [NOW_LOCAL - timedelta(days=3), 1, 275]]
+POWER_ROWS = [[NOW_LOCAL - timedelta(days=2, hours=5), 101], [NOW_LOCAL - timedelta(days=2, hours=1), 102]]
+EVENT_LOGS = []             # (voltage log, power log) of the test meters, to add events to
+
+
+def event_log_objects():
+    """Voltage event log (clock, event code, R-phase current) with its IS 15959 event
+    scaler profile, and the power log (clock, event code). Read whole, like the AVON's."""
+    clock = GXDLMSClock("0.0.1.0.0.255")
+    cur = GXDLMSRegister("1.0.31.7.0.255")
+    cur.scaler, cur.unit, cur.value = 1, Unit.CURRENT, 0           # the register says x1, the profile x0.01
+    vcode, pcode = GXDLMSData("0.0.96.11.0.255"), GXDLMSData("0.0.96.11.2.255")
+    vcode.value = pcode.value = 0
+    vlog = FakeProfile(VOLT_LOG)
+    for o in (clock, vcode, cur):
+        vlog.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
+    vlog.buffer[:] = [[GXDateTime(t), c, a] for t, c, a in VOLT_ROWS]
+    vlog.capturePeriod, vlog.profileEntries, vlog.entriesInUse = 0, 40, len(VOLT_ROWS)
+    plog = FakeProfile(POWER_LOG)
+    for o in (clock, pcode):
+        plog.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
+    plog.buffer[:] = [[GXDateTime(t), c] for t, c in POWER_ROWS]
+    plog.capturePeriod, plog.profileEntries, plog.entriesInUse = 0, 20, len(POWER_ROWS)
+    sc = FakeProfile(EVENT_SCALERS)
+    sc.captureObjects.append((cur, GXDLMSCaptureObject(3, 0)))
+    sc.buffer.append([[-2, 33]])
+    sc.entriesInUse, sc.profileEntries = 1, 1
+    EVENT_LOGS.append((vlog, plog))
+    return [cur, vcode, pcode, vlog, plog, sc]
+
+
 def make_meter_bl():
     return make_meter(block=True)
 
@@ -179,7 +213,7 @@ def make_meter(block=False):
     scal.buffer.append([[-1, 35], [1, 30]])
     scal.entriesInUse, scal.profileEntries = 1, 1
     meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal]
-                      + (block_load_objects() + daily_billing_objects() if block else []))
+                      + (block_load_objects() + daily_billing_objects() + event_log_objects() if block else []))
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
             it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
@@ -264,7 +298,7 @@ def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -494,7 +528,7 @@ def main():
         for i in (7, 8, 9):
             assert cli("add-device", f"SD{i}", "--secret", "secret-sched")[0] == 0
             assert cli("add-meter", f"S{i}", "--model", "FAKE", "--device", f"SD{i}")[0] == 0
-        for name in ("instant-4h", "profile-daily"):
+        for name in ("instant-4h", "profile-daily", "events-6h"):
             assert cli("set-schedule", name, "--disable")[0] == 0
         assert cli("add-group", "G1")[0] == 0
         assert cli("group-add", "G1", "S7", "S8")[0] == 0
@@ -838,6 +872,67 @@ def main():
               and sv.cell_time(bytes(12)) is None and sv.cell_time(b"\xff" * 12) is None
               and sv.cell_time(GXDateTime(datetime(2026, 1, 2, 3, 4))) == datetime(2026, 1, 2, 3, 4, tzinfo=tz)
               and sv.cell_time(GXDateTime(datetime(1999, 1, 1))) is None and sv.cell_time("x") is None)
+
+        # ---- event logs
+        check("read group: IS 15959 event logs are read by events jobs",
+              hes_cli.read_group_of(VOLT_LOG, 7) == "events" and hes_cli.read_group_of(BILLING, 7) == "profile"
+              and hes_cli.read_group_of("0.0.99.98.1.255", 1) == "instant")
+        conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
+                        ('FAKE-BL', %s, 7, 'Voltage events', 'events'), ('FAKE-BL', %s, 7, 'Power events', 'events')""",
+                     (VOLT_LOG, POWER_LOG))
+        code, out = cli("enqueue", "M7", "events", "--from", "2026-01-01T00:00")
+        check("cli enqueue events: no --from / --to", code != 0 and "only apply" in out, out)
+        cli("enqueue", "M7", "events")
+        service("--once").run_once()
+        ejobs = lambda: q(conn, """SELECT j.job_id, j.status, j.result FROM jobs j JOIN meters m USING (meter_id)
+                                   WHERE m.serial = 'M7' AND j.kind = 'events' ORDER BY j.job_id""")  # noqa: E731
+        mlog = lambda: q(conn, """SELECT l.log_obis, l.ts, l.code, l.vals, l.units, l.ts_net, l.time_src
+                                  FROM meter_log l JOIN meters m USING (meter_id)
+                                  WHERE m.serial = 'M7' ORDER BY l.ts, l.code""")  # noqa: E731
+        alarms = lambda: q(conn, """SELECT e.severity, e.message, e.data FROM meter_events e JOIN meters m USING (meter_id)
+                                    WHERE m.serial = 'M7' AND e.kind = 'meter_alarm' ORDER BY e.ts, e.message""")  # noqa: E731
+        e1, rows1 = ejobs()[-1], mlog()
+        check("events job: both logs read whole, every row stored (also 400 days old)",
+              e1[1] == "done" and e1[2]["events"] == 5 and len(rows1) == 5
+              and [r[2] for r in rows1] == [7, 8, 1, 101, 102]
+              and rows1[0][1] == VOLT_ROWS[0][0].replace(tzinfo=tz), (e1, rows1))
+        check("events: captured values scaled with the event scaler profile, unit, network time",
+              rows1[2][3] == {"1.0.31.7.0.255": 2.75} and rows1[2][4] == {"1.0.31.7.0.255": "A"}
+              and rows1[-1][3] == {} and rows1[2][6] == "session"
+              and 80 < (rows1[2][5] - rows1[2][1]).total_seconds() < 130, rows1[2])
+        check("events job result: the meter's entry count next to the rows it sent",
+              e1[2]["logs"] == {VOLT_LOG: {"rows": 3, "entries_in_use": 3}, POWER_LOG: {"rows": 2, "entries_in_use": 2}},
+              e1[2])
+        check("events: first read of a log is history, no meter_alarm", alarms() == [], alarms())
+        for vlog, plog in EVENT_LOGS:
+            vlog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(hours=1)), 57, 0])     # code 57: R-phase CT open
+            plog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(minutes=30)), 101])
+        cli("enqueue", "M7", "events")
+        service("--once").run_once()
+        e2, al = ejobs()[-1], alarms()
+        check("events: the next read stores only the new rows",
+              e2[1] == "done" and e2[2]["events"] == 2 and e2[2]["events_received"] == 7 and len(mlog()) == 7, e2)
+        check("events: new events raise meter_alarm events with the code's severity",
+              [(a[0], a[1].split(" at ")[0]) for a in al] == [("info", "Power failure occurred"),
+                                                              ("warning", "R-phase CT open occurred")]
+              and al[1][2]["code"] == 57 and al[1][2]["log"] == VOLT_LOG and e2[2]["alarms"] == 2, al)
+        cli("enqueue", "M7", "events", "--profile", POWER_LOG)
+        service("--once").run_once()
+        e3 = ejobs()[-1]
+        check("events --profile: one log only; nothing new, no alarm",
+              e3[1] == "done" and e3[2]["events"] == 0 and list(e3[2]["logs"]) == [POWER_LOG] and len(alarms()) == 2, e3)
+        for _vlog, plog in EVENT_LOGS:
+            for k in range(hes_service.ALARM_MAX + 2):
+                plog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(minutes=29 - k)), 102 if k % 2 else 101])
+        cli("enqueue", "M7", "events")
+        service("--once").run_once()
+        al = alarms()
+        check("events: more than ALARM_MAX new alarms make one summary event",
+              len(al) == 3 and al[-1][1].startswith(f"{hes_service.ALARM_MAX + 2} new meter events")
+              and al[-1][2]["counts"] == {"Power failure occurred": 11, "Power failure restored": 11}, al[-1:])
+        code, out = cli("meter-log", "M7", "--log", VOLT_LOG)
+        check("cli meter-log: names from event_codes", code == 0 and "R-phase CT open - occurred" in out
+              and "Over voltage - restored" in out and "(4 rows)" in out, out)
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",

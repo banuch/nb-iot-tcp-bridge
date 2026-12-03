@@ -18,9 +18,10 @@ Commands:
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
   list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
-  enqueue SERIAL instant|profile|clock|objects [--from T --to T]
+  enqueue SERIAL instant|profile|clock|objects|events [--from T --to T] [--profile OBIS]
                                              read a meter now (the HES service runs it);
-                                             objects: its association object list
+                                             objects: its association object list;
+                                             events: its event logs (--profile: one log)
   objects SERIAL [--class N] [--diff]        the meter's object list (from its last objects
                                              job) next to its model; --diff: differences only
   learn-model NAME --from-meter SERIAL [--manufacturer M] [--description D] [--prune]
@@ -45,7 +46,7 @@ Commands:
   group-remove NAME SERIAL...                remove meters from a group
   delete-group NAME                          only when no schedule targets it; the
                                              meters stay, only the membership goes
-  add-schedule NAME --kind instant|profile|clock --every 4h [--at 00:30] [--spread 3h]
+  add-schedule NAME --kind instant|profile|clock|events --every 4h [--at 00:30] [--spread 3h]
                [--group G | --meter SERIAL] [--priority N] [--disable]
                                              without --at: due `every` after the meter's
                                              last job of the kind finished; with --at:
@@ -62,7 +63,8 @@ Commands:
   status [--problems]                        per meter: online, last read, last error
                                              (--problems: offline, error or partial only)
   events [SERIAL] [--kind K] [--severity S] [--limit 50]
-                                             meter event log, newest first
+                                             HES events (failed reads, alarms ...), newest first
+  meter-log SERIAL [--log OBIS] [--limit 50]  the meter's own event log (events jobs), newest first
   import-devices devices.json                add / update boards from a broker devices.json
   export-devices [--out devices.json]        write the broker's devices.json (enabled
                                              boards only, atomic); the broker reloads it
@@ -94,7 +96,15 @@ from datetime import time, timedelta
 OBIS_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 SUPPORTED_CLASSES = {1: "instant", 3: "instant", 4: "instant", 5: "instant", 7: "profile", 8: "clock"}
+EVENT_LOG_PREFIX = "0.0.99.98."         # IS 15959 event logs (class 7): read by events jobs
 SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
+
+
+def read_group_of(obis, class_id):
+    """Which job kind reads an object: by class, an IS 15959 event log by events jobs."""
+    if class_id == 7 and obis.startswith(EVENT_LOG_PREFIX):
+        return "events"
+    return SUPPORTED_CLASSES[class_id]
 
 
 class UsageError(Exception):
@@ -132,7 +142,7 @@ def parse_obis_list(items):
             raise UsageError(f"{obis}: bad class {it.get('class')!r}") from None
         if cls not in SUPPORTED_CLASSES:
             raise UsageError(f"{obis}: class {cls} is not supported (use {sorted(SUPPORTED_CLASSES)})")
-        out.append((obis, cls, str(it.get("name", "")), SUPPORTED_CLASSES[cls],
+        out.append((obis, cls, str(it.get("name", "")), read_group_of(obis, cls),
                     bool(it.get("enabled", True)), i))
     return out
 
@@ -223,8 +233,8 @@ def obis_key(obis):
 
 def default_enabled(obis, class_id):
     """learn-model: read by default? Electricity registers (A = 1), the clock, the meter
-    serial and the block load profile; everything else is stored disabled."""
-    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS):
+    serial, the block load profile and the event logs; everything else is stored disabled."""
+    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS) or read_group_of(obis, class_id) == "events":
         return True
     return class_id in (3, 4, 5) and obis.startswith("1.")
 
@@ -560,7 +570,7 @@ def cmd_group_members(conn, a):
     print(f"group {a.name}: {n} meter(s) {'added' if a.cmd == 'group-add' else 'removed'}, {total} in the group")
 
 
-SCHEDULE_KINDS = ("instant", "profile", "clock")
+SCHEDULE_KINDS = ("instant", "profile", "clock", "events")
 
 
 def schedule_values(conn, ch, cur):
@@ -787,12 +797,12 @@ def learn_model(conn, name, serial, manufacturer=None, description=None, prune=F
             sort += 1
             conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
                             VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                         (name, obis, cls, object_name(desc), SUPPORTED_CLASSES[cls], default_enabled(obis, cls),
+                         (name, obis, cls, object_name(desc), read_group_of(obis, cls), default_enabled(obis, cls),
                           sort))
             added += 1
         elif model[obis] != cls:        # the meter is the authority on the class
             conn.execute("UPDATE model_objects SET class_id = %s, read_group = %s WHERE model = %s AND obis = %s",
-                         (cls, SUPPORTED_CLASSES[cls], name, obis))
+                         (cls, read_group_of(obis, cls), name, obis))
             changed += 1
     gone = sorted((o for o in model if o not in meter), key=obis_key)
     if gone and prune:
@@ -968,6 +978,19 @@ def cmd_events(conn, a):
     table(rows, ["time", "meter", "severity", "kind", "job", "message"])
 
 
+def cmd_meter_log(conn, a):
+    where, vals = ["l.meter_id = %s"], [meter_id_of(conn, a.serial)]
+    if a.log:
+        check_obis(a.log)
+        where.append("l.log_obis = %s"); vals.append(a.log)
+    rows = conn.execute(
+        """SELECT to_char(l.ts, 'YYYY-MM-DD HH24:MI:SS'), l.log_obis, l.code,
+                  coalesce(c.name || coalesce(' - ' || c.action, ''), 'code ' || l.code)
+           FROM meter_log l LEFT JOIN event_codes c USING (code)
+           WHERE """ + " AND ".join(where) + " ORDER BY l.ts DESC, l.code LIMIT %s", (*vals, a.limit)).fetchall()
+    table(rows, ["meter time", "log", "code", "event"])
+
+
 def cmd_enqueue(conn, a):
     mid = meter_id_of(conn, a.serial)
     params = {}
@@ -979,8 +1002,8 @@ def cmd_enqueue(conn, a):
         for o in a.profiles:
             check_obis(o)
         params["profiles"] = a.profiles
-    if params and a.kind != "profile":
-        raise UsageError("--from / --to / --profile only apply to profile jobs")
+    if a.kind not in ("profile", "events") and params or a.kind == "events" and (a.start or a.end):
+        raise UsageError("--from / --to only apply to profile jobs, --profile to profile and events jobs")
     job_id = enqueue_job(conn, mid, a.kind, params, "cli", os_user())
     if job_id:
         print(f"job {job_id}: {a.kind} for meter {a.serial} queued now")
@@ -1157,11 +1180,11 @@ def build_parser():
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
 
     s = sub.add_parser("enqueue"); s.set_defaults(fn=cmd_enqueue)
-    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects"])
+    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects", "events"])
     s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
     s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
     s.add_argument("--profile", dest="profiles", action="append", metavar="OBIS",
-                   help="read only this profile (repeat for more; default: all of the model's)")
+                   help="read only this profile / event log (repeat for more; default: all of the model's)")
 
     s = sub.add_parser("objects"); s.set_defaults(fn=cmd_objects)
     s.add_argument("serial")
@@ -1205,7 +1228,7 @@ def build_parser():
     for name, fn in (("add-schedule", cmd_add_schedule), ("set-schedule", cmd_set_schedule)):
         s = sub.add_parser(name); s.set_defaults(fn=fn)
         s.add_argument("name")
-        s.add_argument("--kind", choices=["instant", "profile", "clock"], required=(name == "add-schedule"))
+        s.add_argument("--kind", choices=list(SCHEDULE_KINDS), required=(name == "add-schedule"))
         s.add_argument("--every", required=(name == "add-schedule"), help="30s, 15m, 4h, 1d")
         g = s.add_mutually_exclusive_group()
         g.add_argument("--at", help="HH:MM, meter time zone: fixed slots at, at+every, ...")
@@ -1244,6 +1267,10 @@ def build_parser():
 
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     s.add_argument("--problems", action="store_true", help="offline / unknown link, error or partial read only")
+
+    s = sub.add_parser("meter-log"); s.set_defaults(fn=cmd_meter_log)
+    s.add_argument("serial"); s.add_argument("--log", metavar="OBIS", help="one event log, e.g. 0.0.99.98.2.255")
+    s.add_argument("--limit", type=int, default=50, help="rows (default 50)")
 
     s = sub.add_parser("events"); s.set_defaults(fn=cmd_events)
     s.add_argument("serial", nargs="?"); s.add_argument("--kind")

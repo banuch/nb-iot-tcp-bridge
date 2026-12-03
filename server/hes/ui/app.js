@@ -335,6 +335,7 @@ const NAV = [
     ['billing', 'Billing data', 'file', '#/billing', 'viewer'],
     ['load-survey', 'Load survey', 'chart', null, 'viewer', 'Per meter today: meter page → Load profile tab (chart, table, CSV).'],
     ['daily-profile', 'Daily load profile', 'calendar', '#/daily', 'viewer'],
+    ['meter-log', 'Meter event log', 'shield', '#/meter-log', 'viewer'],
     ['events', 'Alarm centre (events)', 'alert', '#/events', 'viewer'],
     ['push', 'Meter push messages', 'bell', null, 'viewer', 'Meter push (DLMS notifications) is not supported by the HES yet.'],
   ]],
@@ -575,6 +576,7 @@ const ROUTES = [
   [/^#\/events\/?$/, viewEvents, 'events'],
   [/^#\/billing\/?$/, viewBilling, 'billing'],
   [/^#\/daily\/?$/, viewDaily, 'daily-profile'],
+  [/^#\/meter-log\/?$/, viewMeterLog, 'meter-log'],
   [/^#\/sessions\/?$/, viewSessions, 'sessions'],
   [/^#\/sessions\/([^/]+)\/([0-9a-f-]{36})$/, viewSession, 'sessions', (sn, v) => sn + ' · ' + v.slice(0, 8)],
   [/^#\/planned\/([^/]+)$/, viewPlanned, null],
@@ -938,7 +940,7 @@ async function viewDashboard() {
       rateDays.totals.done + rateDays.totals.failed ? rateChart(rateDays.buckets)
         : empty('No reads finished in these days.', '', 'chart'), null, 'span-6');
 
-    const KIND = { instant: 'Instant values', profile: 'Load profile', clock: 'Clock', objects: 'Object list' };
+    const KIND = { instant: 'Instant values', profile: 'Load profile', events: 'Event logs', clock: 'Clock', objects: 'Object list' };
     const perfCard = card('Polling performance by read type', `Reads finished · ${rangeLabel}`, jobs.kinds.length ? table([
       ['Read type', k => KIND[k.kind] || k.kind], ['Successful', k => fmtNum(k.done), 'num'], ['Failed', k => fmtNum(k.failed), 'num'],
       ['Success rate', k => {
@@ -1026,7 +1028,8 @@ function csvBtn(onclick) {
   return b;
 }
 
-const READ_KIND_OPTIONS = [['instant', 'Instant values'], ['profile', 'Load profile'], ['clock', 'Clock'], ['objects', 'Object list']];
+const READ_KIND_OPTIONS = [['instant', 'Instant values'], ['profile', 'Load profile'], ['events', 'Event logs'],
+  ['clock', 'Clock'], ['objects', 'Object list']];
 const readKindLabel = k => (READ_KIND_OPTIONS.find(o => o[0] === k) || [k, k])[1].toLowerCase();
 
 async function viewMeters() {
@@ -1219,8 +1222,8 @@ async function viewMeterNew() {
 // ---- meter detail: identity strip, "Read now", tabs loaded when opened
 const METER_TABS = [
   ['overview', 'Overview', 'viewer'], ['instant', 'Instantaneous', 'viewer'], ['profile', 'Load profile', 'viewer'],
-  ['billing', 'Billing', 'viewer'], ['daily', 'Daily', 'viewer'],
-  ['events', 'Events', 'viewer'], ['settings', 'DLMS settings', 'viewer'], ['comms', 'Communication', 'operator'],
+  ['billing', 'Billing', 'viewer'], ['daily', 'Daily', 'viewer'], ['log', 'Event log', 'viewer'],
+  ['events', 'HES events', 'viewer'], ['settings', 'DLMS settings', 'viewer'], ['comms', 'Communication', 'operator'],
   ['jobs', 'Jobs', 'viewer'], ['activity', 'Activity', 'admin'],
 ];
 
@@ -1748,6 +1751,130 @@ async function meterDaily(ctx) {
     ], d.items));
 }
 
+// --- meter event logs (IS 15959 0.0.99.98.x: the meter's own records)
+const LOG_CATS = [['voltage', 'Voltage'], ['current', 'Current'], ['power', 'Power'], ['transaction', 'Transaction'],
+  ['other', 'Other'], ['non_rollover', 'Non-roll-over'], ['control', 'Control']];
+const catLabel = c => (LOG_CATS.find(x => x[0] === c) || [c, c || 'unknown'])[1];
+const LOG_OBIS = LOG_CATS.map((c, i) => [`0.0.99.98.${i}.255`, catLabel(c[0]) + ' log']);
+function logEvent(x) {
+  return h('span', {}, x.name, x.action ? ' ' : null,
+    x.action ? badge(x.action, x.action === 'occurred' ? (x.severity === 'info' || !x.severity ? 'info' : 'warn') : 'ok') : null);
+}
+function logValues(x) {
+  const keys = Object.keys(x.vals || {});
+  if (!keys.length) return '';
+  return h('span', { class: 'small' }, keys.map(k => `${logChan(k)} ${fmtReg(x, k)}`).join(' · '));
+}
+// event log columns: IS 15959 phase quantities
+function logChan(key) {
+  const [a, , c, d] = obisParts(key);
+  const ph = { 31: 'IR', 51: 'IY', 71: 'IB', 32: 'VR', 52: 'VY', 72: 'VB', 33: 'PF R', 53: 'PF Y', 73: 'PF B' };
+  if (a === 1 && d === 7 && ph[c]) return ph[c];
+  return chanName(key);
+}
+const LOG_COLUMNS = [
+  ['Meter time', x => fmtTime(x.ts)], ['Event', logEvent, 'wrap'], ['Category', x => catLabel(x.category)],
+  ['Code', x => h('span', { class: 'mono' }, x.code), 'num'],
+  ['Alarm', x => x.severity ? sevBadge(x.severity) : ''],
+  ['Values at the event', logValues, 'wrap'],
+];
+function openList(items, withMeter) {
+  if (!items.length) return empty('No open condition.', 'Every logged condition has its restoration logged too.', 'check');
+  return table([
+    ...(withMeter ? [['Meter', x => h('a', { href: '#/meters/' + enc(x.serial) + '/log', class: 'mono' }, x.serial)]] : []),
+    ['Condition', x => x.name], ['Since (meter time)', x => fmtTime(x.ts)],
+    ['Alarm', x => x.severity ? sevBadge(x.severity) : ''], ['Category', x => catLabel(x.category)],
+  ], items);
+}
+
+async function meterLog(ctx) {
+  const { serial } = ctx;
+  const path = `/meters/${enc(serial)}/logs`;
+  const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString();
+  const [st, out] = await Promise.all([api('GET', path + '/open'), api('GET', path + '/outages' + qs({ from: monthAgo }))]);
+  const opRead = can('operator');
+  const readBtn = opRead ? h('button', { type: 'button', class: 'primary', title: 'Read the meter\'s event logs now',
+    onclick: () => ctx.queueRead(readBtn, 'events') }, icon('play', 'sm'), 'Read event logs now') : null;
+  if (!st.events) {
+    return h('div', {}, empty('No meter events stored yet.', opRead
+      ? 'An event logs read fetches every log of the meter\'s model (the events-6h schedule does it every 6 hours).'
+      : 'Meter events appear after an event logs read.'), readBtn ? h('div', { class: 'actions' }, readBtn) : null);
+  }
+  const cat = select([['', 'All categories'], ...LOG_CATS], '');
+  const lg = select([['', 'All logs'], ...LOG_OBIS], '');
+  const listWrap = h('div');
+  const params = () => ({ category: cat.value, log: lg.value });
+  const refresh = () => listWrap.replaceChildren(pagedList(path, params(), LOG_COLUMNS, 'No meter events match.'));
+  [cat, lg].forEach(el => el.addEventListener('change', refresh));
+  refresh();
+  const exp = csvBtn(b => downloadCsv(b, path, params(), `meter-log-${serial}.csv`));
+  const outRows = out.items.slice(0, 10);
+  return h('div', {},
+    h('div', { class: 'panel toolbar' }, h('span', { class: 'muted small' },
+      `${fmtNum(st.events)} meter events stored · newest ${fmtTime(st.last_at)} (meter time) · last read ${fmtTime(st.read_at)}`),
+    h('div', { class: 'toolbar-end' }, readBtn, exp)),
+    h('div', { class: 'grid-2' },
+      panel('Open conditions', openList(st.open, false)),
+      panel('Power outages, last 30 days',
+        h('div', { class: 'muted small' }, `${out.count} outage${out.count === 1 ? '' : 's'} · ${nf2.format(out.minutes / 60)} h without supply` +
+          (out.items.some(o => o.ongoing) ? ' · the last one has no restoration logged yet' : '')),
+        outRows.length ? table([
+          ['Failure (meter time)', o => fmtTime(o.start)], ['Restored', o => o.end ? fmtTime(o.end) : badge('not yet', 'warn')],
+          ['Duration', o => o.minutes === null ? '' : o.minutes < 60 ? nf2.format(o.minutes) + ' min' : nf2.format(o.minutes / 60) + ' h', 'num'],
+        ], outRows) : empty('No power failure logged in 30 days.', '', 'check'))),
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Events'), h('div', { class: 'toolbar-end' },
+      field('Category', cat), field('Log', lg))), listWrap),
+    h('p', { class: 'muted small' }, 'Times are the meter\'s clock. Event names follow IS 15959; codes the HES does not know show as "code N".'));
+}
+
+async function viewMeterLog() {
+  const groups = await api('GET', '/groups?limit=1000');
+  let range = routeQuery.get('range') || '7d';
+  const rq = k => routeQuery.get(k) || '';
+  const cat = select([['', 'All categories'], ...LOG_CATS], rq('category'));
+  const sev = select([['', 'Any'], ['error', 'error'], ['warning', 'warning'], ['info', 'info']], rq('severity'));
+  const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], rq('group'));
+  const serial = h('input', { type: 'search', placeholder: 'Exact serial', value: rq('serial') });
+  const code = h('input', { type: 'number', min: 0, placeholder: 'Any', value: rq('code'), class: 'narrow' });
+  const summary = h('div', {}, skeleton());
+  const list = h('div');
+  const params = () => ({ category: cat.value, severity: sev.value, group: group.value, serial: serial.value.trim(),
+    code: code.value, from: isoAgo(rangeMs(range)) });
+  async function loadSummary() {
+    const d = await api('GET', '/stats/logs' + qs({ from: isoAgo(rangeMs(range)), group: group.value }));
+    const href = extra => '#/meter-log' + qs({ range, group: group.value, ...extra });
+    summary.replaceChildren(h('div', { class: 'dash-grid' },
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'By category'),
+        hbars(d.by_category.map(c => [catLabel(c.category), c.events, null, href({ category: c.category })]),
+          'No meter events in this range.')),
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'Most frequent events'),
+        hbars(d.by_code.slice(0, 8).map(c => [c.name + (c.action ? ' · ' + c.action : ''), c.events, null, href({ code: c.code })]),
+          'No meter events in this range.', 'm-accent')),
+      h('section', { class: 'panel span-4' }, h('h2', {}, 'Open now (meters)'),
+        d.open.length ? table([['Condition', x => x.name], ['Alarm', x => x.severity ? sevBadge(x.severity) : ''],
+          ['Meters', x => h('a', { href: href({ code: x.code }) }, fmtNum(x.meters)), 'num']], d.open)
+          : empty('No open condition.', '', 'check'))));
+  }
+  function refresh() {
+    history.replaceState(null, '', '#/meter-log' + qs({ ...params(), from: '', range: range === '7d' ? '' : range }));
+    list.replaceChildren(pagedList('/logs', params(), [
+      LOG_COLUMNS[0], ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial) + '/log', class: 'mono' }, x.serial)],
+      ...LOG_COLUMNS.slice(1)], 'No meter events match.'));
+    loadSummary().catch(e => summary.replaceChildren(errorState(e.message, refresh)));
+  }
+  [cat, sev, group, serial, code].forEach(el => el.addEventListener('change', refresh));
+  refresh();
+  live(loadSummary);
+  return h('div', {},
+    pageHead('Meter event log', { sub: 'What the meters recorded themselves (IS 15959 event logs): voltage and current conditions, ' +
+      'power failures, tamper, configuration changes. Read every 6 hours; times are the meters\' clocks.',
+    actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/logs', params(), 'meter-log.csv'))] }),
+    summary,
+    h('div', { class: 'panel toolbar' }, field('Category', cat), field('Alarm', sev), field('Code', code), field('Group', group),
+      field('Meter', serial)),
+    list);
+}
+
 // --- fleet pages: one row per meter for a month (billing) or a day (daily)
 function fleetPage({ title, sub, path, obis, keyParam, keyInput, columns, file }) {
   return async function () {
@@ -1944,7 +2071,7 @@ function meterActivity(ctx) {
 
 const METER_TAB_VIEWS = {
   overview: meterOverview, instant: meterInstant, profile: meterProfile, billing: meterBilling, daily: meterDaily,
-  events: meterEvents,
+  log: meterLog, events: meterEvents,
   settings: meterSettings, comms: meterComms, jobs: meterJobs, activity: meterActivity,
 };
 
@@ -2295,7 +2422,8 @@ async function viewEvents() {
     summary,
     h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), kinds, field('Group', group), field('Meter', serial)),
     list,
-    h('p', { class: 'muted small' }, 'Events are read-only here. Meter tamper logs (DLMS event profiles) are not read by the HES yet.'));
+    h('p', { class: 'muted small' }, 'Events are read-only here. A meter_alarm is a tamper or supply event newly read from the meter\'s own ',
+      'event logs: all of them are in the ', h('a', { href: '#/meter-log' }, 'meter event log'), '.'));
 }
 
 // ---- DLMS frame decoding (HDLC, IEC 62056-46) for the trace viewer
@@ -2511,7 +2639,7 @@ async function viewSchedule(name) {
   const ro = !can('operator');
   const f = {
     name: h('input', { value: isNew ? '' : name, disabled: !isNew, required: true }),
-    kind: select([['instant', 'instant'], ['profile', 'profile'], ['clock', 'clock']], s.kind),
+    kind: select([['instant', 'instant'], ['profile', 'profile'], ['events', 'events'], ['clock', 'clock']], s.kind),
     every: h('input', { value: s.every, required: true, placeholder: '15m, 4h, 1d' }),
     at: h('input', { type: 'time', value: s.at || '' }),
     spread: h('input', { value: s.at && s.spread !== '0s' ? s.spread : '', placeholder: 'e.g. 3h' }),

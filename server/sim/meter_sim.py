@@ -5,7 +5,9 @@ Each board dials in to the broker's device port, passes the HMAC login like a re
 board and then answers DLMS (HDLC, LLS) as a Gurux server. The meter is built from
 sim/avon3p.json: the object list, instantaneous profile + scaler profile and block
 load profile of a real AVON 3-phase meter. Values move with time: energy counters
-grow, block load rows exist up to the last 30-minute boundary, the clock runs.
+grow, block load rows exist up to the last 30-minute boundary, the clock runs. Its
+power event log (0.0.99.98.2.255) has a power failure and restoration every night,
+read whole like the AVON's logs.
 
 The link is made slow on purpose: every reply waits --rtt seconds (5.1 s measured on
 the live meter) and a visit's first reply --first-delay more (live: 7.4 s), so a visit
@@ -51,6 +53,7 @@ if not hasattr(ValueEventArgs, "isSkipMaxPduSize"):
 HERE = os.path.dirname(os.path.abspath(__file__))
 PASSWORD = "Hello"
 FIXTURE = os.path.join(HERE, "avon3p.json")
+POWER_LOG = "0.0.99.98.2.255"
 log = logging.getLogger("sim")
 
 
@@ -299,6 +302,11 @@ class AvonMeter(FakeMeter):
             self.block_scalers.buffer[:] = [bsp["row"]]
             self.block_scalers.entriesInUse = 1
         self.block.profileEntries = int(self.backfill.total_seconds() // bl["period"]) + 2
+        self.power_log = None
+        if POWER_LOG in self.by_obis:      # IS 15959 power event log: clock + event code
+            self.power_log = self._profile(POWER_LOG, [["0.0.1.0.0.255", 8, 2], ["0.0.96.11.2.255", 1, 2]],
+                                           fixed_registers=True)
+            self.power_log.profileEntries = 20
         self._scaler_row()
         self.next_block = None
         super().__init__(extra=extra, base=False)
@@ -427,6 +435,17 @@ class AvonMeter(FakeMeter):
             self.next_block += period
         del self.block.buffer[:-self.block.profileEntries]
         self.block.entriesInUse = len(self.block.buffer)
+        if self.power_log is not None:
+            # a night outage per day, 01:00-01:20, the last 10 days
+            day = now.replace(hour=0, minute=0, second=0)
+            rows = []
+            for k in range(10, -1, -1):
+                t = day - timedelta(days=k) + timedelta(hours=1)
+                for dt, code in ((t, 101), (t + timedelta(minutes=20), 102)):
+                    if dt <= now:
+                        rows.append([GXDateTime(dt), code])
+            self.power_log.buffer[:] = rows[-self.power_log.profileEntries:]
+            self.power_log.entriesInUse = len(self.power_log.buffer)
 
 
 # ------------------------------------------------------------------ boards
