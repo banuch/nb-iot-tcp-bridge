@@ -75,6 +75,37 @@ Meter UART RX ──► buffer ──► 200 ms silence (or 0x7E close + length 
 - Power: modem in PSM between read windows is a later step; first version
   stays connected.
 
+### Link recovery
+
+The modem is a BC65 (`BC65PBR02A02`) on the IPv6-only APN `JioIPIoT`. Checked on
+the board on 2026-12-06: PSM and eDRX are off (`+CPSMS: 0`, `+CEDRXS: 0,...`), and
+`AT+QIACT`/`AT+QIDEACT` are not supported. A pulse on `HARD_RESET` (GPIO47, active
+low) restarts the modem (`RDY`).
+
+A failed connect is first closed with `AT+QICLOSE=0`, because otherwise the modem
+keeps retrying the same connection. The firmware waits up to 60 s for `+QIOPEN`.
+The firmware counts failed connects in a row and resets the count after a
+successful login:
+
+| Failures | Action |
+|----------|--------|
+| 1-2 | retry (5 s, 10 s, ... up to 120 s) |
+| 3 | re-attach: `AT+CFUN=0`, `AT+CFUN=1`, registration, `AT+CGATT=1` (only when the modem was registered and the open failed) |
+| 5 | modem restart: full bring-up with the `HARD_RESET` pulse (PWRKEY if silent), and the count starts again |
+
+Only boot and the restart step pulse `HARD_RESET`. A bring-up after "not registered"
+leaves the modem searching, and registration may take up to 180 s (NB-IoT search
+took over 2 minutes on 2026-12-06).
+
+`+QIURC: "pdpdeact"` (the network dropped the data context) closes the link, and
+the next attempt re-attaches first. Each bring-up logs the signal (`+CSQ`), the
+serving cell (`+QENG`) and the address (`+CGPADDR`).
+
+Seen on 2026-12-06: with a good signal (CSQ 26), the server received the
+board's SYN and answered, but the SYN-ACK never reached the modem (half-open on
+the server). Later, the SYN did not reach the server at all (`+QIOPEN: 0,566`).
+These are operator-side faults that the firmware can only ride out.
+
 ## 4. Server side
 
 - Add a **reverse-connect listener** to the DLMS worker (or a small broker):
@@ -121,5 +152,5 @@ production, put per-device credentials in NVS `amr_cfg` (`device_id`,
 
 1. ~~Bridge server host/port~~ — decided: banuch (Vultr), device port 5000 (passes the Vultr IPv6 firewall; 4100 does not).
 2. HELLO auth: reuse the existing device secret / NVS `amr_cfg` keys?
-3. Is the modem on this board always BC65, or also EC200U (client/firmware)? AT sets differ.
+3. ~~Is the modem on this board always BC65?~~ This board: BC65 (see §3, Link recovery). The client firmware's EC200U uses other AT commands.
 4. PSRAM vs NIC pins 36/37 (see §1).
