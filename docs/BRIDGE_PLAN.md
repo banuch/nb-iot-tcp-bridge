@@ -67,6 +67,7 @@ The same firmware can instead **listen** for the head end. A build flag picks th
 | `port 4059` | NVS `listen_port` (default 4059) |
 | `allow <ip>[,<ip>]` / `allow *` | NVS `allow_ip` (default: banuch's IPv6) |
 | `restart` | restart the board |
+| `ip` | ask the modem and print the board's IP address (also printed as `[NET] IP address` at every attach and by `show`) |
 | `hold` / `run` | pause / resume the bridge (modem left alone, for debugging) |
 | `at <AT command>` | send one AT command to the modem, print its lines for 5 s |
 
