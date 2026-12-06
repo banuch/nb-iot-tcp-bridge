@@ -1494,10 +1494,16 @@ function tariffPanel(ctx) {
     h('dt', {}, 'Calendar'), h('dd', {}, act ? (act.name || h('span', { class: 'muted' }, 'no name')) :
       h('span', { class: 'muted' }, 'the meter did not answer for its calendar')),
     day ? [h('dt', {}, 'Today'), h('dd', {}, `${day.date} · season ${day.season || '?'} · week ${day.week || '?'} · day profile ${day.day_id}`)] : null,
+    h('dt', {}, 'Zones numbered by'), h('dd', {}, t.zones_by === 'position'
+      ? 'position of the switch in the day profile (model setting)' : 'script selector (IS 15959)'),
     h('dt', {}, 'Billing date'), h('dd', {}, t.schedules.length ? t.schedules.map(x => x.text).join('; ') :
       h('span', { class: 'muted' }, 'not read')),
-    h('dt', {}, 'Next calendar'), h('dd', {}, t.pending ? [badge('pending', 'warn'), ` ${t.pending.name || 'no name'} from ` +
-      (t.pending.activate_at || '?')] : h('span', { class: 'muted' }, 'none waiting')));
+    h('dt', {}, 'Next calendar'), h('dd', {}, t.pending ? [badge('pending', 'warn'), ` ${t.pending.name || 'no name'} ` +
+      (t.pending.activate_at ? 'from ' + t.pending.activate_at : '(no activation time set)')]
+      : h('span', { class: 'muted' }, 'none waiting')));
+  // a switch as the meter lists it: no time = an unused slot; its zone by the model's setting
+  const swText = s => !s.at || s.at.includes('*') ? `slot ${s.slot ?? '?'} unused`
+    : `${s.at} zone ${t.zones_by === 'position' ? (s.slot ?? '?') : s.zone}`;
   const today = day ? [legend(zones.map(z => [zoneCls(z), `Zone ${z}`])), ...zoneBar(day.zones),
     table([['From', z => z.from], ['To', z => z.to], ['Zone', z => 'Zone ' + z.zone],
       ['Every day', z => t.zone_hours[z.zone] ? t.zone_hours[z.zone] : h('span', { class: 'muted' }, 'differs by day')]], day.zones)]
@@ -1506,7 +1512,7 @@ function tariffPanel(ctx) {
     table([['Season', x => x.name], ['Starts', x => x.start], ['Week', x => x.week]], act.seasons || [], 'No seasons.'),
     table([['Week', x => x.name], ...['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d, i) => [d, x => String(x.days[i])])],
       act.weeks || [], 'No weeks.'),
-    table([['Day profile', x => String(x.id)], ['Switches', x => x.switches.map(s => `${s.at} zone ${s.zone}`).join(' · '), 'wrap']],
+    table([['Day profile', x => String(x.id)], ['Switches', x => x.switches.map(swText).join(' · '), 'wrap']],
       act.days || [], 'No day profiles.')) : null;
   return h('section', { class: 'panel' }, head, facts, today, details);
 }
@@ -2988,6 +2994,8 @@ async function viewModel(name) {
     manufacturer: h('input', { value: m.manufacturer || '' }), description: h('input', { value: m.description || '' }),
     instant_profile: h('input', { value: m.instant_profile || '', placeholder: 'e.g. 1.0.94.91.0.255' }),
     scaler_profile: h('input', { value: m.scaler_profile || '', placeholder: 'e.g. 1.0.94.91.3.255' }),
+    tod_zones: select([['selector', 'Script selector (IS 15959)'], ['position', 'Position in the day profile (AVON)']],
+      m.tod_zones || 'selector'),
   };
   if (!admin) Object.values(f).forEach(el => { el.disabled = true; });
   const save = h('button', { type: 'submit', class: 'primary' }, 'Save');
@@ -2998,6 +3006,7 @@ async function viewModel(name) {
       for (const k of ['manufacturer', 'description']) if (f[k].value !== (m[k] || '')) body[k] = f[k].value;
       for (const k of ['instant_profile', 'scaler_profile'])
         if (f[k].value.trim() !== (m[k] || '')) body[k] = f[k].value.trim() || null;
+      if (f.tod_zones.value !== (m.tod_zones || 'selector')) body.tod_zones = f.tod_zones.value;
       if (!Object.keys(body).length) { box.show('Nothing changed.', 'info'); return; }
       await api('PATCH', '/models/' + enc(name), body);
       toast(`Model ${name} saved.`, 'ok');
@@ -3006,7 +3015,8 @@ async function viewModel(name) {
   } }, h('h2', {}, 'Settings'),
     h('div', { class: 'form-grid' }, field('Manufacturer', f.manufacturer), field('Description', f.description),
       field('Instant values through profile (empty: register by register)', f.instant_profile),
-      field('Scaler profile of that profile', f.scaler_profile)),
+      field('Scaler profile of that profile', f.scaler_profile),
+      field('Time-of-day zone of a switch', f.tod_zones)),
     admin ? h('div', { class: 'actions' }, save) : null, box);
 
   const obox = msgBox();

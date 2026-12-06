@@ -942,8 +942,10 @@ def cmd_set_object(conn, a):
     print(f"model {a.model}: {a.obis} updated")
 
 
-def update_model(conn, name, instant_profile=KEEP, scaler_profile=KEEP, manufacturer=None, description=None):
-    """Profiles: an OBIS code, or None to clear. Returns (instant_profile, scaler_profile)."""
+def update_model(conn, name, instant_profile=KEEP, scaler_profile=KEEP, manufacturer=None, description=None,
+                 tod_zones=None):
+    """Profiles: an OBIS code, or None to clear; tod_zones: 'selector' / 'position'.
+    Returns (instant_profile, scaler_profile, tod_zones)."""
     sets, vals = [], []
     for col, val in (("instant_profile", instant_profile), ("scaler_profile", scaler_profile)):
         if val is KEEP:
@@ -955,10 +957,14 @@ def update_model(conn, name, instant_profile=KEEP, scaler_profile=KEEP, manufact
         sets.append("manufacturer = %s"); vals.append(manufacturer)
     if description is not None:
         sets.append("description = %s"); vals.append(description)
+    if tod_zones is not None:
+        if tod_zones not in TOD_ZONES:
+            raise UsageError(f"tod_zones must be one of {', '.join(TOD_ZONES)}")
+        sets.append("tod_zones = %s"); vals.append(tod_zones)
     if not sets:
         raise UsageError("nothing to change")
     row = conn.execute(f"UPDATE meter_models SET {', '.join(sets)} WHERE model = %s "
-                       "RETURNING instant_profile, scaler_profile", (*vals, name)).fetchone()
+                       "RETURNING instant_profile, scaler_profile, tod_zones", (*vals, name)).fetchone()
     if not row:
         raise NotFound(f"no model {name}")
     return row
@@ -967,10 +973,10 @@ def update_model(conn, name, instant_profile=KEEP, scaler_profile=KEEP, manufact
 def cmd_set_model(conn, a):
     pick = lambda val, off: None if off else (val or KEEP)  # noqa: E731
     row = update_model(conn, a.name, pick(a.instant_profile, a.no_instant_profile),
-                       pick(a.scaler_profile, a.no_scaler_profile), a.manufacturer, a.description)
+                       pick(a.scaler_profile, a.no_scaler_profile), a.manufacturer, a.description, a.tod_zones)
     print(f"model {a.name} updated: instant reads "
           + (f"through profile {row[0]}" + (f", scalers from {row[1]}" if row[1] else "") if row[0]
-             else "register by register"))
+             else "register by register") + f"; time-of-day zones by {row[2]}")
 
 
 def forget_layout(conn, serial):
@@ -1189,7 +1195,10 @@ def cmd_nameplate(conn, a):
 #          "days": [{"id", "switches": [{"at": "HH:MM", "zone": n, "script": obis}]}]}
 # An action schedule (class 22): {"class": 22, "script", "selector", "type",
 #   "times": [{"date": "YYYY-MM-DD" ('*' = any), "time": "HH:MM"}]}
-# The zone is the switch's script selector (IS 15959: the tariff number of 0.0.10.0.100.255).
+# A switch also has "slot", its place in the meter's list (1 = first). Its zone is the script
+# selector (IS 15959: the tariff number of 0.0.10.0.100.255), or the slot when the model's
+# tod_zones is 'position' (schema 16, AVON). A switch with no time ("*:*") is unused.
+TOD_ZONES = ("selector", "position")
 
 def tariff_of(conn, meter_id):
     """The meter's latest calendar / schedules: {data, read_at, changed_at} or None."""
@@ -1208,6 +1217,37 @@ def calendar_of(data):
     return None, None
 
 
+def tod_zones_of(conn, meter_id):
+    """How the meter's model numbers its zones: 'selector' (default) or 'position'."""
+    row = conn.execute("""SELECT mm.tod_zones FROM meters m LEFT JOIN meter_models mm USING (model)
+                          WHERE m.meter_id = %s""", (meter_id,)).fetchone()
+    return (row and row[0]) or "selector"
+
+
+def _switches(prof, by="selector"):
+    """[(at, zone)] of a day profile's switches that have a time, by time. Position: the
+    meter's slot (older reads have none: the place among the timed switches)."""
+    sw = sorted((x for x in prof.get("switches") or [] if x.get("at") and "*" not in x["at"]),
+                key=lambda x: x["at"])
+    if by == "position":
+        return [(x["at"], x.get("slot") or i + 1) for i, x in enumerate(sw)]
+    return [(x["at"], x["zone"]) for x in sw]
+
+
+def pending_of(cal):
+    """A passive calendar that differs from the active one: {"name", "activate_at"} (None
+    when no real activation time is set), else None."""
+    pas = (cal or {}).get("passive")
+    if not pas or not pas.get("days"):
+        return None
+    strip = lambda c: None if c is None else dict(c, name=None, days=[dict(d, switches=[  # noqa: E731
+        {k: v for k, v in s.items() if k != "slot"} for s in d.get("switches") or []]) for d in c.get("days") or []])
+    if strip(pas) == strip(cal.get("active")):
+        return None
+    at = cal.get("activate_at")
+    return {"name": pas.get("name"), "activate_at": at if at and "*" not in at else None}
+
+
 def _md(start):
     """(month, day) of a season start "YYYY-MM-DD" ('*' parts: 1)."""
     parts = (start or "*-*-*").split("-")
@@ -1215,7 +1255,7 @@ def _md(start):
     return num(parts[1]), num(parts[2])
 
 
-def tariff_day(cal, day):
+def tariff_day(cal, day, by="selector"):
     """Zones of one date under calendar `cal`: {"season", "week", "day_id", "zones":
     [{"from": "HH:MM", "to": "HH:MM", "zone": n}]} covering the day, or None when the
     calendar does not say. Before the first switch the day's last zone runs on (the
@@ -1230,32 +1270,32 @@ def tariff_day(cal, day):
         return None
     day_id = week["days"][day.weekday()]
     prof = next((d for d in cal.get("days", []) if d.get("id") == day_id), None)
-    if prof is None or not prof.get("switches"):
+    sw = _switches(prof, by) if prof else []
+    if not sw:
         return None
-    sw = sorted(prof["switches"], key=lambda x: x["at"])
     zones = []
-    if sw[0]["at"] != "00:00":
-        zones.append({"from": "00:00", "to": sw[0]["at"], "zone": sw[-1]["zone"]})
-    for i, x in enumerate(sw):
-        zones.append({"from": x["at"], "to": sw[i + 1]["at"] if i + 1 < len(sw) else "24:00", "zone": x["zone"]})
+    if sw[0][0] != "00:00":
+        zones.append({"from": "00:00", "to": sw[0][0], "zone": sw[-1][1]})
+    for i, (at, z) in enumerate(sw):
+        zones.append({"from": at, "to": sw[i + 1][0] if i + 1 < len(sw) else "24:00", "zone": z})
     return {"season": season.get("name"), "week": week.get("name"), "day_id": day_id, "zones": zones}
 
 
-def zone_hours(cal):
+def zone_hours(cal, by="selector"):
     """{zone: "06:00-10:00, 18:00-22:00"} for the zones every day profile of the calendar
     gives the same hours (used for billing labels); a zone that differs by day is left out."""
     if not cal or not cal.get("days"):
         return {}
     per_day = []
     for prof in cal["days"]:
-        sw = sorted(prof.get("switches") or [], key=lambda x: x["at"])
+        sw = _switches(prof, by)
         if not sw:
             continue
         spans = {}
-        if sw[0]["at"] != "00:00":
-            spans.setdefault(sw[-1]["zone"], []).append(("00:00", sw[0]["at"]))
-        for i, x in enumerate(sw):
-            spans.setdefault(x["zone"], []).append((x["at"], sw[i + 1]["at"] if i + 1 < len(sw) else "24:00"))
+        if sw[0][0] != "00:00":
+            spans.setdefault(sw[-1][1], []).append(("00:00", sw[0][0]))
+        for i, (at, z) in enumerate(sw):
+            spans.setdefault(z, []).append((at, sw[i + 1][0] if i + 1 < len(sw) else "24:00"))
         merged = {}
         for z, lst in spans.items():          # 22:00-24:00 + 00:00-06:00 -> 22:00-06:00
             lst = sorted(lst)
@@ -1275,8 +1315,21 @@ def zone_hours(cal):
 
 def schedule_text(entry):
     """'day 1 of every month at 00:00' style text of an action schedule's times."""
-    out = []
-    for t in entry.get("times") or []:
+    out, times = [], list(entry.get("times") or [])
+
+    def yearly(t):          # (day, time) of a "*-MM-DD" entry, else None
+        y, mo, d = (t.get("date") or "*-*-*").split("-")
+        return (d, t.get("time")) if y == "*" and mo.isdigit() and d.isdigit() else None
+
+    # the same day and time in each of the 12 months (AVON): one "day 1 of every month"
+    months = {}
+    for t in times:
+        if yearly(t):
+            months.setdefault(yearly(t), set()).add(int(t["date"].split("-")[1]))
+    for (d, tm), got in months.items():
+        if got == set(range(1, 13)):
+            times = [t for t in times if yearly(t) != (d, tm)] + [{"date": f"*-*-{d}", "time": tm}]
+    for t in times:
         y, mo, d = (t.get("date") or "*-*-*").split("-")
         when = (f"{y}-{mo}-{d}" if "*" not in (y, mo, d) else
                 f"day {int(d)} of every month" if mo == "*" and d != "*" else
@@ -1300,21 +1353,23 @@ def cmd_tariff(conn, a):
     except ValueError:
         raise UsageError(f"bad date {a.date!r}: use YYYY-MM-DD") from None
     obis, cal = calendar_of(t["data"])
+    by = tod_zones_of(conn, mid)
     if cal:
         act = cal.get("active") or {}
-        td = tariff_day(act, day)
+        td = tariff_day(act, day, by)
         print(f"calendar {obis} '{act.get('name') or ''}'")
         if td:
             print(f"{day} ({day:%a}): season {td['season']}, week {td['week']}, day profile {td['day_id']}")
             table([(z["from"], z["to"], z["zone"]) for z in td["zones"]], ["from", "to", "zone"])
         else:
             print(f"{day}: the calendar does not give the zones")
-        hours = zone_hours(act)
+        hours = zone_hours(act, by)
         if hours:
-            print("zone hours: " + "; ".join(f"zone {z} {h}" for z, h in hours.items()))
-        pas = cal.get("passive")
-        if pas and pas.get("days"):
-            print(f"passive calendar '{pas.get('name') or ''}' takes over at {cal.get('activate_at') or '?'}")
+            print(f"zone hours (zones by {by}): " + "; ".join(f"zone {z} {h}" for z, h in hours.items()))
+        pend = pending_of(cal)
+        if pend:
+            print(f"passive calendar '{pend['name'] or ''}' takes over "
+                  + (f"at {pend['activate_at']}" if pend["activate_at"] else "(no activation time set)"))
     for o in sorted(t["data"], key=obis_key):
         e = t["data"][o]
         if e.get("class") == 22:
@@ -1626,6 +1681,8 @@ def build_parser():
     g.add_argument("--scaler-profile", metavar="OBIS", help="scalers of the instant profile's columns")
     g.add_argument("--no-scaler-profile", action="store_true")
     s.add_argument("--manufacturer"); s.add_argument("--description")
+    s.add_argument("--tod-zones", choices=TOD_ZONES,
+                   help="a day profile switch's zone: its script selector (IS 15959) or its position (AVON)")
 
     s = sub.add_parser("forget-layout"); s.set_defaults(fn=cmd_forget_layout)
     s.add_argument("serial")

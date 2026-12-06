@@ -1109,14 +1109,20 @@ def main():
               and v[0][0][CALENDAR]["passive"] is None
               and v[0][0][BILLING_SCHEDULE] == {"class": 22, "script": "0.0.10.0.1.255", "selector": 1, "type": 1,
                                                  "times": [{"date": "*-*-01", "time": "00:00"}]}, (j, v))
+        check("tariff: each switch keeps its slot in the meter's list",
+              [x["slot"] for x in act["days"][0]["switches"]] == [1, 2, 3, 4, 5, 6], act)
         tev = lambda serial, kind: q(conn, """SELECT e.message, e.data FROM meter_events e JOIN meters m
                                               USING (meter_id) WHERE m.serial = %s AND e.kind = %s
                                               ORDER BY e.ts""", serial, kind)  # noqa: E731
         check("tariff: first read, no event", tev("M7", "tariff_changed") == [] and tev("M7", "tariff_pending") == [])
         first_changed = v[0][2]
+        conn.execute("""UPDATE meter_tariff SET data = jsonb_set(data, '{%s,active,days,0,switches}',
+                          (SELECT jsonb_agg(s - 'slot') FROM jsonb_array_elements(
+                             data #> '{%s,active,days,0,switches}') s))""" % (CALENDAR, CALENDAR))
         cli("enqueue", "M7", "tariff")
         service("--once").run_once()
-        check("tariff: the same calendar again, no event, changed_at kept",
+        check("tariff: the same calendar again (also after a read stored without slots), no event, "
+              "changed_at kept",
               tev("M7", "tariff_changed") == [] and tv("M7")[0][2] == first_changed)
         code, out = cli("tariff", "M7", "--date", "2026-12-07")
         check("cli tariff: the day's zones, the zone hours and the billing date",
