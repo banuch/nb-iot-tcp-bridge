@@ -45,7 +45,7 @@ from gurux_dlms.objects import (GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GX
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
-from meter_sim import FakeMeter, FakeProfile, serve_conn  # noqa: E402
+from meter_sim import Faults, FakeMeter, FakeProfile, serve_conn  # noqa: E402
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
@@ -53,7 +53,7 @@ BLOCK, BLOCK_SCALERS = "1.0.99.1.0.255", "1.0.94.91.4.255"      # IS 15959 block
 DAILY, BILLING = "1.0.99.2.0.255", "1.0.98.1.0.255"              # IS 15959 daily load, billing
 VOLT_LOG, POWER_LOG, EVENT_SCALERS = "0.0.99.98.0.255", "0.0.99.98.2.255", "1.0.94.91.7.255"   # IS 15959 events
 TZ = "Asia/Kolkata"
-SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 8)}
+SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 9)}
 results = []
 
 
@@ -150,7 +150,12 @@ def daily_billing_objects():
 VOLT_ROWS = [[NOW_LOCAL - timedelta(days=400), 7, 150], [NOW_LOCAL - timedelta(days=399), 8, 0],
              [NOW_LOCAL - timedelta(days=3), 1, 275]]
 POWER_ROWS = [[NOW_LOCAL - timedelta(days=2, hours=5), 101], [NOW_LOCAL - timedelta(days=2, hours=1), 102]]
-EVENT_LOGS = []             # (voltage log, power log) of the test meters, to add events to
+EVENT_LOGS = []
+FAULTS = Faults()           # link faults of DEV8 (lost sessions)
+# request bytes: Get of the power / voltage log buffer (class 7, attribute 2), the AARQ
+POWER_ATTR2 = bytes.fromhex("0007" "0000636202ff" "02")
+VOLT_ATTR2 = bytes.fromhex("0007" "0000636200ff" "02")
+AARQ = bytes.fromhex("60857405080101")             # (voltage log, power log) of the test meters, to add events to
 
 
 def event_log_objects():
@@ -224,8 +229,9 @@ class Board:
     """Fake NB-IoT board: dials in, answers the HMAC challenge, then is the meter
     (mode 'meter') or drops the link at the first meter byte (mode 'drop')."""
 
-    def __init__(self, device_id, mode="meter", first_delay=0.0, meter=make_meter):
+    def __init__(self, device_id, mode="meter", first_delay=0.0, meter=make_meter, faults=None):
         self.device_id, self.mode, self.first_delay, self.meter = device_id, mode, first_delay, meter
+        self.faults = faults
         self.sock = socket.create_connection(("127.0.0.1", DEV_PORT))
         f = self.sock.makefile("rb")
         nonce = json.loads(f.readline())["nonce"]
@@ -240,7 +246,7 @@ class Board:
                 self.sock.recv(1)
                 self.sock.close()
             else:
-                serve_conn(self.sock, False, self.meter, first_delay=self.first_delay)
+                serve_conn(self.sock, False, self.meter, first_delay=self.first_delay, faults=self.faults)
         except OSError:
             pass
         except Exception:                   # a fake meter that dies silently looks like a dead link
@@ -336,8 +342,9 @@ def main():
         time.sleep(0.8)
         boards = [Board("DEV1"), Board("DEV2"), Board("DEV4", "drop"), Board("DEV5"),
                   Board("DEV6", first_delay=7.0),       # first reply 7 s > --frame-timeout 5
-                  Board("DEV7", meter=make_meter_bl)]   # block load (meter M7 from the profile scalers test on)
-        wait_online(["DEV1", "DEV2", "DEV4", "DEV5", "DEV6", "DEV7"])
+                  Board("DEV7", meter=make_meter_bl),   # block load (meter M7 from the profile scalers test on)
+                  Board("DEV8", meter=make_meter_bl, faults=FAULTS)]    # link faults (M8)
+        wait_online(["DEV1", "DEV2", "DEV4", "DEV5", "DEV6", "DEV7", "DEV8"])
         holder = socket.create_connection(("127.0.0.1", ROUTER_PORT))   # keeps DEV5 busy
         holder.sendall(b'{"type":"OPEN","deviceId":"DEV5"}\n')
         holder.recv(100)
@@ -933,6 +940,56 @@ def main():
         code, out = cli("meter-log", "M7", "--log", VOLT_LOG)
         check("cli meter-log: names from event_codes", code == 0 and "R-phase CT open - occurred" in out
               and "Over voltage - restored" in out and "(4 rows)" in out, out)
+
+        # ---- lost sessions (the meter answers DM, or the reply comes too late): log in again
+        assert cli("add-meter", "M8", "--model", "FAKE-BL", "--device", "DEV8", "--password", "Hello")[0] == 0
+        assert cli("trace", "M8", "--hours", "1")[0] == 0
+        mid8 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M8'")[0][0]
+        j8 = lambda: q(conn, """SELECT job_id, status, attempts, error, result FROM jobs
+                                WHERE meter_id = %s ORDER BY job_id DESC LIMIT 1""", mid8)[0]  # noqa: E731
+        rc8 = lambda job: [r[0] for r in q(conn, """SELECT message FROM meter_events WHERE meter_id = %s
+                                                   AND kind = 'reconnect' AND job_id IS NOT DISTINCT FROM %s
+                                                   ORDER BY ts""", mid8, job)]  # noqa: E731
+        tx8 = lambda job: [bytes(r[0]) for r in q(conn, """SELECT frame FROM meter_traces WHERE meter_id = %s
+                                                          AND job_id = %s AND dir = 'tx' ORDER BY ts, seq""",
+                                                  mid8, job)]  # noqa: E731
+        FAULTS.set(("dm", POWER_ATTR2, 1))
+        cli("enqueue", "M8", "events")
+        service("--once").run_once()
+        ja = j8()
+        sent = tx8(ja[0])
+        check("lost session (DM) mid-job: logged in again, the job is done with both logs",
+              ja[1] == "done" and ja[4]["errors"] == {} and ja[4]["reconnects"] == 1
+              and set(ja[4]["logs"]) == {VOLT_LOG, POWER_LOG}, ja)
+        check("lost session: only the lost read is sent again",
+              sum(POWER_ATTR2 in f for f in sent) == 2 and sum(VOLT_ATTR2 in f for f in sent) == 1,
+              (sum(POWER_ATTR2 in f for f in sent), sum(VOLT_ATTR2 in f for f in sent)))
+        check("lost session: a 'reconnect' info event for the job",
+              len(rc8(ja[0])) == 1 and "logged in again (1 of 2)" in rc8(ja[0])[0], rc8(ja[0]))
+        check("lost session: the trace keeps every frame as tx / rx",
+              {r[0] for r in q(conn, "SELECT DISTINCT dir FROM meter_traces WHERE meter_id = %s", mid8)} <= {"tx", "rx"})
+        FAULTS.set(("stall", VOLT_ATTR2, 1, 6.5))         # later than --frame-timeout 5
+        cli("enqueue", "M8", "events")
+        service("--once").run_once()
+        jb = j8()
+        check("stalled link (late reply): logged in again, the job is done",
+              jb[1] == "done" and jb[4]["errors"] == {} and jb[4]["reconnects"] == 1, jb)
+        FAULTS.set(("dm", AARQ, 1))
+        before = len(rc8(None))
+        cli("enqueue", "M8", "instant")
+        service("--once").run_once()
+        jc = j8()
+        check("lost session at login: one more try, the job is done",
+              jc[1] == "done" and len(rc8(None)) == before + 1 and "login failed" in rc8(None)[-1],
+              (jc, rc8(None)[before:]))
+        FAULTS.set(("dm", POWER_ATTR2, -1))
+        cli("enqueue", "M8", "events")
+        service("--once").run_once()
+        jd = j8()
+        check("session lost every time: --reconnects per attempt, then the normal backoff until failed",
+              jd[1] == "failed" and jd[2] == 5 and "after 2 reconnect(s)" in (jd[3] or "") and len(rc8(jd[0])) == 10,
+              (jd[:4], len(rc8(jd[0]))))
+        FAULTS.set()
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",

@@ -24,7 +24,7 @@ import sys
 import time
 
 from gurux_dlms import GXByteBuffer, GXDLMSClient, GXDLMSException, GXReplyData
-from gurux_dlms.enums import Authentication, InterfaceType, ObjectType
+from gurux_dlms.enums import Authentication, ErrorCode, InterfaceType, ObjectType
 
 # Classes whose attribute 2 is a small value worth reading with --values.
 # Register-like classes also get attribute 3 (scaler/unit) first so attribute 2 comes back scaled.
@@ -36,10 +36,26 @@ VALUE_CLASSES = {
     ObjectType.CLOCK: (2,),
 }
 AUTH = {"none": Authentication.NONE, "low": Authentication.LOW}
+UA, DM = 0x63, 0x0F             # HDLC control field (without the poll / final bit 0x10)
+
+
+def hdlc_control(frame):
+    """Control field of a whole HDLC frame (7E, format, addresses ... 7E), or None."""
+    i = 3
+    for _ in range(2):              # destination, then source address: their last byte has bit 0 set
+        while i < len(frame) and not frame[i] & 1:
+            i += 1
+        i += 1
+    return frame[i] if i < len(frame) else None
 
 
 class LinkError(Exception):
     """TCP link to the broker failed or a frame timed out."""
+
+
+class SessionLost(LinkError):
+    """The meter dropped the HDLC session: it answered DM (disconnected mode), typically
+    after a long stall on the radio link. Logging in again on a new session works."""
 
 
 class DeviceUnavailable(LinkError):
@@ -64,6 +80,7 @@ class DlmsWorker:
         self.got_reply = False          # no frame from the meter yet in this session
         self.wait = args.timeout        # current per-frame wait, for error messages
         self.trace_sink = None          # optional callable(tag, bytes) seeing every frame (HES trace)
+        self.want_ua = False            # waiting for the UA: drop late frames of an earlier session
 
     # ---------------------------------------------------------------- transport
     def connect(self):
@@ -74,6 +91,8 @@ class DlmsWorker:
         except OSError as e:
             raise LinkError(f"cannot connect to {self.args.host}:{self.args.port}: {e}") from e
         self.sock.settimeout(1.0)
+        self.pending.clear()            # a new session: nothing from the last one counts
+        self.got_reply = False          # and its first frame waits for the radio again
         device = getattr(self.args, "device", None)
         if device:
             self.open_device(device)
@@ -140,6 +159,11 @@ class DlmsWorker:
                     echo = None
                     continue
                 echo = None
+                if self.want_ua and self.drop_stale():
+                    self.pending += self.recv(deadline)     # only part of a frame yet
+                    continue
+                if not self.pending:
+                    continue
                 self.trace("RX", self.pending)
                 rd.set(bytes(self.pending))
                 self.pending.clear()
@@ -150,8 +174,25 @@ class DlmsWorker:
                         self.pending += bytes(rd.subArray(rd.position, leftover))
                     break
             self.pending += self.recv(deadline)
+        if reply.error == ErrorCode.DISCONNECT_MODE:
+            raise SessionLost("the meter dropped the session (DM)")
         if reply.error != 0:
             raise GXDLMSException(reply.error)
+
+    def drop_stale(self):
+        """Before the UA: drop whole frames that are neither UA nor DM. They are late
+        replies of a lost session that the broker hands to this one. Returns True when
+        the next frame is still incomplete."""
+        while len(self.pending) >= 3 and self.pending[0] == 0x7E:
+            n = ((self.pending[1] & 0x07) << 8 | self.pending[2]) + 2
+            if len(self.pending) < n:
+                return True
+            ctrl = hdlc_control(self.pending[:n])
+            if ctrl is not None and ctrl & ~0x10 in (UA, DM):
+                return False
+            self.trace("RX", self.pending[:n])      # received, then dropped
+            del self.pending[:n]
+        return False
 
     def recv(self, deadline):
         while True:
@@ -182,7 +223,14 @@ class DlmsWorker:
     # ---------------------------------------------------------------- DLMS steps
     def open_association(self):
         reply = GXReplyData()
-        self.read_dlms_packet(self.client.snrmRequest(), reply)
+        # a new session: after a lost one (DM) Gurux keeps the old frame counters and
+        # would ignore the UA without this
+        self.client.settings.resetFrameSequence()
+        self.want_ua = True
+        try:
+            self.read_dlms_packet(self.client.snrmRequest(), reply)
+        finally:
+            self.want_ua = False
         self.client.parseUAResponse(reply.data)
         reply.clear()
         self.read_data_block(self.client.aarqRequest(), reply)

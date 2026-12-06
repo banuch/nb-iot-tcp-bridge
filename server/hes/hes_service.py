@@ -48,6 +48,11 @@ and clock checks are never pruned.
 Retries: busy -> again in --busy-retry min, attempt not counted; offline / link
 error -> backoff --retry-base * 2^attempt (max 60 min), counted; association
 rejected -> failed at once; after max_attempts -> failed.
+Lost sessions: a stalled NB-IoT link makes the meter drop the session (it answers DM)
+or a frame time out. During login that gets one more try; during the reads the
+worker logs in again on a new broker session and reads the object again (finished
+objects and jobs are not read twice), at most --reconnects times per visit, then
+the backoff above. Each time a 'reconnect' event (info); jobs.result.reconnects.
 
 --once: one scheduler pass, read the online boards, run every claimable job,
 exit (tests, cron). Settings can also come from the environment: HES_DB,
@@ -553,10 +558,11 @@ class Service:
                                trace=False, verbose=False)
         w = ObisReader(args)
         w.trace_sink = rec
+        w.reconnects, w.job_id = 0, None
+        w.reopen = lambda err: self.reopen(conn, m, w, err)
         t0 = time.monotonic()
         try:
-            w.connect()
-            w.open_association()
+            self.login(conn, m, w)
         except DeviceUnavailable as e:
             w.close()
             if e.reason == "busy":
@@ -583,11 +589,13 @@ class Service:
         summary = []
         partial = False
         try:
-            drift = self.clock_check(conn, w, m, objects)
+            drift = self.retrying(w, lambda: self.clock_check(conn, w, m, objects))
             while jobs:
                 job = jobs[0]
                 if rec is not None:
                     rec.job_id = job["job_id"]
+                w.job_id = job["job_id"]
+                n0 = w.reconnects
                 t = time.monotonic()
                 if job["kind"] == "instant":
                     result = self.read_instant_any(conn, w, m, objects)
@@ -598,11 +606,13 @@ class Service:
                 elif job["kind"] == "events":
                     result = self.read_events(w, m, objects, job["params"] or {})
                 elif job["kind"] == "objects":
-                    result = self.read_objects(w)
+                    result = self.retrying(w, lambda: self.read_objects(w))
                 else:
                     result = {"errors": {"job": f"kind {job['kind']} not supported by this service"}}
                 result["drift_s"] = drift
                 result["seconds"] = round(time.monotonic() - t, 1)
+                if w.reconnects > n0:
+                    result["reconnects"] = w.reconnects - n0
                 errors = result.get("errors")
                 partial = partial or bool(errors)
                 with conn.transaction():
@@ -627,6 +637,63 @@ class Service:
             w.close()
         if summary:
             log.info("%s: %s, %.1f s", tag, ", ".join(summary), time.monotonic() - t0)
+
+    def login(self, conn, m, w):
+        """Connect through the broker and open the association. A lost session or a frame
+        timeout (a stalled link, not a refusal) gets one more try on a new session."""
+        for attempt in (0, 1):
+            try:
+                w.connect()
+                w.open_association()
+                return
+            except DeviceUnavailable:
+                raise
+            except LinkError as e:
+                w.close()
+                if attempt:
+                    raise
+                log.info("meter %s: login failed (%s), trying again", m["serial"], e)
+                self.event(conn, m["meter_id"], "reconnect", "info", f"login failed ({e}); tried again")
+
+    def reopen(self, conn, m, w, err):
+        """The session was lost during the reads: log in again on a new broker session (no
+        DISC first: the meter has dropped it already). Raises LinkError once --reconnects
+        are used up or when logging in fails."""
+        while True:
+            if w.reconnects >= self.cfg.reconnects:
+                raise LinkError(f"{err} (after {w.reconnects} reconnect(s))")
+            w.reconnects += 1
+            log.info("meter %s: session lost (%s), logging in again (%d of %d)",
+                     m["serial"], err, w.reconnects, self.cfg.reconnects)
+            self.event(conn, m["meter_id"], "reconnect", "info",
+                       f"session lost ({err}); logged in again ({w.reconnects} of {self.cfg.reconnects})", w.job_id)
+            w.close()
+            try:
+                w.connect()
+                w.open_association()
+                return
+            except DeviceUnavailable:
+                raise
+            except LinkError as e:
+                err = e
+            except GXDLMSException as e:
+                raise LinkError(f"login after a lost session failed: {e}") from e
+
+    @staticmethod
+    def retrying(w, fn):
+        """fn() on the meter's session; when the session is lost (DM, frame timeout, broker
+        link closed) log in again (w.reopen, which gives up after --reconnects) and call
+        fn again. fn must not change anything before its reads are done."""
+        while True:
+            try:
+                return fn()
+            except DeviceUnavailable:
+                raise
+            except LinkError as e:
+                reopen = getattr(w, "reopen", None)
+                if reopen is None:
+                    raise
+                reopen(e)
 
     @staticmethod
     def describe(kind, r):
@@ -686,20 +753,24 @@ class Service:
     def read_instant(self, w, m, objects):
         ts = datetime.now(timezone.utc)
         rows, errors = [], {}
+        def one(o):
+            e = Entry(o["obis"], o["class_id"], o["name"])
+            v = None
+            for idx in READ_PLAN[e.type]:
+                if idx != 2 and e.type in REGISTERS:
+                    if self.known_scaler(m, e.obj):
+                        continue
+                    w.read_attribute(e.obj, idx)
+                    self.remember_scaler(m, e.obj)
+                    continue
+                v = w.read_attribute(e.obj, idx)
+            return e, v
+
         for o in objects:
             if o["read_group"] != "instant":
                 continue
             try:
-                e = Entry(o["obis"], o["class_id"], o["name"])
-                v = None
-                for idx in READ_PLAN[e.type]:
-                    if idx != 2 and e.type in REGISTERS:
-                        if self.known_scaler(m, e.obj):
-                            continue
-                        w.read_attribute(e.obj, idx)
-                        self.remember_scaler(m, e.obj)
-                        continue
-                    v = w.read_attribute(e.obj, idx)
+                e, v = self.retrying(w, lambda: one(o))
                 num, text = split_value(round_scaled(v))
                 rows.append((ts, m["meter_id"], o["obis"], num, text, unit_text(e.obj)))
             except LinkError:
@@ -929,7 +1000,7 @@ class Service:
     def read_instant_any(self, conn, w, m, objects):
         if m.get("instant_profile"):
             try:
-                result = self.read_instant_profile(w, m)
+                result = self.retrying(w, lambda: self.read_instant_profile(w, m))
                 # enabled instant objects of the model that are not profile columns (e.g. the serial)
                 have = {r[2] for r in result["_readings"]}
                 extra = [o for o in objects if o["read_group"] == "instant" and o["obis"] not in have
@@ -970,38 +1041,44 @@ class Service:
                 continue
             try:
                 if params.get("from"):
-                    start = self.parse_param_time(params["from"])
+                    start0 = self.parse_param_time(params["from"])
                 elif o["obis"] in m.get("_last", {}):
-                    start = m["_last"][o["obis"]]
+                    start0 = m["_last"][o["obis"]]
                 else:
-                    start = None          # first read: depends on the profile (below)
+                    start0 = None         # first read: depends on the profile (below)
                 end = self.parse_param_time(params["to"]) if params.get("to") else now
-                for attempt in (0, 1):
-                    e = Entry(o["obis"], o["class_id"], o["name"])
-                    fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)   # capture objects (cached)
-                    cols = e.obj.captureObjects
-                    if not cols or cols[0][0].objectType not in (ObjectType.CLOCK, ObjectType.REGISTER, ObjectType.DATA):
-                        raise ValueError("first capture object is not a clock or a date register")
-                    self.profile_scalers(w, m, e.obj)
-                    if start is None:
-                        # billing: all stored periods (about a year); daily: --daily-backfill-days
-                        days = (400 if cols[0][0].objectType != ObjectType.CLOCK
-                                else self.cfg.daily_backfill_days if o["obis"].startswith(DAILY_PROFILE)
-                                else self.cfg.backfill_days)
-                        start = now - timedelta(days=days)
-                    reply = GXReplyData()
-                    w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
-                                                               self.local_naive(end)), reply)
-                    try:
-                        w.client.updateValue(e.obj, 2, reply.value)
-                        ok = all(len(r) == len(cols) for r in e.obj.buffer)
-                    except Exception:
-                        if fresh:
-                            raise
-                        ok = False              # parsed with stale cached columns: read them again
-                    if ok or fresh:
-                        break
-                    log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
+
+                def fetch(o=o, start=start0, end=end):
+                    for attempt in (0, 1):
+                        e = Entry(o["obis"], o["class_id"], o["name"])
+                        fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)   # capture objects (cached)
+                        cols = e.obj.captureObjects
+                        if not cols or cols[0][0].objectType not in (ObjectType.CLOCK, ObjectType.REGISTER,
+                                                                     ObjectType.DATA):
+                            raise ValueError("first capture object is not a clock or a date register")
+                        self.profile_scalers(w, m, e.obj)
+                        if start is None:
+                            # billing: all stored periods (about a year); daily: --daily-backfill-days
+                            days = (400 if cols[0][0].objectType != ObjectType.CLOCK
+                                    else self.cfg.daily_backfill_days if o["obis"].startswith(DAILY_PROFILE)
+                                    else self.cfg.backfill_days)
+                            start = now - timedelta(days=days)
+                        reply = GXReplyData()
+                        w.read_data_block(w.client.readRowsByRange(e.obj, self.local_naive(start),
+                                                                   self.local_naive(end)), reply)
+                        try:
+                            w.client.updateValue(e.obj, 2, reply.value)
+                            ok = all(len(r) == len(cols) for r in e.obj.buffer)
+                        except Exception:
+                            if fresh:
+                                raise
+                            ok = False              # parsed with stale cached columns: read them again
+                        if ok or fresh:
+                            return e, cols
+                        log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
+                    return e, cols
+
+                e, cols = self.retrying(w, fetch)
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 units = {k: u for k, (obj, _) in zip(keys[1:], cols[1:]) if (u := unit_text(obj))}
@@ -1044,7 +1121,7 @@ class Service:
         for o in objects:
             if o["read_group"] != "events" or (wanted and o["obis"] not in wanted):
                 continue
-            try:
+            def fetch(o=o):
                 for attempt in (0, 1):
                     e = Entry(o["obis"], o["class_id"], o["name"])
                     fresh = self.profile_columns(w, m, e.obj, refresh=attempt == 1)
@@ -1064,6 +1141,16 @@ class Service:
                     if ok or fresh:
                         break
                     log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
+                # the meter's own entry count (attribute 7), next to the rows it sent: the AVON
+                # meter's count does not always match, kept in the job result to compare
+                try:
+                    in_use = w.read_attribute(e.obj, 7)
+                except GXDLMSException:
+                    in_use = None
+                return e, cols, in_use
+
+            try:
+                e, cols, in_use = self.retrying(w, fetch)
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 ci = next((i for i, (obj, _) in enumerate(cols) if obj.logicalName.startswith(EVENT_CODE)), 1)
@@ -1083,12 +1170,6 @@ class Service:
                         vals[k] = num if text is None else text
                     rows.append((ts, o["obis"], int(code), vals, units))
                 logs.append(o["obis"])
-                # the meter's own entry count (attribute 7), next to the rows it sent: the AVON
-                # meter's count does not always match, kept in the job result to compare
-                try:
-                    in_use = w.read_attribute(e.obj, 7)
-                except GXDLMSException:
-                    in_use = None
                 detail[o["obis"]] = {"rows": len(e.obj.buffer), "entries_in_use": in_use}
             except LinkError:
                 raise
@@ -1363,6 +1444,8 @@ def build_parser():
                    help="first daily profile read goes back this far (45; billing: all stored periods)")
     p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
     p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
+    p.add_argument("--reconnects", type=int, default=2,
+                   help="times per visit to log in again after the meter dropped the session (2)")
     p.add_argument("--first-frame-timeout", type=float, default=90,
                    help="seconds to wait for the meter's first frame of a session: the idle NB-IoT radio "
                         "has to be paged first, seen live up to ~31 s (90)")

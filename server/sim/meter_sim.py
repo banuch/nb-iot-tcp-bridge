@@ -163,6 +163,13 @@ def fcs16(buf):
     return ~f & 0xFFFF
 
 
+def hdlc_frame(dst, src, control):
+    """A frame without information field (UA, DM, DISC ...)."""
+    body = bytes([0xA0, 0x07, dst, src, control])
+    f = fcs16(body)
+    return b"~" + body + bytes([f & 0xFF, f >> 8]) + b"~"
+
+
 def hdlc_ua(dst, src, info=b""):
     """UA frame; info = HDLC parameters (none: 128-byte defaults)."""
     if not info:
@@ -233,10 +240,34 @@ def lenient_types(obj):
     return obj
 
 
-def serve_conn(conn, echo, make_meter=FakeMeter, first=b"", first_delay=0.0):
+class Faults:
+    """Link faults for tests, as seen live on a stalling NB-IoT link. A rule fires on a
+    request frame that contains `match` (bytes), `times` times (-1: always):
+      ("dm", match, times)          the meter has dropped the session: DM instead of the reply
+      ("stall", match, times, s)    the reply comes s seconds late, then the session is dropped
+    After either, every request but SNRM gets DM until the next SNRM."""
+
+    def __init__(self, *rules):
+        self.rules = [list(r) for r in rules]
+
+    def set(self, *rules):
+        self.rules = [list(r) for r in rules]
+
+    def hit(self, data):
+        for r in self.rules:
+            if r[1] in data and r[2] != 0:
+                if r[2] > 0:
+                    r[2] -= 1
+                return r
+        return None
+
+
+def serve_conn(conn, echo, make_meter=FakeMeter, first=b"", first_delay=0.0, faults=None):
     """Act as the meter on conn. first_delay: hold the first reply that long, like an idle
-    NB-IoT radio that has to be paged before the request reaches the board."""
+    NB-IoT radio that has to be paged before the request reaches the board. faults: a
+    Faults object (tests)."""
     meter = make_meter()
+    dropped = False
     with conn:
         while True:
             data, first = (first or conn.recv(4096)), b""
@@ -247,6 +278,24 @@ def serve_conn(conn, echo, make_meter=FakeMeter, first=b"", first_delay=0.0):
                 first_delay = 0.0
             if echo:
                 conn.sendall(data)
+            if faults is not None and len(data) > 5:
+                if is_snrm(data):
+                    dropped = False
+                elif dropped:
+                    conn.sendall(hdlc_frame(data[4], data[3], 0x1F))
+                    continue
+                else:
+                    rule = faults.hit(data)
+                    if rule is not None:
+                        late = answer(meter, data) if rule[0] == "stall" else b""
+                        answer(meter, hdlc_frame(data[3], data[4], 0x53))     # the meter's side is closed
+                        dropped = True
+                        if late:
+                            time.sleep(rule[3])
+                            conn.sendall(late)
+                        else:
+                            conn.sendall(hdlc_frame(data[4], data[3], 0x1F))
+                        continue
             reply = answer(meter, data)
             if reply:
                 conn.sendall(reply)
