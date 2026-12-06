@@ -13,7 +13,7 @@ Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs
        operator also queues reads (POST /meters/{serial}/jobs), turns a meter's
                 trace on / off and reads traces; adds and changes meters
                 (POST /meters, PATCH /meters/{serial}), groups and their members,
-                and schedules
+                and schedules; acknowledges alarms (POST /events/ack)
        admin    also changes meter models and their objects, lists, adds and
                 changes boards (/devices), and reads the audit log (GET /audit)
 
@@ -72,7 +72,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 11
+API_SCHEMA_VERSION = 12
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -86,6 +86,8 @@ UI_HEADERS = {
 }
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
 READ_KINDS = ("instant", "profile", "clock", "objects", "events")
+# an HES event (alias e) that still needs an operator: error / warning, not acknowledged
+OPEN_EVENT = "(e.acked_at IS NULL AND e.severity IN ('warning', 'error'))"
 
 SECRET_FIELDS = {"password", "secret"}
 # database constraint -> plain answer ({} = the value from the constraint's detail)
@@ -380,7 +382,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         """Dashboard counts. Meters by link and last-read state (enabled meters), reads
         finished today (since midnight in --tz) and the same stretch of yesterday (*_prev),
         reads in progress and waiting, error / warning events of the last 24 h and the 24 h
-        before, meters whose last clock check is off by more than drift_s."""
+        before, open (not acknowledged) error / warning events of any age and their meters,
+        meters whose last clock check is off by more than drift_s."""
         def build():
             with pool.connection() as conn:
                 as_of = conn.execute("SELECT now()").fetchone()[0]
@@ -420,6 +423,11 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                            count(*) FILTER (WHERE severity = 'warning' AND ts < now() - interval '24 hours')
                              AS warnings_prev
                     FROM meter_events WHERE ts >= now() - interval '48 hours'""")[0]
+                events.update(dicts(conn, f"""
+                    SELECT count(*) FILTER (WHERE e.severity = 'error') AS open_errors,
+                           count(*) FILTER (WHERE e.severity = 'warning') AS open_warnings,
+                           count(DISTINCT e.meter_id) AS open_meters
+                    FROM meter_events e WHERE {OPEN_EVENT}""")[0])
                 clock = dicts(conn, """
                     SELECT count(*) AS checked, count(*) FILTER (WHERE abs(c.drift_s) > %s) AS drifting
                     FROM meters m CROSS JOIN LATERAL (
@@ -513,12 +521,13 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                      end: Optional[datetime] = Query(None, alias="to", description="default: now"),
                      _=Depends(viewer)):
         """HES events from..to (at most 92 days) per severity, per kind (top 20) and the meters
-        with the most errors and warnings (top 10)."""
+        with the most errors and warnings (top 10); open_by_severity: of those, the error /
+        warning events not acknowledged yet."""
         def build():
             s, e = stats_range(start, end, timedelta(days=1), timedelta(days=92))
             with pool.connection() as conn:
-                sev = dicts(conn, """SELECT severity, count(*) AS events FROM meter_events
-                                     WHERE ts >= %s AND ts < %s GROUP BY severity""", (s, e))
+                sev = dicts(conn, f"""SELECT e.severity, count(*) AS events, count(*) FILTER (WHERE {OPEN_EVENT}) AS open
+                                      FROM meter_events e WHERE e.ts >= %s AND e.ts < %s GROUP BY e.severity""", (s, e))
                 kinds = dicts(conn, """
                     SELECT kind, count(*) AS events, count(DISTINCT meter_id) AS meters,
                            count(*) FILTER (WHERE severity = 'error') AS errors,
@@ -536,8 +545,10 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     LIMIT 10""", (s, e))
             by_sev = {x: 0 for x in ("error", "warning", "info")}
             by_sev.update({r["severity"]: r["events"] for r in sev})
+            open_sev = {"error": 0, "warning": 0}
+            open_sev.update({r["severity"]: r["open"] for r in sev if r["severity"] in open_sev})
             return {"from": cell(s.astimezone(zone)), "to": cell(e.astimezone(zone)), "by_severity": by_sev,
-                    "by_kind": kinds, "top_meters": top}
+                    "open_by_severity": open_sev, "by_kind": kinds, "top_meters": top}
         return cached(("events", start, end), build)
 
     @app.get("/stats/schedules")
@@ -977,8 +988,13 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     def events(serial: Optional[str] = None, kind: Optional[str] = None,
                severity: Optional[str] = Query(None, pattern="^(info|warning|error)$"),
                group: Optional[str] = Query(None, description="events of the group's meters (members now)"),
+               status: Optional[str] = Query(None, pattern="^(open|acked)$",
+                                             description="open: errors / warnings not acknowledged yet; "
+                                                         "acked: acknowledged ones; default all events"),
                start: Optional[datetime] = Query(None, alias="from"), end: Optional[datetime] = Query(None, alias="to"),
                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
+        """HES events, newest first. Error and warning events are open until acknowledged
+        (POST /events/ack); open = true marks them. Info events are never open."""
         where, vals = [], []
         if serial:
             where.append("m.serial = %s"); vals.append(serial)
@@ -989,12 +1005,50 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         if group:
             where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
                                     WHERE gm.meter_id = e.meter_id AND g.name = %s)"""); vals.append(group)
+        if status == "open":
+            where.append(OPEN_EVENT)
+        elif status == "acked":
+            where.append("e.acked_at IS NOT NULL")
         time_range("e.ts", start, end, where, vals)
-        return page("""SELECT e.ts, m.serial, e.severity, e.kind, e.message, e.job_id, e.data,
-                              e.ts AS _k0, e.meter_id AS _k1, e.kind AS _k2, coalesce(e.job_id, 0) AS _k3
-                       FROM meter_events e JOIN meters m USING (meter_id)""", where, vals,
-                    [("e.ts", "timestamptz"), ("e.meter_id", "bigint"), ("e.kind", "text"),
-                     ("coalesce(e.job_id, 0)", "bigint")], True, format, limit, cursor, "events")
+        return page(f"""SELECT e.event_id, e.ts, m.serial, e.severity, e.kind, e.message, e.job_id, e.data,
+                               {OPEN_EVENT} AS open, e.acked_at, e.acked_by, e.ack_note,
+                               e.ts AS _k0, e.event_id AS _k1
+                        FROM meter_events e JOIN meters m USING (meter_id)""", where, vals,
+                    [("e.ts", "timestamptz"), ("e.event_id", "bigint")], True, format, limit, cursor, "events")
+
+    class AckRequest(BaseModel):
+        event_ids: Optional[list[int]] = Field(None, description=f"1..{hes_cli.ACK_IDS_MAX} event ids")
+        serial: Optional[str] = Field(None, description="or a filter: events of this meter")
+        kind: Optional[str] = None
+        severity: Optional[str] = Field(None, pattern="^(warning|error)$")
+        group: Optional[str] = Field(None, description="events of the group's meters (members now)")
+        start: Optional[datetime] = Field(None, alias="from", description="events at or after this time")
+        end: Optional[datetime] = Field(None, alias="to", description="events before this time")
+        note: Optional[str] = Field(None, max_length=hes_cli.ACK_NOTE_MAX, description="why, shown with the event")
+
+    @app.post("/events/ack")
+    def ack_events(body: AckRequest, p: Principal = Depends(require("operator", "ack"))):
+        """Acknowledge open error / warning events: by event_ids, or every open event
+        matching the filters (at least one; pass `to` = when the list was loaded, so newer
+        events stay open). Events already acknowledged, info events and unknown ids are
+        left as they are. One audit row; answers how many were acknowledged."""
+        details = body.model_dump(by_alias=True, exclude_none=True, mode="json")
+        if "event_ids" in details and len(details["event_ids"]) > 20:
+            details["event_ids"] = len(details["event_ids"])
+        target = body.serial or body.group
+        filters = {"serial": body.serial, "kind": body.kind, "severity": body.severity, "group": body.group,
+                   "start": local(body.start), "end": local(body.end)}
+        try:
+            with pool.connection() as conn, conn.transaction():
+                rows = hes_cli.ack_events(conn, p.name, body.event_ids, body.note, **filters)
+                hes_cli.audit(conn, p.name, "api", "ack", target, {**details, "acked": len(rows)})
+        except hes_cli.NotFound as e:
+            refuse(p, "ack", target, details, 404, str(e))
+        except hes_cli.UsageError as e:
+            refuse(p, "ack", target, details, 400, str(e))
+        with stats_lock:
+            stats_cache.clear()
+        return {"acked": len(rows), "event_ids": [r[0] for r in rows] if body.event_ids is not None else None}
 
     JOBS_FROM = """FROM jobs j JOIN meters m USING (meter_id) LEFT JOIN schedules s ON s.schedule_id = j.schedule_id"""
 
