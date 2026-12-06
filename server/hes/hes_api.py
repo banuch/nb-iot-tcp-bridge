@@ -72,7 +72,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 12
+API_SCHEMA_VERSION = 13
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -85,7 +85,7 @@ UI_HEADERS = {
     "Cache-Control": "no-cache",
 }
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
-READ_KINDS = ("instant", "profile", "clock", "objects", "events")
+READ_KINDS = ("instant", "profile", "clock", "objects", "events", "nameplate")
 # an HES event (alias e) that still needs an operator: error / warning, not acknowledged
 OPEN_EVENT = "(e.acked_at IS NULL AND e.severity IN ('warning', 'error'))"
 
@@ -680,7 +680,29 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                    WHERE m.serial = %s ORDER BY r.obis, r.ts DESC""", (serial,))
             names = [d.name for d in cur.description]
             out["latest_readings"] = [{n: cell(v) for n, v in zip(names, r)} for r in cur]
+            mid, model = meter_row(conn, serial)
+            out["nameplate"] = nameplate_out(conn, mid, model)
         return out
+
+    def nameplate_out(conn, mid, model):
+        """The meter's latest name plate as {read_at, changed_at, values: [{obis, name, value,
+        unit}]} (labelled codes first), or None before the first nameplate read."""
+        np = hes_cli.nameplate_of(conn, mid)
+        if np is None:
+            return None
+        names = dict(conn.execute("SELECT obis, name FROM model_objects WHERE model = %s", (model,)).fetchall())
+        order = lambda kv: (kv[0] not in hes_cli.NAMEPLATE_LABELS,  # noqa: E731
+                            hes_cli.obis_key(kv[0].split(":")[0]), kv[0])
+        values = [{"obis": k, "name": hes_cli.NAMEPLATE_LABELS.get(k) or names.get(k, ""), "value": v,
+                   "unit": np["units"].get(k)} for k, v in sorted(np["vals"].items(), key=order)]
+        return {"read_at": cell(np["read_at"]), "changed_at": cell(np["changed_at"]), "values": values}
+
+    @app.get("/meters/{serial}/nameplate")
+    def meter_nameplate(serial: str, _=Depends(viewer)):
+        """Who the meter is and how it is set up, from the last nameplate read (null: none yet)."""
+        with pool.connection() as conn:
+            mid, model = meter_row(conn, serial)
+            return {"nameplate": nameplate_out(conn, mid, model)}
 
     @app.get("/meters/{serial}/readings")
     def readings(serial: str, start: Optional[datetime] = Query(None, alias="from"),
@@ -1543,7 +1565,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     @app.post("/meters", status_code=201)
     def add_meter(body: MeterCreate, p: Principal = Depends(require("operator", "add-meter"))):
         change(p, "add-meter", body.serial, masked(body),
-               lambda c: hes_cli.add_meter(c, body.serial, meter_fields(body), body.device_id))
+               lambda c: hes_cli.add_meter(c, body.serial, meter_fields(body), body.device_id,
+                                            "api", p.name))
         return meter(body.serial)
 
     @app.patch("/meters/{serial}")

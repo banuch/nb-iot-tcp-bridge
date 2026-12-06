@@ -57,6 +57,12 @@ check("bad OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0
 check("OBIS part > 255 rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.32.7.0.256"}]))
 check("duplicate OBIS rejected", raises(hes_cli.parse_obis_list, [{"obis": "1.0.1.8.0.255"}] * 2))
 check("unsupported class rejected", raises(hes_cli.parse_obis_list, [{"obis": "0.0.40.0.0.255", "class": 15}]))
+check("read groups: name plate profile and configuration objects -> nameplate, the serial stays instant",
+      hes_cli.read_group_of("0.0.94.91.10.255", 7) == "nameplate" and hes_cli.read_group_of("1.0.0.4.2.255", 1) == "nameplate"
+      and hes_cli.read_group_of("1.0.0.2.0.255", 1) == "nameplate" and hes_cli.read_group_of("0.0.96.1.0.255", 1) == "instant"
+      and hes_cli.read_group_of("0.0.94.91.9.255", 7) == "profile" and hes_cli.read_group_of("0.0.99.98.0.255", 7) == "events")
+check("learn-model enables name plate objects", hes_cli.default_enabled("1.0.0.8.4.255", 1)
+      and hes_cli.default_enabled("0.0.94.91.10.255", 7) and not hes_cli.default_enabled("0.0.96.2.0.255", 1))
 check("durations parse: 30s 15m 4h 1d 1.5h",
       [hes_cli.parse_duration(x).total_seconds() for x in ("30s", "15m", "4h", "1d", "1.5h")]
       == [30, 900, 14400, 86400, 5400])
@@ -99,7 +105,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -126,6 +132,28 @@ else:
     check("second meter on the same board fails", run("add-meter", "9120945", "--model", "AVON-3P",
                                                       "--device", "DEV1")[0] == 1)
     check("meter with unknown model fails", run("add-meter", "9120946", "--model", "NOPE")[0] == 1)
+    code, out, _ = run("nameplate", "9120944")
+    check("nameplate: none read yet", code == 0 and "no name plate read yet" in out, out)
+    with psycopg.connect(DB, autocommit=True) as c:
+        jobs_np = lambda serial: c.execute("""SELECT j.kind, j.source FROM jobs j JOIN meters m USING (meter_id)
+                                              WHERE m.serial = %s AND j.kind = 'nameplate'""", (serial,)).fetchall()  # noqa: E731
+        check("add-meter: no name plate objects in the model, no nameplate job", jobs_np("9120944") == [])
+        c.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group)
+                     VALUES ('AVON-3P', '0.0.94.91.10.255', 7, 'Name plate', 'nameplate')""")
+        check("add-meter: a model with name plate objects queues a first nameplate read",
+              run("add-meter", "NP1", "--model", "AVON-3P")[0] == 0 and jobs_np("NP1") == [("nameplate", "cli")],
+              jobs_np("NP1"))
+        mid = c.execute("SELECT meter_id FROM meters WHERE serial = '9120944'").fetchone()[0]
+        c.execute("""INSERT INTO meter_nameplate (meter_id, vals, units, read_at, changed_at)
+                     VALUES (%s, '{"1.0.0.2.0.255": "V1.2", "0.0.96.99.1.255": 7}', '{}', now(), now())""", (mid,))
+        code, out, _ = run("nameplate", "9120944")
+        check("nameplate: labelled values, then the others, with the read time",
+              code == 0 and out.index("Meter firmware") < out.index("0.0.96.99.1.255") and "V1.2" in out
+              and "last changed" in out, out)
+        c.execute("DELETE FROM meter_nameplate")
+        c.execute("DELETE FROM jobs WHERE kind = 'nameplate'")
+        c.execute("DELETE FROM meters WHERE serial = 'NP1'")
+        c.execute("DELETE FROM model_objects WHERE read_group = 'nameplate'")
     check("set-meter moves meter to DEV2", run("set-meter", "9120944", "--device", "DEV2")[0] == 0)
 
     with tempfile.TemporaryDirectory() as d:
@@ -149,9 +177,10 @@ else:
     check("list models counts objects and meters", code == 0 and "AVON-3P" in out)
 
     code, out, _ = run("list", "schedules")
-    check("init-db seeds the three default schedules",
+    check("init-db seeds the four default schedules",
           code == 0 and "instant-4h" in out and "after last" in out and "profile-daily" in out
-          and "00:30" in out and "3h" in out and "all meters" in out and "events-6h" in out and "(3 rows)" in out)
+          and "00:30" in out and "3h" in out and "all meters" in out and "events-6h" in out
+          and "nameplate-daily" in out and "01:00" in out and "(4 rows)" in out, out)
     check("add-group", run("add-group", "pilot", "--description", "first meters")[0] == 0)
     check("duplicate group rejected", run("add-group", "pilot")[0] == 2)
     code, out, _ = run("group-add", "pilot", "9120944")
@@ -170,7 +199,7 @@ else:
                                                   "--disable")[0] == 0)
     code, out, _ = run("list", "schedules")
     check("list schedules shows target and state",
-          code == 0 and "meter 9120944" in out and "False" in out and "(4 rows)" in out)
+          code == 0 and "meter 9120944" in out and "False" in out and "(5 rows)" in out)
     code, out, _ = run("list", "groups")
     check("list groups", code == 0 and "pilot" in out and "first meters" in out)
     code, out, _ = run("group-remove", "pilot", "9120944")
@@ -306,7 +335,7 @@ else:
         rows = c.execute("SELECT actor, source, action, target, details::text, ok FROM audit_log").fetchall()
     actions = [r[2] for r in rows]
     check("audit: one row per successful change, none for failed ones",
-          actions.count("add-device") == 2 and actions.count("add-meter") == 1 and actions.count("add-token") == 2
+          actions.count("add-device") == 2 and actions.count("add-meter") == 2 and actions.count("add-token") == 2
           and actions.count("revoke-token") == 1 and "list" not in actions and "audit" not in actions)
     check("audit: actor is the OS user, source cli, target named",
           all(r[0] == (hes_cli.os_user() or "unknown") and r[1] == "cli" and r[5] for r in rows)

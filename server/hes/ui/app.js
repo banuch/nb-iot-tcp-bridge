@@ -944,7 +944,8 @@ async function viewDashboard() {
       rateDays.totals.done + rateDays.totals.failed ? rateChart(rateDays.buckets)
         : empty('No reads finished in these days.', '', 'chart'), null, 'span-6');
 
-    const KIND = { instant: 'Instant values', profile: 'Load profile', events: 'Event logs', clock: 'Clock', objects: 'Object list' };
+    const KIND = { instant: 'Instant values', profile: 'Load profile', events: 'Event logs', nameplate: 'Name plate',
+      clock: 'Clock', objects: 'Object list' };
     const perfCard = card('Polling performance by read type', `Reads finished · ${rangeLabel}`, jobs.kinds.length ? table([
       ['Read type', k => KIND[k.kind] || k.kind], ['Successful', k => fmtNum(k.done), 'num'], ['Failed', k => fmtNum(k.failed), 'num'],
       ['Success rate', k => {
@@ -1033,7 +1034,7 @@ function csvBtn(onclick) {
 }
 
 const READ_KIND_OPTIONS = [['instant', 'Instant values'], ['profile', 'Load profile'], ['events', 'Event logs'],
-  ['clock', 'Clock'], ['objects', 'Object list']];
+  ['nameplate', 'Name plate'], ['clock', 'Clock'], ['objects', 'Object list']];
 const readKindLabel = k => (READ_KIND_OPTIONS.find(o => o[0] === k) || [k, k])[1].toLowerCase();
 
 async function viewMeters() {
@@ -1416,10 +1417,26 @@ async function meterOverview(ctx) {
   await load();
   ctx.live(load);
   const more = (label, id) => h('button', { type: 'button', class: 'link small', onclick: () => ctx.show(id) }, label);
-  return h('div', {}, status, await clockPanel(ctx),
+  return h('div', {}, status, nameplatePanel(ctx), await clockPanel(ctx),
     h('div', { class: 'grid-2' },
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent jobs'), more('All jobs', 'jobs')), jobsWrap),
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent events'), more('All events', 'events')), evWrap)));
+}
+
+// name plate: who the meter is and how it is set up (nameplate jobs, once a day)
+function nameplatePanel(ctx) {
+  const np = ctx.m.nameplate;
+  const head = h('div', { class: 'panel-head' }, h('h2', {}, 'Name plate'),
+    np ? h('span', { class: 'small muted' }, `read ${fmtTime(np.read_at)} · last changed ${fmtTime(np.changed_at)}`) : null);
+  if (!np) {
+    return h('section', { class: 'panel' }, head, empty('No name plate read yet',
+      can('operator') ? 'Choose "Name plate" next to Read now.' : 'It is read once a day.', 'inbox'));
+  }
+  // capture and demand periods (1.0.0.8.x) are seconds; the meter sends them without a unit
+  const unit = v => v.unit || (v.obis.startsWith('1.0.0.8.') && typeof v.value === 'number' ? 's' : '');
+  return h('section', { class: 'panel' }, head, h('dl', { class: 'kv' }, np.values.flatMap(v => [
+    h('dt', { title: v.obis }, v.name || v.obis),
+    h('dd', {}, String(v.value), unit(v) ? h('span', { class: 'muted' }, ' ' + unit(v)) : null)])));
 }
 
 // meter clock: offset at the last check, jumps, offset over 7 days. The HES never writes the
@@ -2759,7 +2776,8 @@ async function viewSchedule(name) {
   const ro = !can('operator');
   const f = {
     name: h('input', { value: isNew ? '' : name, disabled: !isNew, required: true }),
-    kind: select([['instant', 'instant'], ['profile', 'profile'], ['events', 'events'], ['clock', 'clock']], s.kind),
+    kind: select([['instant', 'instant'], ['profile', 'profile'], ['events', 'events'], ['nameplate', 'nameplate'],
+      ['clock', 'clock']], s.kind),
     every: h('input', { value: s.every, required: true, placeholder: '15m, 4h, 1d' }),
     at: h('input', { type: 'time', value: s.at || '' }),
     spread: h('input', { value: s.at && s.spread !== '0s' ? s.spread : '', placeholder: 'e.g. 3h' }),

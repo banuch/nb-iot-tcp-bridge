@@ -89,17 +89,18 @@ from gurux_dlms.objects import GXDLMSCaptureObject  # noqa: E402
 from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
 from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
-from hes_cli import SUPPORTED_CLASSES  # noqa: E402
+from hes_cli import NAMEPLATE_LABELS, SERIAL_OBIS, SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
-JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "objects": 4}
+JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "objects": 5}
+FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
 # IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
 # scaler_profile). Block load verified on the AVON meter; the others are the standard's.
 DAILY_PROFILE = "1.0.99.2."                                  # IS 15959 daily load profile
@@ -605,6 +606,8 @@ class Service:
                     result = {}
                 elif job["kind"] == "events":
                     result = self.read_events(w, m, objects, job["params"] or {})
+                elif job["kind"] == "nameplate":
+                    result = self.read_nameplate(w, m, objects)
                 elif job["kind"] == "objects":
                     result = self.retrying(w, lambda: self.read_objects(w))
                 else:
@@ -705,6 +708,9 @@ class Service:
                     + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         if kind == "objects":
             return f"objects {r['objects']} ({r['readable']} readable)"
+        if kind == "nameplate":
+            return (f"nameplate {r['values']} value(s)" + (f" via {r['via']}" if r.get("via") else "")
+                    + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         if kind == "events":
             return (f"events {r['events']} new" + (f", {r['alarms']} alarm(s)" if r.get("alarms") else "")
                     + (f", {len(r['errors'])} failed" if r["errors"] else ""))
@@ -750,27 +756,29 @@ class Service:
                        f"meter clock {drift:+.0f} s off server time (limit {limit:g} s)", data={"drift_s": drift})
         return drift
 
+    def read_value(self, w, m, o):
+        """One object's value (attribute 2; a register's scaler first, from the cache when
+        known). Returns (Entry, value)."""
+        e = Entry(o["obis"], o["class_id"], o.get("name", ""))
+        v = None
+        for idx in READ_PLAN[e.type]:
+            if idx != 2 and e.type in REGISTERS:
+                if self.known_scaler(m, e.obj):
+                    continue
+                w.read_attribute(e.obj, idx)
+                self.remember_scaler(m, e.obj)
+                continue
+            v = w.read_attribute(e.obj, idx)
+        return e, v
+
     def read_instant(self, w, m, objects):
         ts = datetime.now(timezone.utc)
         rows, errors = [], {}
-        def one(o):
-            e = Entry(o["obis"], o["class_id"], o["name"])
-            v = None
-            for idx in READ_PLAN[e.type]:
-                if idx != 2 and e.type in REGISTERS:
-                    if self.known_scaler(m, e.obj):
-                        continue
-                    w.read_attribute(e.obj, idx)
-                    self.remember_scaler(m, e.obj)
-                    continue
-                v = w.read_attribute(e.obj, idx)
-            return e, v
-
         for o in objects:
             if o["read_group"] != "instant":
                 continue
             try:
-                e, v = self.retrying(w, lambda: one(o))
+                e, v = self.retrying(w, lambda: self.read_value(w, m, o))
                 num, text = split_value(round_scaled(v))
                 rows.append((ts, m["meter_id"], o["obis"], num, text, unit_text(e.obj)))
             except LinkError:
@@ -966,6 +974,20 @@ class Service:
         """All columns of the instantaneous profile in one read (attribute 2, whole buffer)."""
         obis = m["instant_profile"]
         ts = datetime.now(timezone.utc)
+        pg, row = self.read_profile_row(w, m, obis)
+        rows = []
+        for (obj, co), v in zip(pg.captureObjects, row):
+            if obj.objectType == ObjectType.CLOCK:
+                continue                            # the clock check has it
+            key = obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+            num, text = split_value(round_scaled(v))
+            rows.append((ts, m["meter_id"], key, num, text, unit_text(obj) if co.attributeIndex == 2 else None))
+        return {"read": len(rows), "errors": {}, "via": obis, "_readings": rows,
+                "_columns": {o.logicalName for o, _ in pg.captureObjects}}
+
+    def read_profile_row(self, w, m, obis):
+        """The newest row of a one-row profile (instantaneous, name plate) and the profile:
+        columns from the cache, read again when the row does not fit them. Returns (pg, row)."""
         for attempt in (0, 1):
             pg = Entry(obis, 7).obj
             fresh = self.profile_columns(w, m, pg, refresh=attempt == 1)
@@ -987,15 +1009,90 @@ class Service:
                 raise ValueError(f"profile {obis}: row of {len(row) if row is not None else 0} values for "
                                  f"{len(pg.captureObjects)} columns")
             log.info("meter %s: %s columns changed, reading them again", m["serial"], obis)
-        rows = []
-        for (obj, co), v in zip(pg.captureObjects, row):
-            if obj.objectType == ObjectType.CLOCK:
-                continue                            # the clock check has it
-            key = obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+        return pg, row
+
+    def read_nameplate(self, w, m, objects):
+        """Who the meter is and how it is set up: the model's name plate profile (one row,
+        one read) and its other 'nameplate' objects one by one; the meter serial too when
+        neither has it (for the serial check)."""
+        vals, units, errors, via = {}, {}, {}, None
+        mine = [o for o in objects if o["read_group"] == "nameplate"]
+        for o in mine:
+            if o["class_id"] != 7:
+                continue
+            try:
+                pg, row = self.retrying(w, lambda: self.read_profile_row(w, m, o["obis"]))
+            except LinkError:
+                raise
+            except GXDLMSException as ex:
+                errors[o["obis"]] = str(ex)
+                continue
+            except Exception as ex:
+                errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
+                continue
+            via = o["obis"]
+            for (obj, co), v in zip(pg.captureObjects, row):
+                if obj.objectType == ObjectType.CLOCK:
+                    continue
+                key = obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
+                num, text = split_value(round_scaled(v))
+                if num is None and text is None:
+                    continue
+                vals[key] = text if num is None else num
+                if co.attributeIndex == 2 and (u := unit_text(obj)):
+                    units[key] = u
+        singles = [o for o in mine if o["class_id"] != 7 and o["obis"] not in vals]
+        extra = SERIAL_OBIS not in vals and not any(o["obis"] == SERIAL_OBIS for o in singles)
+        if extra:
+            singles.append({"obis": SERIAL_OBIS, "class_id": 1, "name": "Meter serial number"})
+        for o in singles:
+            try:
+                e, v = self.retrying(w, lambda: self.read_value(w, m, o))
+            except LinkError:
+                raise
+            except Exception as ex:
+                if not (extra and o["obis"] == SERIAL_OBIS):        # the serial is only a check
+                    errors[o["obis"]] = str(ex) if isinstance(ex, GXDLMSException) else f"{type(ex).__name__}: {ex}"
+                continue
             num, text = split_value(round_scaled(v))
-            rows.append((ts, m["meter_id"], key, num, text, unit_text(obj) if co.attributeIndex == 2 else None))
-        return {"read": len(rows), "errors": {}, "via": obis, "_readings": rows,
-                "_columns": {o.logicalName for o, _ in pg.captureObjects}}
+            if num is None and text is None:
+                continue
+            vals[o["obis"]] = text if num is None else num
+            if u := unit_text(e.obj):
+                units[o["obis"]] = u
+        return {"values": len(vals), "via": via, "errors": errors, "_nameplate": (vals, units)}
+
+    @staticmethod
+    def serial_text(v):
+        return str(v).strip().lstrip("0") if v is not None else None
+
+    def store_nameplate(self, conn, m, job, result):
+        """Merge the values into meter_nameplate (a value not read this time is kept); a
+        changed value is a nameplate_changed event (warning when the firmware changed), a
+        meter serial that differs from the registered one a serial_mismatch warning."""
+        vals, units = result["_nameplate"]
+        if not vals:
+            return
+        mid = m["meter_id"]
+        prev = conn.execute("SELECT vals FROM meter_nameplate WHERE meter_id = %s", (mid,)).fetchone()
+        old = prev["vals"] if prev else {}
+        changed = {k: [old[k], v] for k, v in vals.items() if k in old and old[k] != v}
+        conn.execute("""INSERT INTO meter_nameplate (meter_id, vals, units, read_at, changed_at)
+                        VALUES (%s, %s, %s, now(), now())
+                        ON CONFLICT (meter_id) DO UPDATE SET vals = meter_nameplate.vals || EXCLUDED.vals,
+                          units = meter_nameplate.units || EXCLUDED.units, read_at = now(),
+                          changed_at = CASE WHEN %s THEN now() ELSE meter_nameplate.changed_at END""",
+                     (mid, Jsonb(vals), Jsonb(units), bool(changed)))
+        if changed:
+            text = ", ".join(f"{NAMEPLATE_LABELS.get(k, k)} {a} -> {b}" for k, (a, b) in sorted(changed.items()))
+            self.event(conn, mid, "nameplate_changed", "warning" if FIRMWARE in changed else "info",
+                       f"name plate changed: {text}", job["job_id"], {"changed": changed})
+        serial = vals.get(SERIAL_OBIS)
+        if (serial is not None and self.serial_text(serial) != self.serial_text(m["serial"])
+                and (SERIAL_OBIS not in old or old[SERIAL_OBIS] != serial)):
+            self.event(conn, mid, "serial_mismatch", "warning",
+                       f"the meter reports serial {serial}, registered as {m['serial']}", job["job_id"],
+                       {"meter_serial": serial, "registered": m["serial"]})
 
     def read_instant_any(self, conn, w, m, objects):
         if m.get("instant_profile"):
@@ -1237,6 +1334,8 @@ class Service:
             self.store_objects(conn, m, job, result)
         if "_log" in result:
             self.store_events(conn, m, job, result)
+        if "_nameplate" in result:
+            self.store_nameplate(conn, m, job, result)
         with conn.cursor() as cur:
             if result.get("_readings"):
                 cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)

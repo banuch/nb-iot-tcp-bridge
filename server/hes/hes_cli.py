@@ -18,7 +18,7 @@ Commands:
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
   list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
-  enqueue SERIAL instant|profile|clock|objects|events [--from T --to T] [--profile OBIS]
+  enqueue SERIAL instant|profile|clock|objects|events|nameplate [--from T --to T] [--profile OBIS]
                                              read a meter now (the HES service runs it);
                                              objects: its association object list;
                                              events: its event logs (--profile: one log)
@@ -39,6 +39,7 @@ Commands:
                                              the meter has them
   forget-layout SERIAL                       drop the meter's cached profile columns and
                                              register scalers: the next read gets them again
+  nameplate SERIAL                           name plate and configuration (nameplate jobs)
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
   add-group NAME [--description T]           meter group (schedule target)
@@ -101,13 +102,38 @@ OBIS_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 SUPPORTED_CLASSES = {1: "instant", 3: "instant", 4: "instant", 5: "instant", 7: "profile", 8: "clock"}
 EVENT_LOG_PREFIX = "0.0.99.98."         # IS 15959 event logs (class 7): read by events jobs
+NAMEPLATE_PROFILE = "0.0.94.91.10.255"  # IS 15959 name plate profile (class 7): read by nameplate jobs
+# Who the meter is and how it is set up: read once a day by nameplate jobs (labels for the
+# page, the CLI and the schema 13 seed). The meter serial stays an instant object.
+NAMEPLATE_LABELS = {
+    NAMEPLATE_PROFILE: "Name plate profile",
+    "0.0.96.1.0.255": "Meter serial number",
+    "0.0.96.1.1.255": "Manufacturer",
+    "0.0.96.1.2.255": "Device type",
+    "0.0.96.1.3.255": "Hardware version",
+    "0.0.96.1.4.255": "Year of manufacture",
+    "1.0.0.2.0.255": "Meter firmware",
+    "0.0.94.91.9.255": "Meter type",
+    "0.0.94.91.11.255": "Meter category",
+    "0.0.94.91.12.255": "Current rating",
+    "0.0.42.0.0.255": "Logical device name",
+    "1.0.0.4.2.255": "CT ratio",
+    "1.0.0.4.3.255": "PT ratio",
+    "1.0.0.8.0.255": "Demand integration period",
+    "1.0.0.8.4.255": "Block load capture period",
+    "1.0.0.8.5.255": "Daily load capture period",
+    "0.0.0.1.1.255": "Available billing periods",
+}
 SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
 
 
 def read_group_of(obis, class_id):
-    """Which job kind reads an object: by class, an IS 15959 event log by events jobs."""
+    """Which job kind reads an object: by class, an IS 15959 event log by events jobs, the
+    name plate profile and the configuration objects (NAMEPLATE_LABELS) by nameplate jobs."""
     if class_id == 7 and obis.startswith(EVENT_LOG_PREFIX):
         return "events"
+    if obis in NAMEPLATE_LABELS and obis != SERIAL_OBIS and (class_id == 7) == (obis == NAMEPLATE_PROFILE):
+        return "nameplate"
     return SUPPORTED_CLASSES[class_id]
 
 
@@ -237,8 +263,10 @@ def obis_key(obis):
 
 def default_enabled(obis, class_id):
     """learn-model: read by default? Electricity registers (A = 1), the clock, the meter
-    serial, the block load profile and the event logs; everything else is stored disabled."""
-    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS) or read_group_of(obis, class_id) == "events":
+    serial, the block load profile, the event logs and the name plate objects; everything
+    else is stored disabled."""
+    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS) or read_group_of(obis, class_id) in ("events",
+                                                                                              "nameplate"):
         return True
     return class_id in (3, 4, 5) and obis.startswith("1.")
 
@@ -400,8 +428,9 @@ def meter_sets(fields):
     return cols, vals
 
 
-def add_meter(conn, serial, fields, device_id=None):
-    """fields: {model, client_sap, server_addr, auth, password, location}. Returns meter_id."""
+def add_meter(conn, serial, fields, device_id=None, source="unknown", requested_by=None):
+    """fields: {model, client_sap, server_addr, auth, password, location}. Returns meter_id.
+    When the model has name plate objects, a first nameplate read is queued."""
     check_name(serial, "meter serial")
     if not fields.get("model"):
         raise UsageError("model is required")
@@ -411,8 +440,12 @@ def add_meter(conn, serial, fields, device_id=None):
         cols.append("device_id"); vals.append(device_id)
     names = ", ".join(["serial", *cols])
     marks = ", ".join(["%s"] * (len(cols) + 1))
-    return conn.execute(f"INSERT INTO meters ({names}) VALUES ({marks}) RETURNING meter_id",
-                        (serial, *vals)).fetchone()[0]
+    mid = conn.execute(f"INSERT INTO meters ({names}) VALUES ({marks}) RETURNING meter_id",
+                       (serial, *vals)).fetchone()[0]
+    if conn.execute("""SELECT 1 FROM model_objects WHERE model = %s AND read_group = 'nameplate' AND enabled
+                       LIMIT 1""", (fields["model"],)).fetchone():
+        enqueue_job(conn, mid, "nameplate", {}, source, requested_by)
+    return mid
 
 
 def update_meter(conn, serial, fields, device_id=KEEP, enabled=None):
@@ -439,7 +472,7 @@ def meter_args(a):
 
 
 def cmd_add_meter(conn, a):
-    meter_id = add_meter(conn, a.serial, meter_args(a), a.device)
+    meter_id = add_meter(conn, a.serial, meter_args(a), a.device, "cli", os_user())
     print(f"meter {a.serial} added (meter_id {meter_id})" + (f" on device {a.device}" if a.device else ""))
 
 
@@ -574,7 +607,7 @@ def cmd_group_members(conn, a):
     print(f"group {a.name}: {n} meter(s) {'added' if a.cmd == 'group-add' else 'removed'}, {total} in the group")
 
 
-SCHEDULE_KINDS = ("instant", "profile", "clock", "events")
+SCHEDULE_KINDS = ("instant", "profile", "clock", "events", "nameplate")
 
 
 def schedule_values(conn, ch, cur):
@@ -1113,6 +1146,31 @@ def cmd_readings(conn, a):
         print(f"profile {obis}: {n} rows, last {last}")
 
 
+def nameplate_of(conn, meter_id):
+    """The meter's latest name plate: {vals, units, read_at, changed_at} or None."""
+    row = conn.execute("SELECT vals, units, read_at, changed_at FROM meter_nameplate WHERE meter_id = %s",
+                       (meter_id,)).fetchone()
+    if row is None:
+        return None
+    return {"vals": row[0], "units": row[1], "read_at": row[2], "changed_at": row[3]}
+
+
+def cmd_nameplate(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    np = nameplate_of(conn, mid)
+    if np is None:
+        print(f"no name plate read yet for meter {a.serial} (hes_cli.py enqueue {a.serial} nameplate)")
+        return
+    names = dict(conn.execute("""SELECT o.obis, o.name FROM model_objects o JOIN meters m USING (model)
+                                 WHERE m.meter_id = %s""", (mid,)).fetchall())
+    out = []
+    order = lambda kv: (kv[0] not in NAMEPLATE_LABELS, obis_key(kv[0].split(":")[0]))  # noqa: E731
+    for obis, v in sorted(np["vals"].items(), key=order):
+        out.append((obis, NAMEPLATE_LABELS.get(obis) or names.get(obis, ""), v, np["units"].get(obis, "")))
+    table(out, ["obis", "name", "value", "unit"])
+    print(f"read {np['read_at']:%Y-%m-%d %H:%M:%S %Z}, last changed {np['changed_at']:%Y-%m-%d %H:%M:%S %Z}")
+
+
 def cmd_import_devices(conn, a):
     with open(a.file, encoding="utf-8") as f:
         data = json.load(f)
@@ -1247,7 +1305,8 @@ def build_parser():
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
 
     s = sub.add_parser("enqueue"); s.set_defaults(fn=cmd_enqueue)
-    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects", "events"])
+    s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects", "events",
+                                                               "nameplate"])
     s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
     s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
     s.add_argument("--profile", dest="profiles", action="append", metavar="OBIS",
@@ -1281,6 +1340,9 @@ def build_parser():
     s.add_argument("--manufacturer"); s.add_argument("--description")
 
     s = sub.add_parser("forget-layout"); s.set_defaults(fn=cmd_forget_layout)
+    s.add_argument("serial")
+
+    s = sub.add_parser("nameplate"); s.set_defaults(fn=cmd_nameplate)
     s.add_argument("serial")
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
