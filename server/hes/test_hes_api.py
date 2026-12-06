@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 12", r.status_code == 200 and r.json() == {"ok": True, "schema": 12}, r.text)
+    check("health: no token needed, schema 13", r.status_code == 200 and r.json() == {"ok": True, "schema": 13}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -918,6 +918,22 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("meter billing current: the open period", r.json()["current"]["vals"] == {"1.0.1.8.0.255": 1250}, r.text)
     check("meter billing current: none yet -> null",
           client.get("/meters/B2/billing/current", headers=H(VIEW)).json() == {"current": None})
+    check("meter nameplate: none yet -> null",
+          client.get("/meters/A1/nameplate", headers=H(VIEW)).json() == {"nameplate": None}
+          and client.get("/meters/A1", headers=H(VIEW)).json()["nameplate"] is None)
+    conn.execute("""INSERT INTO meter_nameplate (meter_id, vals, units, read_at, changed_at)
+                    VALUES (%s, %s, '{}', '2026-12-06 10:00+05:30', '2026-12-01 09:00+05:30')""",
+                 (a1, json.dumps({"1.0.0.8.4.255": 1800, "0.0.96.1.1.255": "AVON", "0.0.96.99.9.255": 5,
+                                  "1.0.0.2.0.255": "V1.2"})))
+    np = client.get("/meters/A1/nameplate", headers=H(VIEW)).json()["nameplate"]
+    check("meter nameplate: labelled values first in OBIS order, then the others; read and changed times",
+          [(v["obis"], v["name"], v["value"]) for v in np["values"]]
+          == [("0.0.96.1.1.255", "Manufacturer", "AVON"), ("1.0.0.2.0.255", "Meter firmware", "V1.2"),
+              ("1.0.0.8.4.255", "Block load capture period", 1800), ("0.0.96.99.9.255", "", 5)]
+          and np["read_at"].startswith("2026-12-06T10:00") and np["changed_at"].startswith("2026-12-01T09:00"), np)
+    check("meter detail carries the name plate",
+          client.get("/meters/A1", headers=H(VIEW)).json()["nameplate"] == np)
+    check("meter nameplate: unknown meter -> 404", client.get("/meters/NOPE/nameplate", headers=H(VIEW)).status_code == 404)
     r = client.get("/meters/A1/daily", headers=H(VIEW), params={"from": "2026-12-01"})
     check("meter daily: daily profile in range", [x["ts"][:10] for x in r.json()["items"]] == ["2026-12-02", "2026-12-01"], r.text)
 

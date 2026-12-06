@@ -53,6 +53,7 @@ BLOCK, BLOCK_SCALERS = "1.0.99.1.0.255", "1.0.94.91.4.255"      # IS 15959 block
 DAILY, BILLING = "1.0.99.2.0.255", "1.0.98.1.0.255"              # IS 15959 daily load, billing
 VOLT_LOG, POWER_LOG, EVENT_SCALERS = "0.0.99.98.0.255", "0.0.99.98.2.255", "1.0.94.91.7.255"   # IS 15959 events
 TZ = "Asia/Kolkata"
+NAMEPLATE, FIRMWARE, CT_RATIO = "0.0.94.91.10.255", "1.0.0.2.0.255", "1.0.0.4.2.255"
 SECRETS = {f"DEV{i}": f"secret-dev-{i}" for i in range(1, 9)}
 results = []
 
@@ -184,6 +185,27 @@ def event_log_objects():
     return [cur, vcode, pcode, vlog, plog, sc]
 
 
+NAMEPLATES = []             # name plate profiles of the test meters, to change values in
+
+
+def nameplate_objects():
+    """Name plate profile (serial "M7", manufacturer, firmware, block capture period) and a
+    CT ratio that is not in it. Both block-load boards (M7, M8) report serial M7 there; the
+    simulator's own serial register (read when the profile is off) says 9120944."""
+    serial, maker, fw, period = (GXDLMSData(o) for o in ("0.0.96.1.0.255", "0.0.96.1.1.255", FIRMWARE,
+                                                           "1.0.0.8.4.255"))
+    serial.value, maker.value, fw.value, period.value = "M7", "FAKE METERS", "V1.0", 900
+    ct = GXDLMSData(CT_RATIO)
+    ct.value = 1
+    np = FakeProfile(NAMEPLATE)
+    for o in (serial, maker, fw, period):
+        np.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
+    np.buffer.append(["M7", "FAKE METERS", "V1.0", 900])
+    np.entriesInUse, np.profileEntries = 1, 1
+    NAMEPLATES.append(np)
+    return [maker, fw, period, ct, np]
+
+
 def make_meter_bl():
     return make_meter(block=True)
 
@@ -218,7 +240,8 @@ def make_meter(block=False):
     scal.buffer.append([[-1, 35], [1, 30]])
     scal.entriesInUse, scal.profileEntries = 1, 1
     meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal]
-                      + (block_load_objects() + daily_billing_objects() + event_log_objects() if block else []))
+                      + (block_load_objects() + daily_billing_objects() + event_log_objects() + nameplate_objects()
+                         if block else []))
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
             it.time = GXDateTime(datetime.now(ZoneInfo(TZ)).replace(tzinfo=None) - timedelta(seconds=90))
@@ -304,7 +327,7 @@ def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -989,6 +1012,68 @@ def main():
         check("session lost every time: --reconnects per attempt, then the normal backoff until failed",
               jd[1] == "failed" and jd[2] == 5 and "after 2 reconnect(s)" in (jd[3] or "") and len(rc8(jd[0])) == 10,
               (jd[:4], len(rc8(jd[0]))))
+        FAULTS.set()
+
+        # ---- name plate and configuration
+        conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
+                        ('FAKE-BL', %s, 7, 'Name plate', 'nameplate'), ('FAKE-BL', %s, 1, 'CT ratio', 'nameplate'),
+                        ('FAKE-BL', '0.0.96.1.1.255', 1, 'Manufacturer', 'nameplate')""", (NAMEPLATE, CT_RATIO))
+        npj = lambda serial: q(conn, """SELECT j.job_id, j.status, j.error, j.result FROM jobs j JOIN meters m
+                                        USING (meter_id) WHERE m.serial = %s AND j.kind = 'nameplate'
+                                        ORDER BY j.job_id DESC LIMIT 1""", serial)[0]  # noqa: E731
+        npv = lambda serial: q(conn, """SELECT n.vals, n.units, n.read_at, n.changed_at FROM meter_nameplate n
+                                        JOIN meters m USING (meter_id) WHERE m.serial = %s""", serial)  # noqa: E731
+        npev = lambda serial, kind: q(conn, """SELECT e.severity, e.message, e.data FROM meter_events e
+                                               JOIN meters m USING (meter_id) WHERE m.serial = %s AND e.kind = %s
+                                               ORDER BY e.ts""", serial, kind)  # noqa: E731
+        cli("enqueue", "M7", "nameplate")
+        service("--once").run_once()
+        j, v = npj("M7"), npv("M7")
+        check("nameplate job: the name plate profile in one read, the CT ratio on its own",
+              j[1] == "done" and j[3]["via"] == NAMEPLATE and j[3]["errors"] == {} and j[3]["values"] == 5
+              and v and v[0][0] == {"0.0.96.1.0.255": "M7", "0.0.96.1.1.255": "FAKE METERS", FIRMWARE: "V1.0",
+                                    "1.0.0.8.4.255": 900, CT_RATIO: 1}, (j, v))
+        check("nameplate: first read, no change and no serial event",
+              npev("M7", "nameplate_changed") == [] and npev("M7", "serial_mismatch") == [])
+        first_changed = v[0][3]
+        for np in NAMEPLATES:
+            np.buffer[0][2] = "V1.1"
+        cli("enqueue", "M7", "nameplate")
+        service("--once").run_once()
+        v, ev = npv("M7"), npev("M7", "nameplate_changed")
+        check("nameplate: a new meter firmware is a warning event with old and new value, changed_at moves",
+              v[0][0][FIRMWARE] == "V1.1" and v[0][3] > first_changed and len(ev) == 1 and ev[0][0] == "warning"
+              and "Meter firmware V1.0 -> V1.1" in ev[0][1] and ev[0][2]["changed"] == {FIRMWARE: ["V1.0", "V1.1"]},
+              (v, ev))
+        cli("enqueue", "M7", "nameplate")
+        service("--once").run_once()
+        check("nameplate: the same values again, no new event, changed_at kept",
+              len(npev("M7", "nameplate_changed")) == 1 and npv("M7")[0][3] == v[0][3])
+        code, out = cli("nameplate", "M7")
+        check("cli nameplate: labelled values", code == 0 and "Meter firmware" in out and "V1.1" in out
+              and "CT ratio" in out, out)
+        assert cli("add-meter", "M8NP", "--model", "FAKE-BL")[0] == 0     # no board: the job just waits
+        check("add-meter: a first nameplate read is queued for a model with name plate objects",
+              npj("M8NP")[1] == "queued")
+        FAULTS.set(("dm", bytes.fromhex("0007" "00005e5b0aff" "02"), 1))
+        cli("enqueue", "M8", "nameplate")
+        service("--once").run_once()
+        j, mm = npj("M8"), npev("M8", "serial_mismatch")
+        check("nameplate: a lost session is retried; the meter's serial differs from M8: a warning",
+              j[1] == "done" and j[3].get("reconnects") == 1 and len(mm) == 1 and mm[0][0] == "warning"
+              and mm[0][2] == {"meter_serial": "M7", "registered": "M8"}, (j, mm))
+        cli("enqueue", "M8", "nameplate")
+        service("--once").run_once()
+        check("serial mismatch: raised once, not on every read", len(npev("M8", "serial_mismatch")) == 1)
+        conn.execute("UPDATE model_objects SET enabled = false WHERE model = 'FAKE-BL' AND obis = %s", (NAMEPLATE,))
+        conn.execute("DELETE FROM meter_nameplate WHERE meter_id = (SELECT meter_id FROM meters WHERE serial = 'M7')")
+        cli("enqueue", "M7", "nameplate")
+        service("--once").run_once()
+        j, v = npj("M7"), npv("M7")
+        check("nameplate without the profile: the objects one by one, the serial register for the check",
+              j[1] == "done" and j[3]["via"] is None and v[0][0] == {"0.0.96.1.1.255": "FAKE METERS", CT_RATIO: 1,
+                                                                    "0.0.96.1.0.255": "9120944"}
+              and [e[2]["meter_serial"] for e in npev("M7", "serial_mismatch")] == ["9120944"], (j, v))
         FAULTS.set()
 
         code, out = cli("readings", "M1")

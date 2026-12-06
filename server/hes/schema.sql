@@ -392,15 +392,16 @@ CREATE TABLE IF NOT EXISTS billing_current (
 -- non-roll-over, control) are read whole by 'events' jobs (the AVON meter ignores the
 -- dates of a range read) into meter_log; rows already stored are skipped. meter_events
 -- keeps the HES's own events; a new tamper / supply event raises a meter_alarm there.
+-- v13 adds 'nameplate' (name plate and configuration reads)
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_kind_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
-  CHECK (kind IN ('instant', 'profile', 'clock', 'objects', 'events'));
+  CHECK (kind IN ('instant', 'profile', 'clock', 'objects', 'events', 'nameplate'));
 ALTER TABLE schedules DROP CONSTRAINT IF EXISTS schedules_kind_check;
 ALTER TABLE schedules ADD CONSTRAINT schedules_kind_check
-  CHECK (kind IN ('instant', 'profile', 'clock', 'events'));
+  CHECK (kind IN ('instant', 'profile', 'clock', 'events', 'nameplate'));
 ALTER TABLE model_objects DROP CONSTRAINT IF EXISTS model_objects_read_group_check;
 ALTER TABLE model_objects ADD CONSTRAINT model_objects_read_group_check
-  CHECK (read_group IN ('instant', 'profile', 'clock', 'events'));
+  CHECK (read_group IN ('instant', 'profile', 'clock', 'events', 'nameplate'));
 UPDATE model_objects SET read_group = 'events'
   WHERE class_id = 7 AND obis LIKE '0.0.99.98.%' AND read_group = 'profile';
 
@@ -519,4 +520,55 @@ CREATE INDEX IF NOT EXISTS meter_events_id ON meter_events (event_id);
 CREATE INDEX IF NOT EXISTS meter_events_open ON meter_events (ts DESC)
   WHERE acked_at IS NULL AND severity IN ('warning', 'error');
 
-INSERT INTO schema_meta VALUES ('version', '12') ON CONFLICT (key) DO UPDATE SET value = '12';
+-- ---- v13: name plate and configuration ----------------------------------------------
+-- 'nameplate' jobs read who the meter is and how it is set up: the IS 15959 name plate
+-- profile (0.0.94.91.10.255, one row) and the model's other 'nameplate' objects (CT / PT
+-- ratio, demand and capture periods ...), once a day. meter_nameplate keeps the latest
+-- values per meter (replaced on each read); a change is a 'nameplate_changed' event.
+-- (the 'nameplate' kind and read group are in the v11 checks above: init-db runs every block
+-- again, so each check lists every kind of the current schema)
+
+CREATE TABLE IF NOT EXISTS meter_nameplate (
+  meter_id   bigint PRIMARY KEY REFERENCES meters ON DELETE CASCADE,
+  vals       jsonb NOT NULL DEFAULT '{}',     -- {"<obis>": value}
+  units      jsonb NOT NULL DEFAULT '{}',
+  read_at    timestamptz NOT NULL,
+  changed_at timestamptz NOT NULL             -- when the values last differed from the read before
+);
+
+-- Once: the name plate profile and the configuration objects the meters reported in
+-- their object list become 'nameplate' objects of their model (enabled), and a daily
+-- schedule reads them. Later edits on the configuration page are kept.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'nameplate_seeded') THEN
+    INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
+    SELECT DISTINCT ON (m.model, o.obis) m.model, o.obis, o.class_id, n.name, 'nameplate', true, 200 + n.ord
+    FROM meter_objects o JOIN meters m USING (meter_id)
+    JOIN (VALUES ('0.0.94.91.10.255', 7, 'Name plate profile', 0),
+                 ('0.0.96.1.1.255', 1, 'Manufacturer', 1),
+                 ('0.0.96.1.2.255', 1, 'Device type', 2),
+                 ('0.0.96.1.3.255', 1, 'Hardware version', 3),
+                 ('0.0.96.1.4.255', 1, 'Year of manufacture', 4),
+                 ('1.0.0.2.0.255', 1, 'Meter firmware', 5),
+                 ('0.0.94.91.9.255', 1, 'Meter type', 6),
+                 ('0.0.94.91.11.255', 1, 'Meter category', 7),
+                 ('0.0.94.91.12.255', 1, 'Current rating', 8),
+                 ('0.0.42.0.0.255', 1, 'Logical device name', 9),
+                 ('1.0.0.4.2.255', 1, 'CT ratio', 10),
+                 ('1.0.0.4.3.255', 1, 'PT ratio', 11),
+                 ('1.0.0.8.0.255', 1, 'Demand integration period', 12),
+                 ('1.0.0.8.4.255', 1, 'Block load capture period', 13),
+                 ('1.0.0.8.5.255', 1, 'Daily load capture period', 14),
+                 ('0.0.0.1.1.255', 1, 'Available billing periods', 15))
+         AS n (obis, class_id, name, ord) ON n.obis = o.obis AND (n.class_id = 7) = (o.class_id = 7)
+    ORDER BY m.model, o.obis
+    ON CONFLICT (model, obis) DO UPDATE SET read_group = 'nameplate', enabled = true;
+    INSERT INTO schedules (name, kind, every, at, spread) VALUES
+      ('nameplate-daily', 'nameplate', interval '1 day', time '01:00', interval '3 hours')
+    ON CONFLICT (name) DO NOTHING;
+    INSERT INTO schema_meta VALUES ('nameplate_seeded', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '13') ON CONFLICT (key) DO UPDATE SET value = '13';
