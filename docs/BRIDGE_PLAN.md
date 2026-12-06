@@ -56,6 +56,26 @@ the modem sleeps (PSM/eDRX). So:
    short TCP-level ping line before the raw phase). On drop → reconnect with
    backoff.
 
+### Server mode (optional, LINK_MODE=1)
+
+The same firmware can instead **listen** for the head end. A build flag picks the mode (`firmware\build.bat nb_iot_bridge COM22 all server`, or `-DLINK_MODE=1`). A setting in NVS `amr_cfg` wins over the build flag. To change it, use the USB serial commands below; the board saves the setting and restarts.
+
+| Command | Effect |
+|---|---|
+| `show` | print mode, port, allow list |
+| `mode client` / `mode server` | NVS `link_mode` |
+| `port 4059` | NVS `listen_port` (default 4059) |
+| `allow <ip>[,<ip>]` / `allow *` | NVS `allow_ip` (default: banuch's IPv6) |
+| `restart` | restart the board |
+
+- **Listener.** After attach, the board runs `AT+QIOPEN=1,1,"TCP LISTENER","::",0,<port>,0,1`. If that bind address fails, it tries `::1`, then `127.0.0.1`.
+- **Accepting a call.** The board waits for `+QIURC: "incoming",<id>,1,<ip>,<port>`. A caller that is not in the allow list is closed. There is one session at a time, so a second caller is closed too.
+- **The session.** There is no handshake: the bytes go straight to the meter. The session ends when the caller hangs up, or after 5 minutes of silence. The listener stays open.
+- **Health check.** Every 2 minutes the board checks the listener with `AT+QISTATE=1,1`; it should report state 3. If the listener is gone, or `pdpdeact` arrives, the board re-attaches and opens it again. The recovery steps are the same as in client mode.
+- **The address to dial.** This is the board's IPv6 address. The `[MDM] address` log line prints it at every attach, and it may change after a re-attach or a restart.
+- **What is not sent.** Server mode sends no HELLO and no boot report. The HES still uses the broker, so it shows the board as offline.
+- **Not yet proven.** Jio's IoT APN may firewall inbound IPv6. Test this on the board before relying on server mode.
+
 ## 3. Device bridge loop
 
 ```

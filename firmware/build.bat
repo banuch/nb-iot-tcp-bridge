@@ -10,6 +10,9 @@ rem    firmware\build.bat tests\dlms_meter_test COM22
 rem    firmware\build.bat tests\nb_iot_test COM22 compile    only compile
 rem    firmware\build.bat nb_iot_bridge COM22 upload         compile + upload
 rem    firmware\build.bat nb_iot_bridge COM22 monitor        only the serial monitor
+rem    firmware\build.bat nb_iot_bridge COM22 all server     server-mode build (-DLINK_MODE=1)
+rem    firmware\build.bat nb_iot_bridge COM22 all client     client-mode build (the default)
+rem  An NVS link_mode saved with the serial "mode" command wins over the build flag.
 rem
 rem  Close the Arduino IDE Serial Monitor first, or the upload fails (port busy).
 rem ===========================================================================
@@ -24,6 +27,11 @@ set "PORT=%~2"
 if "%PORT%"=="" set "PORT=COM22"
 set "MODE=%~3"
 if "%MODE%"=="" set "MODE=all"
+set "LINK=%~4"
+set "FLAGS="
+if /i "%LINK%"=="server" set "FLAGS=-DLINK_MODE=1"
+if /i "%LINK%"=="client" set "FLAGS=-DLINK_MODE=0"
+if not "%LINK%"=="" if "%FLAGS%"=="" (echo [ERROR] Link mode must be client or server.& exit /b 1)
 set "SKETCH_DIR=%~dp0%SKETCH%"
 
 where arduino-cli >nul 2>&1 || (echo [ERROR] arduino-cli not found in PATH.& exit /b 1)
@@ -31,8 +39,8 @@ if not exist "%SKETCH_DIR%" (echo [ERROR] No sketch folder %SKETCH_DIR%& exit /b
 
 if /i "%MODE%"=="monitor" goto :monitor
 
-echo [1/3] Compiling %SKETCH%
-arduino-cli compile --fqbn "%FQBN%" "%SKETCH_DIR%" || (echo [ERROR] Compile failed.& exit /b 1)
+echo [1/3] Compiling %SKETCH% %LINK%
+arduino-cli compile --fqbn "%FQBN%" --build-property "compiler.cpp.extra_flags=%FLAGS%" "%SKETCH_DIR%" || (echo [ERROR] Compile failed.& exit /b 1)
 if /i "%MODE%"=="compile" exit /b 0
 
 echo [2/3] Uploading to %PORT%
