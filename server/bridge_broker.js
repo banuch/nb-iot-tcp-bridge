@@ -6,6 +6,10 @@
 //    broker -> {"type":"CHALLENGE","nonce":"<32 hex>"}\n
 //    device -> {"type":"BRIDGE_HELLO","deviceId":"..","signature":"<hex>"}\n
 //              signature = HMAC-SHA256(secret, deviceId + "|" + nonce)
+//              ..."boot":{..} (optional, firmware with a watchdog): why the
+//              board last started and its counters {reason, uptime_s, login,
+//              open_fails, reattaches, modem_restarts}; logged, in /devices
+//              and in device_online (login 1 = first login after a restart)
 //    broker -> {"status":"ok"}\n            (or {"status":"error",...} + close)
 //  then raw bytes both ways.
 //
@@ -111,6 +115,15 @@ function emit(type, fields) {
   for (const res of listeners) res.write(line);
 }
 
+// The board's boot report, cleaned: a short reason word and small counters only.
+const BOOT_COUNTS = ['uptime_s', 'login', 'open_fails', 'reattaches', 'modem_restarts'];
+function cleanBoot(b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+  const out = { reason: typeof b.reason === 'string' && /^[a-z_]{1,24}$/.test(b.reason) ? b.reason : 'unknown' };
+  for (const k of BOOT_COUNTS) if (Number.isInteger(b[k]) && b[k] >= 0 && b[k] < 1e9) out[k] = b[k];
+  return out;
+}
+
 function safeEqualHex(a, b) {
   const x = Buffer.from(a || '', 'hex'), y = Buffer.from(b || '', 'hex');
   return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
@@ -170,9 +183,13 @@ net.createServer((sock) => {
     link.dev = sock;
     link.peer = peer;
     link.since = link.lastSeen = new Date().toISOString();
+    link.boot = cleanBoot(msg.boot);
     sock.write(JSON.stringify({ status: 'ok' }) + '\n');
-    log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : ''));
-    emit('device_online', { deviceId: id, peer });
+    const b = link.boot;
+    log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : '')
+      + (b ? ` (boot: ${b.reason}, up ${b.uptime_s ?? '?'} s, login ${b.login ?? '?'}, open fails ${b.open_fails ?? '?'},`
+        + ` re-attaches ${b.reattaches ?? '?'}, modem restarts ${b.modem_restarts ?? '?'})` : ''));
+    emit('device_online', b ? { deviceId: id, peer, boot: b } : { deviceId: id, peer });
     sock.removeListener('data', onHandshake);
     armIdle();
     sock.on('data', (d) => {
@@ -355,6 +372,7 @@ function deviceStatus(id) {
   return {
     deviceId: id, online: !!l.dev, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
     session: l.session ? { via: l.session.via, since: l.session.since } : null,
+    boot: l.boot || null,
   };
 }
 

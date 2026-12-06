@@ -32,7 +32,7 @@ const results = [];
 const check = (name, ok) => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function fakeDevice(id, secret, meterReply) {
+function fakeDevice(id, secret, meterReply, boot) {
   return new Promise((resolve) => {
     const s = net.connect(DEV_PORT, '127.0.0.1');
     let buf = '', state = 'challenge';
@@ -47,7 +47,7 @@ function fakeDevice(id, secret, meterReply) {
       const m = JSON.parse(line);
       if (state === 'challenge') {
         const sig = crypto.createHmac('sha256', secret).update(`${id}|${m.nonce}`).digest('hex');
-        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: id, signature: sig }) + '\n');
+        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: id, signature: sig, ...(boot ? { boot } : {}) }) + '\n');
         state = 'hello';
       } else if (state === 'hello') {
         state = 'raw';
@@ -216,7 +216,13 @@ function eventStream() {
   await sleep(1200);
   check('reload: removed device is disconnected', dev2.sock.destroyed || await waitClose(dev2.sock, 1000));
   check('reload: removed device -> router "unknown"', (await routerOpen('DEV2')).reason === 'unknown');
-  const dev3 = await fakeDevice('DEV3', 'third-secret', UA);
+  const dev3 = await fakeDevice('DEV3', 'third-secret', UA,
+    { reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2, open_fails: -1, extra: 'x' });
+  const st3 = await new Promise((resolve) => http.get(`http://127.0.0.1:${STATUS_PORT}/devices`, (res) => {
+    let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve(JSON.parse(b)));
+  }));
+  check('/devices: the boot report of an online board',
+    st3.find((d) => d.deviceId === 'DEV3').boot.reason === 'task_watchdog');
   check('reload: added device can log in', dev3.status === 'ok');
   check('reload: legacy port moved (old closed, new open)', !(await portOpen(CLI_PORT)) && await portOpen(NEW_CLI_PORT));
 
@@ -240,6 +246,11 @@ function eventStream() {
   check('/events: config_reload lists added / removed / changed',
     !!rl && rl.added.includes('DEV3') && rl.removed.includes('DEV2') && rl.changed.includes('DEV1'));
   check('/events: config_error on bad file', ev.events.some((e) => e.type === 'config_error'));
+  const bo = ev.events.find((e) => e.type === 'device_online' && e.deviceId === 'DEV3');
+  check('/events: device_online carries the cleaned boot report (bad and unknown fields dropped)',
+    !!bo && JSON.stringify(bo.boot) === JSON.stringify({ reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2 }));
+  check('/events: no boot report from older firmware',
+    ev.events.some((e) => e.type === 'device_online' && e.deviceId === 'DEV1' && !('boot' in e)));
   check('/events: removed device reported offline with reason',
     ev.events.some((e) => e.type === 'device_offline' && e.deviceId === 'DEV2' && e.reason === 'removed'));
   ev.close();

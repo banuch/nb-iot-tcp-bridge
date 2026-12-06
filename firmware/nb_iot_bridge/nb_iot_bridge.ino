@@ -14,10 +14,22 @@
 //  +QIURC: "pdpdeact" (network dropped the data context) re-attaches at
 //  the next attempt. The BC65 has no AT+QIACT / AT+QIDEACT.
 //
+//  Watchdog: the task watchdog restarts the ESP32 when loop() makes no
+//  progress for WDT_TIMEOUT_MS (every modem wait feeds it, so slow but
+//  working steps never trip it). The USB log never blocks (TX timeout 0:
+//  lines are dropped when nobody reads). While the link is up and quiet the
+//  socket state is asked every LINK_CHECK_MS (AT+QISTATE); a socket the
+//  modem no longer has is reopened at once. The reset reason and counters
+//  go to the broker in the HELLO ("boot"), so the server sees restarts.
+//
 //  Device dials OUT to the bridge broker (server/bridge_broker.js):
 //    broker -> {"type":"CHALLENGE","nonce":"<hex>"}\n
-//    device -> {"type":"BRIDGE_HELLO","deviceId":"..","signature":"<hmac>"}\n
+//    device -> {"type":"BRIDGE_HELLO","deviceId":"..","signature":"<hmac>",
+//               "boot":{"reason":"task_watchdog","uptime_s":40,"login":1,
+//                       "open_fails":0,"reattaches":0,"modem_restarts":0}}\n
 //              signature = HMAC-SHA256(secret, deviceId + "|" + nonce), hex
+//              boot: why the ESP32 last started, seconds since, logins since
+//              (1 = first after the restart) and recovery counts since boot
 //    broker -> {"status":"ok"}\n
 //  After that the socket is raw bytes: TCP -> meter, meter -> TCP
 //  (meter bytes sent after BRIDGE_SILENCE_MS of UART silence).
@@ -34,6 +46,8 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <mbedtls/md.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 // ---------------- Bridge broker --------------------------------------
 #define BRIDGE_HOST "2401:c080:2400:1480:5400:6ff:fe3d:7402"   // banuch (Vultr), IPv4 65.20.77.137
@@ -80,6 +94,8 @@ String SHARED_SECRET = BRIDGE_SHARED_SECRET;
 #define REATTACH_AFTER      3             // failed opens in a row -> re-attach
 #define RESTART_AFTER       5             // failed opens in a row -> full modem restart
 #define REG_WAIT_MS         180000UL      // network registration (NB-IoT search can take > 2 min)
+#define WDT_TIMEOUT_MS      120000UL      // no progress this long -> ESP32 restart
+#define LINK_CHECK_MS       120000UL      // quiet link: ask the modem for the socket state
 
 #define LOG Serial
 HardwareSerial &MODEM = Serial1;
@@ -91,7 +107,32 @@ bool     peerClosed  = false;   // +QIURC "closed" seen
 bool     pdpLost     = false;   // +QIURC "pdpdeact" seen: re-attach before the next open
 uint8_t  openFails   = 0;       // failed connects in a row
 uint32_t lastTraffic = 0;
+uint32_t lastCheck   = 0;       // last AT+QISTATE while the link is up
 uint32_t txBytes = 0, rxBytes = 0;
+// since boot, sent in the HELLO
+uint32_t logins = 0, openFailsTotal = 0, reattaches = 0, modemRestarts = 0;
+const char *bootReason = "unknown";
+
+inline void feed() { esp_task_wdt_reset(); }
+
+const char *resetReasonText(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:    return "power_on";        // also the EN / reset button
+    case ESP_RST_EXT:        return "reset_pin";
+    case ESP_RST_SW:         return "software";
+    case ESP_RST_PANIC:      return "panic";
+    case ESP_RST_INT_WDT:    return "int_watchdog";
+    case ESP_RST_TASK_WDT:   return "task_watchdog";
+    case ESP_RST_WDT:        return "watchdog";
+    case ESP_RST_DEEPSLEEP:  return "deep_sleep";
+    case ESP_RST_BROWNOUT:   return "brownout";
+    case ESP_RST_USB:        return "usb";
+    case ESP_RST_JTAG:       return "jtag";
+    case ESP_RST_PWR_GLITCH: return "power_glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default:                 return "unknown";
+  }
+}
 
 // ---------------- Small helpers --------------------------------------
 String hmacHex(const String &key, const String &data) {
@@ -142,6 +183,7 @@ bool readLine(String &out, uint32_t timeoutMs) {
       }
       acc += c;
     }
+    feed();
     delay(1);
   }
   return false;
@@ -219,6 +261,7 @@ bool attach() {
       int st = comma > 0 ? l.substring(comma + 1).toInt() : 0;
       if (st == 1 || st == 5) { reg = true; break; }
     }
+    feed();
     delay(2000);
   }
   if (!reg) { LOG.println("[MDM] not registered"); return false; }
@@ -235,6 +278,7 @@ bool attach() {
 // a modem restart.
 bool reattach() {
   LOG.println("[MDM] re-attach (CFUN 0/1)");
+  reattaches++;
   at("AT+QICLOSE=0", 5000);
   at("AT+CFUN=0", 15000);
   delay(2000);
@@ -281,6 +325,7 @@ int tcpRead(uint8_t *out, int maxLen) {
   uint32_t t = millis();
   while (n < len && millis() - t < 3000) {
     if (MODEM.available()) { out[n++] = MODEM.read(); t = millis(); }
+    else feed();
   }
   waitLine(2000, "OK", "ERROR");
   return n == len ? n : -1;
@@ -297,6 +342,7 @@ bool tcpSend(const uint8_t *d, size_t n) {
     bool prompt = false;
     String acc;
     while (millis() - t < 5000 && !prompt) {
+      feed();
       while (MODEM.available()) {
         char c = MODEM.read();
         if (c == '>') { prompt = true; break; }
@@ -333,8 +379,14 @@ bool authenticate() {
   if (p < 0) { LOG.println("[AUTH] no challenge: " + ch); return false; }
   String nonce = ch.substring(p + 9, ch.indexOf('"', p + 9));
 
+  char boot[200];
+  snprintf(boot, sizeof(boot), "{\"reason\":\"%s\",\"uptime_s\":%lu,\"login\":%lu,\"open_fails\":%lu,"
+           "\"reattaches\":%lu,\"modem_restarts\":%lu}", bootReason, (unsigned long)(millis() / 1000),
+           (unsigned long)(logins + 1), (unsigned long)openFailsTotal, (unsigned long)reattaches,
+           (unsigned long)modemRestarts);
   String hello = "{\"type\":\"BRIDGE_HELLO\",\"deviceId\":\"" + DEVICE_ID +
-                 "\",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + nonce) + "\"}\n";
+                 "\",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + nonce) +
+                 "\",\"boot\":" + boot + "}\n";
   if (!tcpSend((const uint8_t *)hello.c_str(), hello.length())) return false;
 
   n = 0;
@@ -360,7 +412,8 @@ bool linkConnect() {
   if (!tcpOpen()) return false;
   if (!authenticate()) { tcpClose(); return false; }
   linkUp = true;
-  lastTraffic = millis();
+  logins++;
+  lastTraffic = lastCheck = millis();
   digitalWrite(METER_DTR_PIN, DTR_ACTIVE);       // meter port awake while linked
   LOG.println("[BRIDGE] up - transparent mode");
   return true;
@@ -399,9 +452,16 @@ uint32_t retryAt = 0, retryGap = RETRY_MIN_MS;
 bool modemReady = false;
 
 void setup() {
+  LOG.setTxBufferSize(4096);
   LOG.begin(115200);
+  LOG.setTxTimeoutMs(0);                       // a host that stops reading must never stall the bridge
   uint32_t t = millis();
   while (!LOG && millis() - t < 3000) delay(10);
+  bootReason = resetReasonText(esp_reset_reason());
+
+  esp_task_wdt_config_t wdt = { .timeout_ms = WDT_TIMEOUT_MS, .idle_core_mask = 1 << 0, .trigger_panic = true };
+  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
+  esp_task_wdt_add(NULL);                      // this (loop) task
 
   pinMode(MODEM_PWRKEY, OUTPUT); digitalWrite(MODEM_PWRKEY, LOW);
   pinMode(HARD_RESET, OUTPUT);
@@ -417,6 +477,7 @@ void setup() {
   Meter.begin(METER_BAUD, SERIAL_8N1, METER_RX_PIN, METER_TX_PIN);
 
   LOG.println("\n##### NB-IoT DLMS transparent bridge #####");
+  LOG.printf("[BOOT] reset reason: %s, watchdog %lu s\n", bootReason, WDT_TIMEOUT_MS / 1000);
   loadCredentials();
   LOG.printf("Device %s -> [%s]:%d\n", DEVICE_ID.c_str(), BRIDGE_HOST, BRIDGE_PORT);
 }
@@ -424,8 +485,10 @@ void setup() {
 // After a failed connect: the next step of the recovery ladder.
 void recover() {
   openFails++;
+  openFailsTotal++;
   if (openFails >= RESTART_AFTER) {
     LOG.printf("[BRIDGE] open failed %ux - modem restart\n", openFails);
+    modemRestarts++;
     modemReady = false;                        // next attempt: full bring-up
     hardReset = true;                          // with a HARD_RESET pulse
     openFails = 0;
@@ -438,7 +501,28 @@ void recover() {
   }
 }
 
+// Quiet link: does the modem still have the socket? (+QISTATE ... socket_state 2 = connected;
+// no +QISTATE line = no socket.) An ERROR answer proves nothing and is ignored.
+void linkCheck() {
+  lastCheck = millis();
+  String l;
+  MODEM.print("AT+QISTATE=1,0\r\n");
+  int r = waitLine(3000, "+QISTATE:", "OK", "ERROR", &l);
+  if (r == 2 || r < 0) return;
+  int state = -1;
+  if (r == 0) {
+    waitLine(2000, "OK", "ERROR");
+    int c = -1;
+    for (int i = 0; i < 5 && (c = l.indexOf(',', c + 1)) >= 0; i++) {}
+    if (c >= 0) state = l.substring(c + 1).toInt();
+  }
+  if (state == 2) return;
+  LOG.printf("[TCP] link check: socket %s - reopening\n", r == 1 ? "gone" : "not connected");
+  peerClosed = true;
+}
+
 void loop() {
+  feed();
   if (!linkUp) {
     if (millis() < retryAt) return;
     if (!modemReady) modemReady = modemUp();
@@ -470,5 +554,10 @@ void loop() {
   if (millis() - lastTraffic > IDLE_RECONNECT_MS && mlen == 0) {
     LOG.println("[BRIDGE] idle - refreshing link");
     tcpClose();
+    return;
   }
+  if (mlen == 0 && millis() - lastTraffic > LINK_CHECK_MS && millis() - lastCheck > LINK_CHECK_MS) linkCheck();
+#ifdef WDT_TEST_HANG     // test build only: hang 3 min after the first login, the watchdog must restart
+  if (logins == 1 && millis() - lastTraffic > 180000UL) { LOG.println("[TEST] hanging"); while (true) delay(1000); }
+#endif
 }

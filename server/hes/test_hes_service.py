@@ -1155,6 +1155,45 @@ def main():
               j[1] == "done" and j[3].get("reconnects") == 1 and j[3]["objects"] == 2, j)
         FAULTS.set()
 
+        # ---- boards: restart report and long outage
+        svc = service()
+        bev = lambda serial, kind: q(conn, """SELECT e.severity, e.message, e.data FROM meter_events e
+                                              JOIN meters m USING (meter_id) WHERE m.serial = %s AND e.kind = %s
+                                              ORDER BY e.ts""", serial, kind)  # noqa: E731
+        with svc.connect_db() as sc:
+            svc.board_boot(sc, "DEV1", {"reason": "task_watchdog", "uptime_s": 40, "login": 1, "open_fails": 3})
+            svc.board_boot(sc, "DEV1", {"reason": "task_watchdog", "uptime_s": 400, "login": 2})
+            svc.board_boot(sc, "DEV1", {"reason": "power_on", "uptime_s": 30, "login": 1})
+            svc.board_boot(sc, "DEV1", None)
+        ev = bev("M1", "bridge_restart")
+        check("board restart: a warning on the first login after a watchdog restart only (not later logins, "
+              "not power-on, not old firmware)",
+              len(ev) == 1 and ev[0][0] == "warning" and "watchdog" in ev[0][1]
+              and ev[0][2] == {"device_id": "DEV1", "reason": "task_watchdog", "uptime_s": 40, "login": 1,
+                               "open_fails": 3}, ev)
+        conn.execute("""UPDATE meters SET online = false, last_seen_at = now() - interval '40 minutes'
+                        WHERE serial = 'M1'""")
+        conn.execute("""UPDATE meters SET online = false, last_seen_at = now() - interval '10 minutes'
+                        WHERE serial = 'M2'""")
+        with svc.connect_db() as sc:
+            svc.check_offline(sc)
+            svc.check_offline(sc)
+        off1, off2 = bev("M1", "board_offline"), bev("M2", "board_offline")
+        check("board offline: a warning after --offline-warn (30) minutes, once per outage; none for a short drop",
+              len(off1) == 1 and off1[0][0] == "warning" and "offline for 40 min" in off1[0][1]
+              and off1[0][2]["device_id"] == "DEV1" and off2 == [], (off1, off2))
+        conn.execute("UPDATE meters SET last_seen_at = now() - interval '2 hours' WHERE serial = 'M2'")
+        quiet = service("--offline-warn", "0")
+        with quiet.connect_db() as sc:
+            quiet.check_offline(sc)
+        check("board offline: --offline-warn 0 turns it off", bev("M2", "board_offline") == [])
+        with svc.connect_db() as sc:
+            sc.execute("UPDATE meters SET online = true WHERE serial IN ('M1', 'M2')")
+            svc.set_online(sc, "DEV1", False)
+        check("board going offline: last seen now (the outage counts from there)",
+              q(conn, "SELECT now() - last_seen_at < interval '1 minute' FROM meters WHERE serial = 'M1'")[0][0])
+        conn.execute("UPDATE meters SET online = true WHERE serial IN ('M1', 'M2')")
+
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
               code == 0 and "5.0" in out and "kWh" in out and "clock checked" in out

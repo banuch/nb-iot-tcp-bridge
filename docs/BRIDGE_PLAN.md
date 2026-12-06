@@ -106,6 +106,42 @@ board's SYN and answered, but the SYN-ACK never reached the modem (half-open on
 the server). Later, the SYN did not reach the server at all (`+QIOPEN: 0,566`).
 These are operator-side faults that the firmware can only ride out.
 
+### Watchdog and restart reports
+
+Seen on 2026-12-06: the board logged in at 11:37:40 UTC and then went silent. It
+did not run its 5-minute idle refresh, and it did not notice when the broker
+closed the idle link at 11:44:40. It came back only after a manual reset (12:00:53).
+The log capture stopped at the same moment, so the cause is not known. Since then:
+
+- **Task watchdog.** When `loop()` makes no progress for 120 s (`WDT_TIMEOUT_MS`),
+  the ESP32 restarts, and the modem comes up again with the `HARD_RESET` pulse.
+  Every modem wait (each AT read, the registration loop, sends and reads) feeds
+  the watchdog, so slow but working steps never trip it.
+- **The USB log never blocks.** It uses a TX timeout of 0 and a 4 KB buffer, so
+  a host that holds the port open but stops reading only loses log lines.
+- **Link check.** While the link is up and quiet, the board asks for the socket
+  state every 2 minutes (`AT+QISTATE=1,0`). If the modem no longer has the
+  socket, or it is not connected, the board reopens it at once. An `ERROR`
+  answer is ignored.
+- **Restart report.** The HELLO carries
+  `"boot":{"reason","uptime_s","login","open_fails","reattaches","modem_restarts"}`:
+  - the ESP32 reset reason, for example `power_on` (also the reset button),
+    `task_watchdog`, `panic` or `brownout`
+  - the logins since boot (1 = the first after the restart)
+  - the recovery counts since boot
+
+  The broker logs it with the "online" line and shows it in `/devices` and in
+  `device_online`. On the first login after a watchdog, crash or brown-out
+  restart, the HES raises a `bridge_restart` warning on the board's meters.
+  Older firmware sends no report, and nothing changes for it.
+- **Long outages.** A board offline for longer than `--offline-warn` minutes (30)
+  gets one `board_offline` warning per outage. Going offline sets `last_seen_at`,
+  and the outage is counted from then. Short drops, such as the 5-minute idle
+  refresh, raise nothing.
+
+Test build: `-DWDT_TEST_HANG` hangs 3 minutes after the first login. The
+watchdog must then restart the board, and the next HELLO reports `task_watchdog`.
+
 ## 4. Server side
 
 - Add a **reverse-connect listener** to the DLMS worker (or a small broker):
