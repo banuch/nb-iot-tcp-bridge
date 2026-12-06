@@ -105,7 +105,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -362,6 +362,46 @@ else:
                      VALUES ('2026-11-30 00:15+05:30', %s, '1.0.99.1.0.255', '{"1.0.1.29.0.255": 120}', '{"1.0.1.29.0.255": "Wh"}')""",
                   (mid,))
         check("readings and load_profile accept rows", True)
+        c.execute("INSERT INTO readings (ts, meter_id, obis, value) VALUES (now(), %s, '1.0.0.140.14.255', 5)", (mid,))
+        c.commit()
+        name = lambda k, m="": c.execute("SELECT obis_name(%s, %s)", (k, m)).fetchone()[0]  # noqa: E731
+        check("obis_names: IS 15959 names seeded", c.execute("SELECT count(*) FROM obis_names").fetchone()[0] >= 170
+              and name("1.0.1.8.0.255") == "Active energy import" and name("1.0.32.7.0.255") == "Voltage R")
+        check("obis_name: :5 is the time, other attributes named", name("1.0.1.6.0.255:5") == "MD kW time"
+              and name("1.0.1.6.0.255:2") == "MD kW (attribute 2)" and name("1.0.0.140.14.255") is None)
+
+    code, out, _ = run("readings", "9120944")
+    check("readings: names from obis_names", code == 0 and "Active energy import" in out, out)
+    code, out, _ = run("names", "--search", "voltage r")
+    check("names --search", code == 0 and "1.0.32.7.0.255" in out and "standard" in out and "(2 rows)" in out, out)
+    code, out, _ = run("names", "--unnamed", "9120944")
+    check("names --unnamed: stored codes without a name", code == 0 and "1.0.0.140.14.255" in out
+          and "1.0.1.8.0.255" not in out and "(1 rows)" in out, out)
+    check("set-name: bad code, empty name, unknown model refused",
+          run("set-name", "1.0.1.8", "x")[0] == 2 and run("set-name", "1.0.1.8.0.255", " ")[0] == 2
+          and run("set-name", "1.0.1.8.0.255", "x", "--model", "NOPE")[0] == 2)
+    check("set-name edits the general name", run("set-name", "1.0.1.8.0.255", "Import kWh")[0] == 0)
+    code, out, _ = run("names", "--search", "1.0.1.8.0")
+    check("names: edited row keeps its IS 15959 name", "Import kWh" in out and "edited" in out
+          and "Active energy import" in out, out)
+    run("init-db")
+    check("init-db keeps an edited name", "Import kWh" in run("readings", "9120944")[1])
+    check("set-name --model overrides for that model", run("set-name", "1.0.1.8.0.255", "AVON kWh", "--model", "AVON-3P")[0] == 0
+          and "AVON kWh" in run("readings", "9120944")[1] and "model" in run("names", "--model", "AVON-3P", "--search", "1.0.1.8.0")[1])
+    code, out, _ = run("unset-name", "1.0.1.8.0.255", "--model", "AVON-3P")
+    check("unset-name --model removes the model's name", code == 0 and "removed" in out
+          and "Import kWh" in run("readings", "9120944")[1])
+    code, out, _ = run("unset-name", "1.0.1.8.0.255")
+    check("unset-name of an IS 15959 code resets it", code == 0 and "reset" in out
+          and "Active energy import" in run("readings", "9120944")[1])
+    check("set-name names an unknown code", run("set-name", "1.0.0.140.14.255", "Avon register 14")[0] == 0
+          and "(0 rows)" in run("names", "--unnamed", "9120944")[1])
+    code, out, _ = run("unset-name", "1.0.0.140.14.255")
+    check("unset-name removes a custom name; again: not found", code == 0 and "removed" in out
+          and run("unset-name", "1.0.0.140.14.255")[0] == 2)
+    with psycopg.connect(DB) as c:
+        acts = [r[0] for r in c.execute("SELECT action FROM audit_log WHERE action IN ('set-name', 'unset-name') AND ok")]
+    check("set-name / unset-name audited", acts.count("set-name") == 3 and acts.count("unset-name") == 3, acts)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

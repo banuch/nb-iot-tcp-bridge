@@ -213,9 +213,11 @@ The billing profile has kWh, kVAh and MD for TZ1-8. Which hours each zone covers
    - Store it on the meter as JSON with the read time, and keep each change as an info event (for example "firmware changed").
    - A daily schedule, plus once when a meter is added.
    - Show it on the meter page.
+   - Done: PR #31 (schema 13).
 2. **Names for every code (an `obis_names` table).**
    - Load the standard names from `client/firmware/obis_names.h` (IS 15959) and the AVON codes (from the AVON document, or "AVON 1.0.0.140.22" until confirmed).
    - The API and page show names instead of raw codes. No meter reads.
+   - Done (schema 14): 172 IS 15959 names seeded. The AVON codes 1.0.0.140.x stay unnamed until the AVON document names them; they are listed under "Codes without a name" on the OBIS names page, where an admin can name them.
 3. **Time-of-day zones.**
    - Read the activity calendar (class 20: the active and passive day profiles and season table) and the single action schedule (class 22: billing date) weekly.
    - Store the zone start times, so the billing page can show "TZ3 = 06:00-10:00".

@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 13", r.status_code == 200 and r.json() == {"ok": True, "schema": 13}, r.text)
+    check("health: no token needed, schema 14", r.status_code == 200 and r.json() == {"ok": True, "schema": 14}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -164,7 +164,7 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("meter detail: groups and latest reading per object",
           r.status_code == 200 and m["groups"] == ["pilot"]
           and {x["obis"]: x["value"] for x in m["latest_readings"]} == {"1.0.1.8.0.255": 1000.0, "1.0.32.7.0.255": 230.0}
-          and m["latest_readings"][0]["name"] == "kWh import", r.text)
+          and m["latest_readings"][0]["name"] == "Active energy import", r.text)
     check("unknown meter: 404", client.get("/meters/NOPE", headers=H(VIEW)).status_code == 404)
 
     r = client.get("/meters/A1/readings", headers=H(VIEW))
@@ -1116,6 +1116,57 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     with contextlib.redirect_stderr(err):
         code = hes_cli.main(["--db", DB, "ack"])
     check("cli ack without id / filter / --all: error", code == 2 and "--all" in err.getvalue(), err.getvalue())
+
+    # OBIS names (schema 14)
+    r = client.get("/names", headers=H(VIEW))
+    nm = r.json()
+    check("GET /names: IS 15959 names, rows with their source",
+          r.status_code == 200 and nm["names"]["1.0.1.8.0.255"] == "Active energy import" and len(nm["items"]) >= 170
+          and {x["obis"]: x["source"] for x in nm["items"]}["1.0.32.7.0.255"] == "standard", r.text[:300])
+    r = client.get("/names", headers=H(VIEW), params={"model": "M", "search": "voltage r"})
+    check("GET /names?model&search: general name before the model object name, search filters items",
+          r.json()["names"]["1.0.32.7.0.255"] == "Voltage R" and [x["obis"] for x in r.json()["items"]]
+          == ["1.0.32.7.0.255", "1.0.32.27.0.255"], r.text[:300])
+    check("GET /names?model=NOPE: 404", client.get("/names", headers=H(VIEW), params={"model": "NOPE"}).status_code == 404)
+    check("PUT /names: viewer and operator refused (403)",
+          call("PUT", "/names/1.0.1.8.0.255", VIEW, {"name": "x"}).status_code == 403
+          and call("PUT", "/names/1.0.1.8.0.255", OPER, {"name": "x"}).status_code == 403)
+    r = call("PUT", "/names/1.0.1.8.0.255", ADMIN, {"name": "Import kWh"})
+    check("PUT /names: admin edits the general name", r.status_code == 200 and r.json()["name"] == "Import kWh"
+          and r.json()["std_name"] == "Active energy import" and r.json()["resolved"] == "Import kWh", r.text)
+    lr = {x["obis"]: x["name"] for x in client.get("/meters/A1", headers=H(VIEW)).json()["latest_readings"]}
+    rl = client.get("/meters/A1/readings", headers=H(VIEW), params={"obis": "1.0.1.8.0.255", "limit": 1}).json()["items"]
+    check("readings carry the edited name (detail and list)", lr["1.0.1.8.0.255"] == "Import kWh"
+          and rl[0]["name"] == "Import kWh", (lr, rl))
+    r = call("PUT", "/names/1.0.1.8.0.255", ADMIN, {"name": "M kWh", "model": "M"})
+    check("PUT /names with model: that model only", r.json()["resolved"] == "M kWh"
+          and client.get("/names", headers=H(VIEW), params={"model": "M"}).json()["names"]["1.0.1.8.0.255"] == "M kWh"
+          and client.get("/names", headers=H(VIEW)).json()["names"]["1.0.1.8.0.255"] == "Import kWh", r.text)
+    check("PUT /names: bad code, empty name 400; unknown model 404",
+          call("PUT", "/names/1.0.1", ADMIN, {"name": "x"}).status_code == 400
+          and call("PUT", "/names/1.0.1.8.0.255", ADMIN, {"name": "  "}).status_code == 400
+          and call("PUT", "/names/1.0.1.8.0.255", ADMIN, {"name": "x", "model": "NOPE"}).status_code == 404)
+    r = client.delete("/names/1.0.1.8.0.255", headers=H(ADMIN), params={"model": "M"})
+    check("DELETE /names?model: the model's name removed", r.json()["result"] == "removed"
+          and r.json()["resolved"] == "Import kWh", r.text)
+    r = client.delete("/names/1.0.1.8.0.255", headers=H(ADMIN))
+    check("DELETE /names: general IS 15959 name reset", r.json()["result"] == "reset"
+          and r.json()["name"] == "Active energy import", r.text)
+    check("DELETE /names: no such name 404, viewer 403",
+          client.delete("/names/9.9.9.9.9.9", headers=H(ADMIN)).status_code == 404
+          and client.delete("/names/1.0.1.8.0.255", headers=H(VIEW)).status_code == 403)
+    conn.execute("INSERT INTO readings (ts, meter_id, obis, value) VALUES (now(), %s, '1.0.0.140.14.255', 5)", (a1,))
+    un = client.get("/meters/A1/unnamed", headers=H(VIEW)).json()["items"]
+    check("GET /meters/A1/unnamed: stored codes without a name, with where they are stored",
+          {"key": "1.0.0.140.14.255", "source": "readings"} in un and not any(x["key"] == "1.0.1.8.0.255" for x in un), un)
+    call("PUT", "/names/1.0.0.140.14.255", ADMIN, {"name": "Avon 14"})
+    un = client.get("/meters/A1/unnamed", headers=H(VIEW)).json()["items"]
+    check("unnamed: gone once named", not any(x["key"] == "1.0.0.140.14.255" for x in un), un)
+    check("unnamed: unknown meter 404", client.get("/meters/NOPE/unnamed", headers=H(VIEW)).status_code == 404)
+    ar = [(x[2], x[3], x[4]) for x in audit_rows(conn) if x[2] in ("set-name", "unset-name")]
+    check("names changes and refusals audited",
+          ("set-name", "1.0.1.8.0.255", True) in ar and ("unset-name", "1.0.1.8.0.255", True) in ar
+          and ("set-name", "1.0.1.8.0.255", False) in ar and ar.count(("set-name", "1.0.1.8.0.255", True)) == 2, ar)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

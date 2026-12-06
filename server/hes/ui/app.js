@@ -364,7 +364,7 @@ const NAV = [
   ['Administration', [
     ['users', 'Users and roles', 'users', null, 'admin', 'API tokens are managed with hes_cli.py add-token / revoke-token today.'],
     ['dlms', 'DLMS configuration', 'settings', null, 'admin', 'Set per meter and per model today.'],
-    ['obis', 'OBIS code management', 'code', null, 'viewer', 'OBIS objects are managed per model today (Meter models).'],
+    ['obis', 'OBIS names', 'code', '#/names', 'viewer'],
     ['netcfg', 'Network configuration', 'globe', null, 'admin', 'Set in the broker configuration on the server today.'],
     ['audit', 'Audit logs', 'scroll', '#/audit', 'admin'],
     ['settings', 'System settings', 'settings', null, 'admin', 'Set by the service command lines on the server today.'],
@@ -569,6 +569,7 @@ const ROUTES = [
   [/^#\/models\/([^/]+)$/, viewModel, 'models', s => s],
   [/^#\/devices\/?$/, viewDevices, 'devices'],
   [/^#\/audit\/?$/, viewAudit, 'audit'],
+  [/^#\/names\/?$/, viewNames, 'obis'],
   [/^#\/reads\/?$/, viewReads, 'on-demand'],
   [/^#\/reads\/([0-9a-f-]{36})$/, viewBatch, 'on-demand', id => 'Batch ' + id.slice(0, 8)],
   [/^#\/jobs\/?$/, () => viewJobs(), 'jobs'],
@@ -581,6 +582,27 @@ const ROUTES = [
   [/^#\/sessions\/([^/]+)\/([0-9a-f-]{36})$/, viewSession, 'sessions', (sn, v) => sn + ' · ' + v.slice(0, 8)],
   [/^#\/planned\/([^/]+)$/, viewPlanned, null],
 ];
+
+// ------------------------------------------------------------------ OBIS names (GET /names)
+// IS 15959 names, admin edits, per-model names and model object names, resolved by the API.
+// NAMES is the map of the page on screen: the general one, or the open meter's model's.
+const nameMaps = {};
+let NAMES = {};
+function loadNames(model) {
+  if (!nameMaps[model]) {
+    nameMaps[model] = api('GET', '/names' + qs(model ? { model } : {})).then(r => r.names)
+      .catch(e => { delete nameMaps[model]; if (e.status === 401) throw e; return {}; });
+  }
+  return nameMaps[model].then(n => { NAMES = n; return n; });
+}
+function forgetNames() { for (const k of Object.keys(nameMaps)) delete nameMaps[k]; }
+// "code" or "code:attr" (attribute 5 of a demand register: its time)
+function nameOf(key) {
+  const [obis, attr] = String(key).split(':');
+  const n = NAMES[obis];
+  if (!n) return null;
+  return attr === undefined ? n : attr === '5' ? n + ' time' : `${n} (attribute ${attr})`;
+}
 
 function route() {
   cleanups.forEach(f => f());
@@ -602,7 +624,7 @@ function route() {
       const item = navItem(id);
       document.title = (crumb ? crumb(...args) + ' · ' : '') + (item ? item.label + ' · ' : '') + 'Wintek HES';
       view.replaceChildren(skeleton());
-      Promise.resolve(fn(...args)).then(node => {
+      loadNames('').then(() => fn(...args)).then(node => {
         if (node) view.replaceChildren(node);
       }).catch(e => {
         if (e.status !== 401) view.replaceChildren(errorState(e.message, route));
@@ -1323,6 +1345,7 @@ function eventTable(params, columns, { emptyText = 'No events match.', onChange 
 
 async function viewMeter(serial, tab) {
   const m = await api('GET', '/meters/' + enc(serial));
+  await loadNames(m.model);
   const tabs = METER_TABS.filter(t => can(t[2]));
   if (!tabs.some(t => t[0] === tab)) tab = 'overview';
 
@@ -1471,7 +1494,7 @@ const PHASES = [['r', 'R phase', 'L1'], ['y', 'Y phase', 'L2'], ['b', 'B phase',
 const QTY = { 1: 'Active power import', 2: 'Active power export', 3: 'Reactive power import', 4: 'Reactive power export',
   9: 'Apparent power import', 10: 'Apparent power export', 11: 'Current', 12: 'Voltage', 13: 'Power factor', 14: 'Frequency' };
 const QTY_ORDER = [12, 11, 13, 1, 2, 3, 4, 9, 10, 14];
-const TOTAL_NAMES = {   // fallback names when the model has none
+const TOTAL_NAMES = {   // last-resort names (the API names nearly every IS 15959 code)
   '1.0.1.7.0.255': 'Active power import', '1.0.2.7.0.255': 'Active power export', '1.0.9.7.0.255': 'Apparent power import',
   '1.0.13.7.0.255': 'Power factor', '1.0.14.7.0.255': 'Frequency', '1.0.91.7.0.255': 'Neutral current',
   '1.0.1.8.0.255': 'Active energy import', '1.0.2.8.0.255': 'Active energy export',
@@ -1585,9 +1608,7 @@ function timeChart(points, name, unit) {
 async function meterProfile(ctx) {
   const { serial, m } = ctx;
   const path = `/meters/${enc(serial)}/load-profile`;
-  const [recent, objs] = await Promise.all([api('GET', path + qs({ limit: 200 })),
-    api('GET', `/models/${enc(m.model)}/objects?limit=10000`).catch(() => ({ items: [] }))]);
-  const names = Object.fromEntries(objs.items.map(o => [o.obis, o.name]));
+  const recent = await api('GET', path + qs({ limit: 200 }));
   const opRead = can('operator');
   if (!recent.items.length) {
     const b = opRead ? h('button', { type: 'button', class: 'primary', onclick: () => ctx.queueRead(b, 'profile') },
@@ -1599,7 +1620,7 @@ async function meterProfile(ctx) {
   let tmode = 'network';
   const tcol = r => tmode === 'network' ? r.ts_net : r.ts;
   let latest = tcol(recent.items[0]);
-  const prof = select(profiles.map(p => [p, names[p] ? `${names[p]} (${p})` : p]), profiles[0]);
+  const prof = select(profiles.map(p => [p, nameOf(p) ? `${nameOf(p)} (${p})` : p]), profiles[0]);
   const from = h('input', { type: 'datetime-local', value: shiftLocal(latest, -86400000) });
   const to = h('input', { type: 'datetime-local', value: shiftLocal(latest, 60000) });
   const span = h('div', { class: 'seg sm' }, [['1 day', 1], ['7 days', 7], ['30 days', 30]].map(([l, days]) =>
@@ -1632,12 +1653,12 @@ async function meterProfile(ctx) {
     const tbl = table([[net ? 'Network time' : 'Meter time', r => fmtTime(tcol(r))],
       [net ? 'Meter time' : 'Network time', r => h('span', { class: 'muted' }, fmtTime(net ? r.ts : r.ts_net))],
       ['Clock', srcCell],
-      ...chans.map(c => [`${names[c] || c}${rows.find(r => r.units && r.units[c]) ? ' (' + rows.find(r => r.units && r.units[c]).units[c] + ')' : ''}`,
+      ...chans.map(c => [`${nameOf(c) || c}${rows.find(r => r.units && r.units[c]) ? ' (' + rows.find(r => r.units && r.units[c]).units[c] + ')' : ''}`,
         r => typeof r.vals[c] === 'number' ? nf3.format(r.vals[c]) : fmtVal(r.vals[c]), 'num'])], rows, 'No rows in this range.');
     out.replaceChildren(
       pts.length ? h('section', { class: 'panel' }, h('div', { class: 'card-head' },
-        h('div', {}, h('h2', {}, names[ch] || ch), h('div', { class: 'muted small' }, `${pts.length} intervals`, unit ? ' · ' + unit : ''))),
-      legend([['m-good', (names[ch] || ch) + (unit ? ' (' + unit + ')' : '')]]), timeChart(pts, names[ch] || ch, unit))
+        h('div', {}, h('h2', {}, nameOf(ch) || ch), h('div', { class: 'muted small' }, `${pts.length} intervals`, unit ? ' · ' + unit : ''))),
+      legend([['m-good', (nameOf(ch) || ch) + (unit ? ' (' + unit + ')' : '')]]), timeChart(pts, nameOf(ch) || ch, unit))
         : rows.length ? empty('This channel has no numeric values in the range.') : null,
       tbl);
   }
@@ -1647,7 +1668,7 @@ async function meterProfile(ctx) {
     rows = d.items.slice().reverse();
     const chans = [...new Set(rows.flatMap(r => Object.keys(r.vals || {})))];
     const keep = chans.includes(channel.value) ? channel.value : chans[0];
-    channel.replaceChildren(...chans.map(c => h('option', { value: c, selected: c === keep ? true : null }, names[c] ? `${names[c]} (${c})` : c)));
+    channel.replaceChildren(...chans.map(c => h('option', { value: c, selected: c === keep ? true : null }, nameOf(c) ? `${nameOf(c)} (${c})` : c)));
     draw();
     if (d.next) toast('Showing the first 5000 intervals of this range: narrow it to see the rest.', 'info');
   }
@@ -1683,12 +1704,13 @@ function fmtReg(row, key) {
   const [v, u] = dispVal(raw, row.units?.[key]);
   return typeof v === 'number' ? nf2.format(v) + (u ? ' ' + u : '') : String(v);
 }
-// IS 15959 billing / daily channel names from the OBIS code
+// channel names: the resolved name (NAMES), else IS 15959 rules from the OBIS code
 const QTY_NAME = { 1: 'kWh import', 2: 'kWh export', 5: 'kvarh Q1', 6: 'kvarh Q2', 7: 'kvarh Q3', 8: 'kvarh Q4',
   9: 'kVAh import', 10: 'kVAh export', 3: 'kvarh import', 4: 'kvarh export' };
-function chanName(key, names = {}) {
+function chanName(key) {
+  const named = nameOf(key);
+  if (named) return named;
   const [obis, attr] = key.split(':');
-  if (names[obis] && !attr) return names[obis];
   const [a, , c, d, e] = obisParts(obis);
   const zone = e ? ` zone ${e}` : '';
   if (obis === '0.0.0.1.2.255') return 'Billing date';
@@ -1746,9 +1768,7 @@ function periodLabel(ts) {
 async function meterBilling(ctx) {
   const { serial, m } = ctx;
   const path = `/meters/${enc(serial)}/billing`;
-  const [hist, cur, objs] = await Promise.all([api('GET', path + qs({ limit: 36 })),
-    api('GET', path + '/current'), api('GET', `/models/${enc(m.model)}/objects?limit=10000`).catch(() => ({ items: [] }))]);
-  const names = Object.fromEntries(objs.items.map(o => [o.obis, o.name]));
+  const [hist, cur] = await Promise.all([api('GET', path + qs({ limit: 36 })), api('GET', path + '/current')]);
   const opRead = can('operator');
   const readBtn = opRead ? h('button', { type: 'button', class: 'primary', title: 'Read new billing periods and the open period',
     onclick: () => ctx.queueRead(readBtn, 'profile', { profiles: [BILLING_OBIS] }) }, icon('play', 'sm'), 'Read billing now') : null;
@@ -1779,7 +1799,7 @@ async function meterBilling(ctx) {
       const [, , , d] = obisParts(k);
       (k.startsWith('1.') && d === 8 ? grp.energy : k.startsWith('1.') && d === 6 ? grp.md : grp.other).push(k);
     }
-    const kv = list => h('dl', { class: 'kv' }, list.flatMap(k => [h('dt', { title: k }, chanName(k, names)),
+    const kv = list => h('dl', { class: 'kv' }, list.flatMap(k => [h('dt', { title: k }, chanName(k)),
       h('dd', {}, fmtReg(r, k), r.vals[k + ':5'] !== undefined ? h('span', { class: 'muted small' },
         r.vals[k + ':5'] ? ' at ' + fmtTime(r.vals[k + ':5']) : ' (no demand)') : null)]));
     detail.replaceChildren(...[h('div', { class: 'grid-2' },
@@ -2944,6 +2964,7 @@ async function viewModel(name) {
   const patchObj = (o, body) => run(null, obox, async () => {
     const r = await api('PATCH', `/models/${enc(name)}/objects/${enc(o.obis)}`, body);
     Object.assign(o, r);
+    if ('name' in body) forgetNames();
     toast(`${o.obis}: saved.`, 'ok', 2500);
   });
   let timer = null;
@@ -2974,6 +2995,123 @@ async function viewModel(name) {
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'OBIS objects'), filter),
       admin ? h('p', { class: 'muted small' }, 'Changes save at once: tick "Read" to read an object, edit a name and leave the field.') : null,
       obox, listWrap));
+}
+
+// ------------------------------------------------------------------ OBIS names
+const NAME_SOURCES = { standard: ['IS 15959', ''], edited: ['edited', 'info'], custom: ['added', 'info'],
+  model: ['model', 'warn'], object: ['model object', ''] };
+async function viewNames() {
+  const admin = can('admin');
+  const models = await api('GET', '/models?limit=1000');
+  const model = routeQuery.get('model') || '';
+  if (model && !models.items.some(x => x.model === model)) return empty(`No model ${model}.`, '', 'alert');
+  const data = await api('GET', '/names' + qs(model ? { model } : {}));
+  const box = msgBox();
+  const pick = select([['', 'All models (general names)'], ...models.items.map(x => [x.model, 'Model ' + x.model])], model);
+  pick.addEventListener('change', () => go('#/names' + (pick.value ? '?model=' + enc(pick.value) : '')));
+  const filter = h('input', { type: 'search', placeholder: 'Filter by OBIS or name', 'aria-label': 'Filter names' });
+  const listWrap = h('div');
+  const saved = (text) => { forgetNames(); toast(text, 'ok', 2500); };
+  const putName = (obis, name, forModel) => api('PUT', '/names/' + enc(obis), forModel ? { name, model: forModel } : { name });
+  const reload = async () => {
+    const r = await api('GET', '/names' + qs(model ? { model } : {}));
+    data.items = r.items;
+    draw();
+  };
+  const draw = () => {
+    const q = filter.value.trim().toLowerCase();
+    const rows = data.items.filter(r => !q || r.obis.includes(q) || r.name.toLowerCase().includes(q));
+    listWrap.replaceChildren(table([
+      ['OBIS', r => h('span', { class: 'mono' }, r.obis)],
+      ['Name', r => {
+        // general page: edits the general name; model page: the model's own name
+        if (!admin) return r.name;
+        const i = h('input', { value: r.name, maxlength: 100, 'aria-label': 'name of ' + r.obis });
+        i.addEventListener('change', () => run(null, box, async () => {
+          const v = i.value.trim();
+          if (!v) { i.value = r.name; box.show('A name cannot be empty: use Reset or Remove.', 'info'); return; }
+          await putName(r.obis, v, model);
+          saved(`${r.obis}: ${v}`);
+          await reload();
+        }));
+        return i;
+      }, 'wrap'],
+      ['Source', r => badge(...(NAME_SOURCES[r.source] || [r.source, '']))],
+      ['IS 15959 name', r => r.source === 'edited' ? r.std_name : '', 'wrap'],
+      ...(admin ? [['', r => {
+        const undo = r.source === 'edited' ? ['Reset', 'Back to the IS 15959 name'] : r.source === 'custom' ? ['Remove', 'Remove this name']
+          : r.source === 'model' && model ? ['Remove', "Remove the model's own name"] : null;
+        if (!undo) return '';
+        const b = h('button', { type: 'button', class: 'sm', title: undo[1] }, undo[0]);
+        b.addEventListener('click', () => run(b, box, async () => {
+          await api('DELETE', '/names/' + enc(r.obis) + qs(r.source === 'model' ? { model } : {}));
+          saved(`${r.obis}: ${undo[0] === 'Reset' ? 'IS 15959 name again' : 'name removed'}`);
+          await reload();
+        }));
+        return b;
+      }]] : []),
+    ], rows, 'No names match.'));
+  };
+  let timer = null;
+  filter.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(draw, 150); });
+  draw();
+
+  // a new name for any code (e.g. a manufacturer's own code)
+  const addForm = () => {
+    const obis = h('input', { required: true, placeholder: 'a.b.c.d.e.f', class: 'mono', 'aria-label': 'OBIS code' });
+    const name = h('input', { required: true, maxlength: 100, 'aria-label': 'Name' });
+    const btn = h('button', { type: 'submit', class: 'primary' }, 'Save name');
+    return h('form', { class: 'panel', onsubmit: e => {
+      e.preventDefault();
+      run(btn, box, async () => {
+        await putName(obis.value.trim(), name.value.trim(), model);
+        saved(`${obis.value.trim()}: ${name.value.trim()}`);
+        obis.value = ''; name.value = '';
+        await reload();
+      });
+    } }, h('h2', {}, model ? `Name a code for model ${model}` : 'Name a code'),
+      h('div', { class: 'form-grid' }, field('OBIS code', obis), field('Name', name)), h('div', { class: 'actions' }, btn));
+  };
+
+  // codes a meter has stored values for that have no name yet
+  const meters = await api('GET', '/meters?limit=10000');
+  const serial = select([['', 'Pick a meter'], ...meters.items.map(x => [x.serial, `${x.serial} (${x.model})`])], '');
+  const unWrap = h('div');
+  serial.addEventListener('change', async () => {
+    if (!serial.value) { unWrap.replaceChildren(); return; }
+    await run(null, box, async () => {
+      const r = await api('GET', `/meters/${enc(serial.value)}/unnamed`);
+      unWrap.replaceChildren(table([
+        ['Code', x => h('span', { class: 'mono' }, x.key)], ['Stored in', x => x.source, 'wrap'],
+        ...(admin ? [['Name', x => {
+          if (x.key.includes(':')) return h('span', { class: 'muted small' }, 'name the code without :attribute');
+          const i = h('input', { maxlength: 100, placeholder: 'name for all models', 'aria-label': 'name of ' + x.key });
+          i.addEventListener('change', () => run(null, box, async () => {
+            if (!i.value.trim()) return;
+            await putName(x.key, i.value.trim(), '');
+            saved(`${x.key}: ${i.value.trim()}`);
+            i.disabled = true;
+            await reload();
+          }));
+          return i;
+        }, 'wrap']] : []),
+      ], r.items, 'Every stored code of this meter has a name.'));
+    });
+  });
+
+  return h('div', {},
+    pageHead('OBIS names', { sub: 'Display names of OBIS codes on every page and in the API. A model\'s own name comes first, ' +
+      'then the general name (IS 15959, as edited), then the model\'s object name.' }),
+    box,
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, model ? 'Names for model ' + model : 'General names'),
+      h('div', { class: 'toolbar-end' }, pick, filter)),
+      admin ? h('p', { class: 'muted small' }, model ? 'An edit here names the code for this model only.'
+        : 'Changes save when you leave the field and apply to every model without a name of its own.') : null,
+      h('p', { class: 'muted small' }, `${data.items.length} named codes`), listWrap),
+    admin ? addForm() : null,
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Codes without a name'), serial),
+      h('p', { class: 'muted small' }, 'Codes this meter has values stored for (readings, profiles, billing, logs, name plate) that no name covers.'),
+      unWrap));
 }
 
 // ------------------------------------------------------------------ boards

@@ -42,6 +42,12 @@ Commands:
   nameplate SERIAL                           name plate and configuration (nameplate jobs)
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
+  names [--model M] [--search T] [--unnamed SERIAL]
+                                             display names of OBIS codes: IS 15959 names,
+                                             per-model overrides, model object names;
+                                             --unnamed: the meter's stored codes with no name
+  set-name OBIS NAME [--model M]             name a code (for all models, or one model)
+  unset-name OBIS [--model M]                back to the IS 15959 name (or remove the name)
   add-group NAME [--description T]           meter group (schedule target)
   group-add NAME SERIAL...                   add meters to a group
   group-remove NAME SERIAL...                remove meters from a group
@@ -1126,10 +1132,9 @@ def display_value(value, unit):
 def cmd_readings(conn, a):
     mid = meter_id_of(conn, a.serial)
     rows = conn.execute(
-        """SELECT DISTINCT ON (r.obis) r.obis, coalesce(o.name, ''), r.value, r.value_text, r.unit,
-                  to_char(r.ts, 'YYYY-MM-DD HH24:MI:SS')
+        """SELECT DISTINCT ON (r.obis) r.obis, coalesce(obis_name(r.obis, m.model), ''), r.value,
+                  r.value_text, r.unit, to_char(r.ts, 'YYYY-MM-DD HH24:MI:SS')
            FROM readings r JOIN meters m USING (meter_id)
-           LEFT JOIN model_objects o ON o.model = m.model AND o.obis = r.obis
            WHERE r.meter_id = %s ORDER BY r.obis, r.ts DESC""", (mid,)).fetchall()
     out = []
     for obis, name, value, text, unit, ts in rows:
@@ -1161,14 +1166,149 @@ def cmd_nameplate(conn, a):
     if np is None:
         print(f"no name plate read yet for meter {a.serial} (hes_cli.py enqueue {a.serial} nameplate)")
         return
-    names = dict(conn.execute("""SELECT o.obis, o.name FROM model_objects o JOIN meters m USING (model)
-                                 WHERE m.meter_id = %s""", (mid,)).fetchall())
+    names = names_of_keys(conn, mid, list(np["vals"]))
     out = []
     order = lambda kv: (kv[0] not in NAMEPLATE_LABELS, obis_key(kv[0].split(":")[0]))  # noqa: E731
     for obis, v in sorted(np["vals"].items(), key=order):
-        out.append((obis, NAMEPLATE_LABELS.get(obis) or names.get(obis, ""), v, np["units"].get(obis, "")))
+        out.append((obis, names.get(obis) or "", v, np["units"].get(obis, "")))
     table(out, ["obis", "name", "value", "unit"])
     print(f"read {np['read_at']:%Y-%m-%d %H:%M:%S %Z}, last changed {np['changed_at']:%Y-%m-%d %H:%M:%S %Z}")
+
+
+# ---------------- OBIS names -------------------------------------------------
+# obis_names (schema 14): model '' = every model, std_name = the IS 15959 name init-db
+# seeds (kept across init-db; name may be edited). obis_name(key, model) in the database
+# resolves a code or "code:attr": the model's row, the general row, the model object name.
+
+MAX_NAME_LEN = 100
+
+
+def check_display_name(name):
+    name = (name or "").strip()
+    if not 1 <= len(name) <= MAX_NAME_LEN:
+        raise UsageError(f"name must be 1-{MAX_NAME_LEN} characters")
+    return name
+
+
+def check_model(conn, model):
+    if model and conn.execute("SELECT 1 FROM meter_models WHERE model = %s", (model,)).fetchone() is None:
+        raise NotFound(f"no model {model}")
+
+
+def names_map(conn, model=""):
+    """Every named code for this model ('' = general names only): {obis: name}."""
+    rows = conn.execute(
+        """SELECT obis, name FROM model_objects WHERE model = %s AND name <> ''
+           UNION ALL SELECT obis, name FROM obis_names WHERE model = ''
+           UNION ALL SELECT obis, name FROM obis_names WHERE model = %s AND model <> ''""",
+        (model, model)).fetchall()
+    return dict(rows)    # later rows win: model row > general row > model object name
+
+
+def names_list(conn, model="", search=None):
+    """Rows for the names page: obis, name, source (model / standard / edited / custom /
+    object), std_name, updated_at; sorted by code."""
+    rows = conn.execute(
+        """SELECT obis, name, CASE WHEN model <> '' THEN 'model'
+                                   WHEN std_name IS NULL THEN 'custom'
+                                   WHEN name = std_name THEN 'standard' ELSE 'edited' END,
+                  std_name, updated_at, 1 AS p
+           FROM obis_names WHERE model IN ('', %s)
+           UNION ALL
+           SELECT obis, name, 'object', NULL, NULL, 2 FROM model_objects WHERE model = %s AND name <> ''""",
+        (model, model)).fetchall()
+    best = {}
+    for obis, name, source, std, upd, p in rows:
+        cur = best.get(obis)
+        if cur is None or (p, source != "model") < (cur["p"], cur["source"] != "model"):
+            best[obis] = {"obis": obis, "name": name, "source": source, "std_name": std,
+                          "updated_at": upd, "p": p}
+    out = sorted(best.values(), key=lambda r: obis_key(r["obis"]))
+    if search:
+        t = search.lower()
+        out = [r for r in out if t in r["obis"] or t in r["name"].lower()]
+    for r in out:
+        del r["p"]
+    return out
+
+
+def set_name(conn, obis, name, model=""):
+    check_obis(obis)
+    name = check_display_name(name)
+    check_model(conn, model)
+    conn.execute("""INSERT INTO obis_names (obis, model, name) VALUES (%s, %s, %s)
+                    ON CONFLICT (obis, model) DO UPDATE SET name = EXCLUDED.name, updated_at = now()""",
+                 (obis, model or "", name))
+    return name
+
+
+def unset_name(conn, obis, model=""):
+    """A general row with an IS 15959 name goes back to it ('reset'); any other row is
+    removed ('removed')."""
+    check_obis(obis)
+    check_model(conn, model)
+    row = conn.execute("SELECT std_name FROM obis_names WHERE obis = %s AND model = %s",
+                       (obis, model or "")).fetchone()
+    if row is None:
+        raise NotFound(f"no name for {obis}" + (f" in model {model}" if model else ""))
+    if not model and row[0] is not None:
+        conn.execute("""UPDATE obis_names SET name = std_name, updated_at = now()
+                        WHERE obis = %s AND model = ''""", (obis,))
+        return "reset"
+    conn.execute("DELETE FROM obis_names WHERE obis = %s AND model = %s", (obis, model or ""))
+    return "removed"
+
+
+def names_of_keys(conn, meter_id, keys):
+    """{key: resolved name or None} for codes / "code:attr" keys of this meter's model."""
+    if not keys:
+        return {}
+    rows = conn.execute("""SELECT k, obis_name(k, m.model) FROM unnest(%s::text[]) k,
+                           meters m WHERE m.meter_id = %s""", (list(keys), meter_id)).fetchall()
+    return dict(rows)
+
+
+def unnamed_keys(conn, meter_id):
+    """The meter's stored codes (readings, profiles, billing, logs, name plate) with no
+    name: [{key, source}], sorted by code."""
+    rows = conn.execute(
+        """WITH k AS (
+             SELECT DISTINCT obis AS key, 'readings' AS source FROM readings WHERE meter_id = %(m)s
+             UNION SELECT DISTINCT jsonb_object_keys(vals), profile_obis FROM
+               (SELECT DISTINCT ON (profile_obis) profile_obis, vals FROM load_profile
+                WHERE meter_id = %(m)s ORDER BY profile_obis, ts DESC) lp
+             UNION SELECT DISTINCT jsonb_object_keys(vals), profile_obis FROM billing_current WHERE meter_id = %(m)s
+             UNION SELECT DISTINCT jsonb_object_keys(vals), log_obis FROM
+               (SELECT DISTINCT ON (log_obis) log_obis, vals FROM meter_log
+                WHERE meter_id = %(m)s ORDER BY log_obis, ts DESC) ml
+             UNION SELECT jsonb_object_keys(vals), 'nameplate' FROM meter_nameplate WHERE meter_id = %(m)s)
+           SELECT k.key, string_agg(DISTINCT k.source, ', ') FROM k, meters m
+           WHERE m.meter_id = %(m)s AND obis_name(k.key, m.model) IS NULL
+           GROUP BY k.key""", {"m": meter_id}).fetchall()
+    rows.sort(key=lambda r: (obis_key(r[0].split(":")[0]), r[0]))
+    return [{"key": k, "source": src} for k, src in rows]
+
+
+def cmd_names(conn, a):
+    if a.unnamed:
+        mid = meter_id_of(conn, a.unnamed)
+        rows = unnamed_keys(conn, mid)
+        table([(r["key"], r["source"]) for r in rows], ["obis", "stored_in"])
+        return
+    check_model(conn, a.model)
+    rows = names_list(conn, a.model or "", a.search)
+    table([(r["obis"], r["name"], r["source"], r["std_name"] if r["source"] == "edited" else "")
+           for r in rows], ["obis", "name", "source", "standard_name"])
+
+
+def cmd_set_name(conn, a):
+    name = set_name(conn, a.obis, a.name, a.model or "")
+    print(f"{a.obis}" + (f" (model {a.model})" if a.model else "") + f": {name}")
+
+
+def cmd_unset_name(conn, a):
+    what = unset_name(conn, a.obis, a.model or "")
+    print(f"{a.obis}" + (f" (model {a.model})" if a.model else "") + f": name {what}")
 
 
 def cmd_import_devices(conn, a):
@@ -1241,7 +1381,8 @@ AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model":
            "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name", "delete-group": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
            "revoke-token": "name", "learn-model": "name", "set-object": "model",
-           "set-model": "name", "forget-layout": "serial", "ack": "serial"}
+           "set-model": "name", "forget-layout": "serial", "ack": "serial", "set-name": "obis",
+           "unset-name": "obis"}
 SECRET_ARGS = {"secret", "password"}
 
 
@@ -1347,6 +1488,19 @@ def build_parser():
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")
+
+    s = sub.add_parser("names"); s.set_defaults(fn=cmd_names)
+    s.add_argument("--model", help="with this model's own names and object names")
+    s.add_argument("--search", metavar="T", help="code or name containing T")
+    s.add_argument("--unnamed", metavar="SERIAL", help="the meter's stored codes that have no name")
+
+    s = sub.add_parser("set-name"); s.set_defaults(fn=cmd_set_name)
+    s.add_argument("obis"); s.add_argument("name")
+    s.add_argument("--model", help="only for this model (default: all models)")
+
+    s = sub.add_parser("unset-name"); s.set_defaults(fn=cmd_unset_name)
+    s.add_argument("obis")
+    s.add_argument("--model", help="the model's own name (default: the general name)")
 
     s = sub.add_parser("add-group"); s.set_defaults(fn=cmd_add_group)
     s.add_argument("name"); s.add_argument("--description")
