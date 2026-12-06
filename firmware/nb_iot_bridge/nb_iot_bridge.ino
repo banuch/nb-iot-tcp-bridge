@@ -1,6 +1,18 @@
 // =====================================================================
 //  NB-IoT Transparent TCP Bridge for DLMS - ESP32-S3 + Quectel BC65
-//  See ../BRIDGE_PLAN.md
+//  (BC65PBR02A02, IPv6-only APN JioIPIoT). See ../../docs/BRIDGE_PLAN.md
+//
+//  Recovery when the link will not open (consecutive failures, reset on
+//  a successful login):
+//    1-2  retry (AT+QICLOSE=0 first, so a stuck connect is dropped)
+//    3    re-attach: AT+CFUN=0 / AT+CFUN=1, registration, AT+CGATT=1
+//    5    restart: full bring-up (HARD_RESET pulse, PWRKEY if silent),
+//         then the count starts again
+//  Other bring-ups (after "not registered") keep the modem's search going:
+//  only boot and the restart step pulse HARD_RESET. Registration may take
+//  up to REG_WAIT_MS (180 s).
+//  +QIURC: "pdpdeact" (network dropped the data context) re-attaches at
+//  the next attempt. The BC65 has no AT+QIACT / AT+QIDEACT.
 //
 //  Device dials OUT to the bridge broker (server/bridge_broker.js):
 //    broker -> {"type":"CHALLENGE","nonce":"<hex>"}\n
@@ -25,7 +37,9 @@
 
 // ---------------- Bridge broker --------------------------------------
 #define BRIDGE_HOST "2401:c080:2400:1480:5400:6ff:fe3d:7402"   // banuch (Vultr), IPv4 65.20.77.137
+#ifndef BRIDGE_PORT     // test builds: --build-property compiler.cpp.extra_flags=-DBRIDGE_PORT=5009
 #define BRIDGE_PORT 5000   // broker DEVICE_PORT; open in Vultr firewall for IPv6
+#endif
 
 // Default credentials: secrets.h (git-ignored, copy from secrets.example.h).
 // Must match the device entry in server/devices.json.
@@ -62,6 +76,10 @@ String SHARED_SECRET = BRIDGE_SHARED_SECRET;
 #define IDLE_RECONNECT_MS   (5UL * 60UL * 1000UL)  // refresh link (NAT) when idle
 #define RETRY_MIN_MS        5000UL
 #define RETRY_MAX_MS        120000UL
+#define QIOPEN_WAIT_MS      60000UL       // +QIOPEN result (connect timeout on a weak link)
+#define REATTACH_AFTER      3             // failed opens in a row -> re-attach
+#define RESTART_AFTER       5             // failed opens in a row -> full modem restart
+#define REG_WAIT_MS         180000UL      // network registration (NB-IoT search can take > 2 min)
 
 #define LOG Serial
 HardwareSerial &MODEM = Serial1;
@@ -70,6 +88,8 @@ HardwareSerial Meter(2);
 bool     linkUp      = false;   // TCP open + authenticated
 bool     dataPending = false;   // +QIURC "recv" seen
 bool     peerClosed  = false;   // +QIURC "closed" seen
+bool     pdpLost     = false;   // +QIURC "pdpdeact" seen: re-attach before the next open
+uint8_t  openFails   = 0;       // failed connects in a row
 uint32_t lastTraffic = 0;
 uint32_t txBytes = 0, rxBytes = 0;
 
@@ -104,6 +124,7 @@ void loadCredentials() {
 void handleUrc(const String &l) {
   if (l.startsWith("+QIURC: \"recv\""))   { dataPending = true; return; }
   if (l.startsWith("+QIURC: \"closed\"")) { peerClosed = true; LOG.println("[TCP] closed by peer"); return; }
+  if (l.startsWith("+QIURC: \"pdpdeact\"")) { pdpLost = peerClosed = true; LOG.println("[MDM] data context dropped by the network"); return; }
 }
 
 bool readLine(String &out, uint32_t timeoutMs) {
@@ -149,11 +170,17 @@ bool at(const char *cmd, uint32_t timeoutMs = 2000, String *hit = nullptr, const
 }
 
 // ---------------- Modem bring-up ------------------------------------
-void nicPins() {
+// resetModem: pulse HARD_RESET (the modem restarts and searches the network
+// from scratch). Only at boot and at the restart step: a pulse on every retry
+// would restart a slow registration again and again.
+void nicPins(bool resetModem) {
   digitalWrite(POWER_FAIL, HIGH); delay(200);
   digitalWrite(HARD_RESET, HIGH); delay(200);
-  digitalWrite(HARD_RESET, LOW);  delay(200);
-  digitalWrite(HARD_RESET, HIGH); delay(500);
+  if (resetModem) {
+    LOG.println("[MDM] HARD_RESET pulse");
+    digitalWrite(HARD_RESET, LOW);  delay(200);
+    digitalWrite(HARD_RESET, HIGH); delay(500);
+  }
   digitalWrite(WAKE_UP, LOW);     delay(200);
   digitalWrite(WAKE_UP, HIGH);    delay(200);
   digitalWrite(PUSH_DATA, HIGH);  delay(200);
@@ -164,9 +191,12 @@ bool modemAlive() {
   return false;
 }
 
+bool hardReset = true;          // next bring-up pulses HARD_RESET (boot, restart step)
+
 bool modemUp() {
   LOG.println("\n[MDM] bring-up");
-  nicPins();
+  nicPins(hardReset);
+  hardReset = false;
   if (!modemAlive()) {
     LOG.println("[MDM] silent - PWRKEY pulse");
     digitalWrite(MODEM_PWRKEY, HIGH); delay(800); digitalWrite(MODEM_PWRKEY, LOW);
@@ -175,21 +205,41 @@ bool modemUp() {
   }
   at("ATE0");
   at("AT+CFUN=1", 5000);
+  return attach();
+}
+
+// Wait for registration, attach, log signal, cell and address.
+bool attach() {
   String l;
   uint32_t t = millis();
-  while (millis() - t < 90000) {
+  bool reg = false;
+  while (millis() - t < REG_WAIT_MS) {
     if (at("AT+CEREG?", 1000, &l, "+CEREG:")) {
       int comma = l.indexOf(',');
       int st = comma > 0 ? l.substring(comma + 1).toInt() : 0;
-      if (st == 1 || st == 5) break;
+      if (st == 1 || st == 5) { reg = true; break; }
     }
     delay(2000);
   }
-  if (millis() - t >= 90000) { LOG.println("[MDM] not registered"); return false; }
+  if (!reg) { LOG.println("[MDM] not registered"); return false; }
   at("AT+CGATT=1", 10000);
   if (at("AT+CSQ", 1000, &l, "+CSQ:")) LOG.println("[MDM] " + l);
+  if (at("AT+QENG=0", 2000, &l, "+QENG:")) LOG.println("[MDM] cell " + l);
+  if (at("AT+CGPADDR", 2000, &l, "+CGPADDR:")) LOG.println("[MDM] address " + l);
   LOG.println("[MDM] registered + attached");
+  pdpLost = false;
   return true;
+}
+
+// Detach and attach again: a new data context (and radio connection) without
+// a modem restart.
+bool reattach() {
+  LOG.println("[MDM] re-attach (CFUN 0/1)");
+  at("AT+QICLOSE=0", 5000);
+  at("AT+CFUN=0", 15000);
+  delay(2000);
+  at("AT+CFUN=1", 15000);
+  return attach();
 }
 
 // ---------------- TCP ------------------------------------------------
@@ -207,8 +257,12 @@ bool tcpOpen() {
   MODEM.print(cmd); MODEM.print("\r\n");
   if (waitLine(5000, "OK", "ERROR") != 0) return false;
   String hit;
-  if (waitLine(30000, "+QIOPEN:", nullptr, nullptr, &hit) != 0) { LOG.println("[TCP] no +QIOPEN"); return false; }
-  if (!hit.startsWith("+QIOPEN: 0,0")) { LOG.println("[TCP] open failed: " + hit); return false; }
+  if (waitLine(QIOPEN_WAIT_MS, "+QIOPEN:", nullptr, nullptr, &hit) != 0) {
+    LOG.println("[TCP] no +QIOPEN - closing the attempt");
+    at("AT+QICLOSE=0", 5000);                  // else the modem keeps retrying the same connect
+    return false;
+  }
+  if (!hit.startsWith("+QIOPEN: 0,0")) { LOG.println("[TCP] open failed: " + hit); at("AT+QICLOSE=0", 5000); return false; }
   LOG.println("[TCP] connected");
   return true;
 }
@@ -367,17 +421,36 @@ void setup() {
   LOG.printf("Device %s -> [%s]:%d\n", DEVICE_ID.c_str(), BRIDGE_HOST, BRIDGE_PORT);
 }
 
+// After a failed connect: the next step of the recovery ladder.
+void recover() {
+  openFails++;
+  if (openFails >= RESTART_AFTER) {
+    LOG.printf("[BRIDGE] open failed %ux - modem restart\n", openFails);
+    modemReady = false;                        // next attempt: full bring-up
+    hardReset = true;                          // with a HARD_RESET pulse
+    openFails = 0;
+  } else if ((openFails == REATTACH_AFTER && modemReady) || pdpLost) {   // not while still registering
+    LOG.printf("[BRIDGE] open failed %ux - re-attach\n", openFails);
+    if (!reattach()) modemReady = false;
+  } else {
+    LOG.printf("[BRIDGE] open failed %ux\n", openFails);
+    if (!modemAlive()) modemReady = false;
+  }
+}
+
 void loop() {
   if (!linkUp) {
     if (millis() < retryAt) return;
     if (!modemReady) modemReady = modemUp();
+    else if (pdpLost && !reattach()) modemReady = false;
     if (modemReady && linkConnect()) {
       retryGap = RETRY_MIN_MS;
+      openFails = 0;
     } else {
+      recover();
       LOG.printf("[BRIDGE] retry in %lu s\n", retryGap / 1000);
       retryAt = millis() + retryGap;
       retryGap = min(retryGap * 2, RETRY_MAX_MS);
-      if (!modemAlive()) modemReady = false;
     }
     return;
   }
