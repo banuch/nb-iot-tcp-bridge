@@ -40,12 +40,13 @@ if not DB:
 import psycopg  # noqa: E402
 from gurux_dlms import GXDateTime  # noqa: E402
 from gurux_dlms.enums import DataType, Unit  # noqa: E402
-from gurux_dlms.objects import (GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXDLMSExtendedRegister,  # noqa: E402
-                                GXDLMSRegister)
+from gurux_dlms.objects import (GXDLMSActionSchedule, GXDLMSActivityCalendar, GXDLMSCaptureObject,  # noqa: E402
+                                GXDLMSClock, GXDLMSData, GXDLMSExtendedRegister, GXDLMSRegister)
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
-from meter_sim import Faults, FakeMeter, FakeProfile, serve_conn  # noqa: E402
+from meter_sim import (Faults, FakeMeter, FakeProfile, fill_billing_schedule, fill_calendar,  # noqa: E402
+                       serve_conn)
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
 INST_PROFILE, SCALER_PROFILE = "1.0.94.91.20.255", "1.0.94.91.21.255"
@@ -186,6 +187,8 @@ def event_log_objects():
 
 
 NAMEPLATES = []             # name plate profiles of the test meters, to change values in
+CALENDARS = []              # activity calendars of the test meters, to change in
+CALENDAR, BILLING_SCHEDULE = "0.0.13.0.0.255", "0.0.15.0.0.255"
 
 
 def nameplate_objects():
@@ -204,6 +207,13 @@ def nameplate_objects():
     np.entriesInUse, np.profileEntries = 1, 1
     NAMEPLATES.append(np)
     return [maker, fw, period, ct, np]
+
+
+def tariff_objects():
+    """The simulator's TOD calendar (zones 1-4, the same every day) and billing on day 1."""
+    cal = fill_calendar(GXDLMSActivityCalendar(CALENDAR))
+    CALENDARS.append(cal)
+    return [cal, fill_billing_schedule(GXDLMSActionSchedule(BILLING_SCHEDULE))]
 
 
 def make_meter_bl():
@@ -241,6 +251,7 @@ def make_meter(block=False):
     scal.entriesInUse, scal.profileEntries = 1, 1
     meter = FakeMeter(extra=[volt, pg, energy, fails, inst, scal]
                       + (block_load_objects() + daily_billing_objects() + event_log_objects() + nameplate_objects()
+                         + tariff_objects()
                          if block else []))
     for it in meter.items:                   # meter clock 90 s behind the server
         if it.logicalName == "0.0.1.0.0.255":
@@ -327,7 +338,7 @@ def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -1074,6 +1085,68 @@ def main():
               j[1] == "done" and j[3]["via"] is None and v[0][0] == {"0.0.96.1.1.255": "FAKE METERS", CT_RATIO: 1,
                                                                     "0.0.96.1.0.255": "9120944"}
               and [e[2]["meter_serial"] for e in npev("M7", "serial_mismatch")] == ["9120944"], (j, v))
+        FAULTS.set()
+
+        # ---- time-of-day tariff (activity calendar + billing schedule)
+        conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
+                        ('FAKE-BL', %s, 20, 'Activity calendar', 'tariff'),
+                        ('FAKE-BL', %s, 22, 'Action schedule', 'tariff')""", (CALENDAR, BILLING_SCHEDULE))
+        tj = lambda serial: q(conn, """SELECT j.job_id, j.status, j.error, j.result FROM jobs j JOIN meters m
+                                       USING (meter_id) WHERE m.serial = %s AND j.kind = 'tariff'
+                                       ORDER BY j.job_id DESC LIMIT 1""", serial)[0]  # noqa: E731
+        tv = lambda serial: q(conn, """SELECT t.data, t.read_at, t.changed_at FROM meter_tariff t
+                                       JOIN meters m USING (meter_id) WHERE m.serial = %s""", serial)  # noqa: E731
+        cli("enqueue", "M7", "tariff")
+        service("--once").run_once()
+        j, v = tj("M7"), tv("M7")
+        act = v[0][0][CALENDAR]["active"] if v else {}
+        check("tariff job: the calendar and the billing schedule, with names, seasons, weeks and switches",
+              j[1] == "done" and j[3]["objects"] == 2 and j[3]["errors"] == {}
+              and act.get("name") == "TOD1" and act["seasons"] == [{"name": "S1", "start": "*-01-01", "week": "W1"}]
+              and act["weeks"] == [{"name": "W1", "days": [1] * 7}]
+              and [(x["at"], x["zone"]) for x in act["days"][0]["switches"]]
+              == [("00:00", 1), ("06:00", 2), ("09:00", 3), ("12:00", 2), ("18:00", 4), ("22:00", 1)]
+              and v[0][0][CALENDAR]["passive"] is None
+              and v[0][0][BILLING_SCHEDULE] == {"class": 22, "script": "0.0.10.0.1.255", "selector": 1, "type": 1,
+                                                 "times": [{"date": "*-*-01", "time": "00:00"}]}, (j, v))
+        tev = lambda serial, kind: q(conn, """SELECT e.message, e.data FROM meter_events e JOIN meters m
+                                              USING (meter_id) WHERE m.serial = %s AND e.kind = %s
+                                              ORDER BY e.ts""", serial, kind)  # noqa: E731
+        check("tariff: first read, no event", tev("M7", "tariff_changed") == [] and tev("M7", "tariff_pending") == [])
+        first_changed = v[0][2]
+        cli("enqueue", "M7", "tariff")
+        service("--once").run_once()
+        check("tariff: the same calendar again, no event, changed_at kept",
+              tev("M7", "tariff_changed") == [] and tv("M7")[0][2] == first_changed)
+        code, out = cli("tariff", "M7", "--date", "2026-12-07")
+        check("cli tariff: the day's zones, the zone hours and the billing date",
+              code == 0 and "2026-12-07 (Mon): season S1, week W1, day profile 1" in out
+              and "zone 1 22:00-06:00" in out and "zone 2 06:00-09:00, 12:00-18:00" in out
+              and "day 1 of every month at 00:00" in out, out)
+        later = datetime.now(ZoneInfo(TZ)).replace(tzinfo=None, second=0, microsecond=0) + timedelta(days=30)
+        for cal in CALENDARS:
+            fill_calendar(cal, switches=(("00:00", 1), ("17:00", 3), ("23:00", 1)),
+                          passive=(("00:00", 1), ("18:00", 2)), activate_at=later)
+        cli("enqueue", "M7", "tariff")
+        service("--once").run_once()
+        ch, pe, v = tev("M7", "tariff_changed"), tev("M7", "tariff_pending"), tv("M7")
+        check("tariff: a new active calendar is an event with old and new, changed_at moves; a passive calendar "
+              "due later is a pending event",
+              len(ch) == 1 and ch[0][1]["obis"] == CALENDAR and v[0][2] > first_changed
+              and len(pe) == 1 and pe[0][1]["activate_at"] == later.strftime("%Y-%m-%dT%H:%M")
+              and pe[0][1]["passive"]["name"] == "TOD2", (ch, pe))
+        cli("enqueue", "M7", "tariff")
+        service("--once").run_once()
+        check("tariff: the same pending calendar is not raised again",
+              len(tev("M7", "tariff_pending")) == 1 and len(tev("M7", "tariff_changed")) == 1)
+        assert cli("add-meter", "M8TF", "--model", "FAKE-BL")[0] == 0
+        check("add-meter: a first tariff read is queued for a model with tariff objects", tj("M8TF")[1] == "queued")
+        FAULTS.set(("dm", bytes.fromhex("0014" "00000d0000ff" "05"), 1))
+        cli("enqueue", "M8", "tariff")
+        service("--once").run_once()
+        j = tj("M8")
+        check("tariff: a lost session mid-calendar is retried and the read completes",
+              j[1] == "done" and j[3].get("reconnects") == 1 and j[3]["objects"] == 2, j)
         FAULTS.set()
 
         code, out = cli("readings", "M1")

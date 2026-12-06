@@ -7,6 +7,7 @@
   --sidebar: #0f172a; --sidebar-text: #cbd5e1; --sidebar-muted: #64748b; --sidebar-hover: #1e293b; --sidebar-active: #1e3a8a;
   --phase-r: #dc2626; --phase-y: #ca8a04; --phase-b: #2563eb;
   --viz-good: #257de0; --viz-bad: #ec4647; --viz-warn: #f2a600; --viz-none: #94a3b8; --viz-grid: #e2e8f0;
+  --zone-1: #257de0; --zone-2: #f47230; --zone-3: #00b894; --zone-4: #f2a600; --zone-5: #ee7fac; --zone-6: #008a17; --zone-7: #6a4ce2; --zone-8: #ec4647;
   --shadow: 0 1px 2px rgb(15 23 42 / .06), 0 1px 3px rgb(15 23 42 / .04);
   --shadow-lg: 0 10px 30px rgb(15 23 42 / .18);
   --radius: 8px; --side-w: 248px; --side-w-collapsed: 64px; --top-h: 56px;
@@ -21,6 +22,7 @@
     --sidebar: #020617; --sidebar-text: #cbd5e1; --sidebar-muted: #64748b; --sidebar-hover: #111a2e; --sidebar-active: #1e3a8a;
     --phase-r: #f87171; --phase-y: #facc15; --phase-b: #60a5fa;
     --viz-good: #338ced; --viz-bad: #eb6263; --viz-warn: #d28e05; --viz-none: #64748b; --viz-grid: #1f2a3c;
+    --zone-1: #338ced; --zone-2: #e76624; --zone-3: #00a888; --zone-4: #d28e05; --zone-5: #e24d8b; --zone-6: #0aac23; --zone-7: #9887ef; --zone-8: #eb6263;
     --shadow: 0 1px 2px rgb(0 0 0 / .4); --shadow-lg: 0 10px 30px rgb(0 0 0 / .5);
     color-scheme: dark;
   }
@@ -33,6 +35,7 @@
   --sidebar: #020617; --sidebar-text: #cbd5e1; --sidebar-muted: #64748b; --sidebar-hover: #111a2e; --sidebar-active: #1e3a8a;
   --phase-r: #f87171; --phase-y: #facc15; --phase-b: #60a5fa;
   --viz-good: #338ced; --viz-bad: #eb6263; --viz-warn: #d28e05; --viz-none: #64748b; --viz-grid: #1f2a3c;
+  --zone-1: #338ced; --zone-2: #e76624; --zone-3: #00a888; --zone-4: #d28e05; --zone-5: #e24d8b; --zone-6: #0aac23; --zone-7: #9887ef; --zone-8: #eb6263;
   --shadow: 0 1px 2px rgb(0 0 0 / .4); --shadow-lg: 0 10px 30px rgb(0 0 0 / .5);
   color-scheme: dark;
 }
@@ -441,3 +444,20 @@ button.sev.on { border-color: var(--accent); }
 .warn-text { color: var(--warn); font-weight: 600; }
 svg.viz .m-accent { fill: var(--accent); } .sw.m-accent { background: var(--accent); }
 input.narrow { width: 7em; }
+
+/* tariff zones: zone n = categorical slot n; segment text is the plain text ink, not the zone colour */
+.zone-bar { display: flex; gap: 2px; height: 26px; margin-top: 8px; border-radius: 4px; overflow: hidden; }
+.zone-seg { display: flex; align-items: center; justify-content: center; min-width: 3px; flex-basis: 0;
+  font-size: 12px; font-weight: 600; color: #fff; text-shadow: 0 0 2px rgb(0 0 0 / .6); cursor: default; }
+.zone-ticks { display: flex; justify-content: space-between; margin: 2px 0 10px; }
+.tariff-details { margin-top: 12px; } .tariff-details summary { cursor: pointer; margin-bottom: 8px; }
+.tariff-details .table-wrap { margin-bottom: 10px; }
+.zone-seg.zone-1, .sw.zone-1 { background: var(--zone-1); }
+.zone-seg.zone-2, .sw.zone-2 { background: var(--zone-2); }
+.zone-seg.zone-3, .sw.zone-3 { background: var(--zone-3); }
+.zone-seg.zone-4, .sw.zone-4 { background: var(--zone-4); }
+.zone-seg.zone-5, .sw.zone-5 { background: var(--zone-5); }
+.zone-seg.zone-6, .sw.zone-6 { background: var(--zone-6); }
+.zone-seg.zone-7, .sw.zone-7 { background: var(--zone-7); }
+.zone-seg.zone-8, .sw.zone-8 { background: var(--zone-8); }
+.zone-seg.zone-x, .sw.zone-x { background: var(--viz-none); }

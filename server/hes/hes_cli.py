@@ -18,7 +18,7 @@ Commands:
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
   list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
-  enqueue SERIAL instant|profile|clock|objects|events|nameplate [--from T --to T] [--profile OBIS]
+  enqueue SERIAL instant|profile|clock|objects|events|nameplate|tariff [--from T --to T] [--profile OBIS]
                                              read a meter now (the HES service runs it);
                                              objects: its association object list;
                                              events: its event logs (--profile: one log)
@@ -40,6 +40,8 @@ Commands:
   forget-layout SERIAL                       drop the meter's cached profile columns and
                                              register scalers: the next read gets them again
   nameplate SERIAL                           name plate and configuration (nameplate jobs)
+  tariff SERIAL [--date YYYY-MM-DD]          time-of-day zones of a day (default today, meter
+                                             time zone), the calendar and the billing date
   readings SERIAL                            latest value per object (Wh -> kWh, W -> kW),
                                              last clock drift, profile row counts
   names [--model M] [--search T] [--unnamed SERIAL]
@@ -102,11 +104,13 @@ import re
 import secrets
 import sys
 import tempfile
-from datetime import time, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 OBIS_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-SUPPORTED_CLASSES = {1: "instant", 3: "instant", 4: "instant", 5: "instant", 7: "profile", 8: "clock"}
+SUPPORTED_CLASSES = {1: "instant", 3: "instant", 4: "instant", 5: "instant", 7: "profile", 8: "clock",
+                     20: "tariff", 22: "tariff"}     # 20 activity calendar, 22 action schedule
 EVENT_LOG_PREFIX = "0.0.99.98."         # IS 15959 event logs (class 7): read by events jobs
 NAMEPLATE_PROFILE = "0.0.94.91.10.255"  # IS 15959 name plate profile (class 7): read by nameplate jobs
 # Who the meter is and how it is set up: read once a day by nameplate jobs (labels for the
@@ -269,10 +273,11 @@ def obis_key(obis):
 
 def default_enabled(obis, class_id):
     """learn-model: read by default? Electricity registers (A = 1), the clock, the meter
-    serial, the block load profile, the event logs and the name plate objects; everything
+    serial, the block load profile, the event logs, the name plate objects and the
+    time-of-day calendar / action schedules; everything
     else is stored disabled."""
-    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS) or read_group_of(obis, class_id) in ("events",
-                                                                                              "nameplate"):
+    if class_id == 8 or obis in (SERIAL_OBIS, BLOCK_LOAD_OBIS) or read_group_of(obis, class_id) in (
+            "events", "nameplate", "tariff"):
         return True
     return class_id in (3, 4, 5) and obis.startswith("1.")
 
@@ -436,7 +441,7 @@ def meter_sets(fields):
 
 def add_meter(conn, serial, fields, device_id=None, source="unknown", requested_by=None):
     """fields: {model, client_sap, server_addr, auth, password, location}. Returns meter_id.
-    When the model has name plate objects, a first nameplate read is queued."""
+    When the model has name plate or tariff objects, a first read of each is queued."""
     check_name(serial, "meter serial")
     if not fields.get("model"):
         raise UsageError("model is required")
@@ -448,9 +453,10 @@ def add_meter(conn, serial, fields, device_id=None, source="unknown", requested_
     marks = ", ".join(["%s"] * (len(cols) + 1))
     mid = conn.execute(f"INSERT INTO meters ({names}) VALUES ({marks}) RETURNING meter_id",
                        (serial, *vals)).fetchone()[0]
-    if conn.execute("""SELECT 1 FROM model_objects WHERE model = %s AND read_group = 'nameplate' AND enabled
-                       LIMIT 1""", (fields["model"],)).fetchone():
-        enqueue_job(conn, mid, "nameplate", {}, source, requested_by)
+    for kind in ("nameplate", "tariff"):
+        if conn.execute("""SELECT 1 FROM model_objects WHERE model = %s AND read_group = %s AND enabled
+                           LIMIT 1""", (fields["model"], kind)).fetchone():
+            enqueue_job(conn, mid, kind, {}, source, requested_by)
     return mid
 
 
@@ -613,7 +619,7 @@ def cmd_group_members(conn, a):
     print(f"group {a.name}: {n} meter(s) {'added' if a.cmd == 'group-add' else 'removed'}, {total} in the group")
 
 
-SCHEDULE_KINDS = ("instant", "profile", "clock", "events", "nameplate")
+SCHEDULE_KINDS = ("instant", "profile", "clock", "events", "nameplate", "tariff")
 
 
 def schedule_values(conn, ch, cur):
@@ -1175,6 +1181,147 @@ def cmd_nameplate(conn, a):
     print(f"read {np['read_at']:%Y-%m-%d %H:%M:%S %Z}, last changed {np['changed_at']:%Y-%m-%d %H:%M:%S %Z}")
 
 
+# ---------------- time-of-day calendar (tariff jobs) ---------------------------
+# meter_tariff.data: {"<obis>": entry}. A calendar (class 20) entry:
+#   {"class": 20, "active": cal, "passive": cal | null, "activate_at": "YYYY-MM-DDTHH:MM" | null}
+#   cal = {"name": str, "seasons": [{"name", "start": "YYYY-MM-DD" ('*' = any), "week"}],
+#          "weeks": [{"name", "days": [id Mon .. id Sun]}],
+#          "days": [{"id", "switches": [{"at": "HH:MM", "zone": n, "script": obis}]}]}
+# An action schedule (class 22): {"class": 22, "script", "selector", "type",
+#   "times": [{"date": "YYYY-MM-DD" ('*' = any), "time": "HH:MM"}]}
+# The zone is the switch's script selector (IS 15959: the tariff number of 0.0.10.0.100.255).
+
+def tariff_of(conn, meter_id):
+    """The meter's latest calendar / schedules: {data, read_at, changed_at} or None."""
+    row = conn.execute("SELECT data, read_at, changed_at FROM meter_tariff WHERE meter_id = %s",
+                       (meter_id,)).fetchone()
+    if row is None:
+        return None
+    return {"data": row[0], "read_at": row[1], "changed_at": row[2]}
+
+
+def calendar_of(data):
+    """The (first) activity calendar entry of meter_tariff.data, or None."""
+    for obis in sorted(data or {}, key=obis_key):
+        if data[obis].get("class") == 20:
+            return obis, data[obis]
+    return None, None
+
+
+def _md(start):
+    """(month, day) of a season start "YYYY-MM-DD" ('*' parts: 1)."""
+    parts = (start or "*-*-*").split("-")
+    num = lambda x: int(x) if x.isdigit() else 1  # noqa: E731
+    return num(parts[1]), num(parts[2])
+
+
+def tariff_day(cal, day):
+    """Zones of one date under calendar `cal`: {"season", "week", "day_id", "zones":
+    [{"from": "HH:MM", "to": "HH:MM", "zone": n}]} covering the day, or None when the
+    calendar does not say. Before the first switch the day's last zone runs on (the
+    switch of the evening before)."""
+    if not cal or not cal.get("seasons"):
+        return None
+    seasons = sorted(cal["seasons"], key=lambda x: _md(x.get("start")))
+    today = (day.month, day.day)
+    season = next((x for x in reversed(seasons) if _md(x.get("start")) <= today), seasons[-1])
+    week = next((w for w in cal.get("weeks", []) if w.get("name") == season.get("week")), None)
+    if week is None or len(week.get("days", [])) != 7:
+        return None
+    day_id = week["days"][day.weekday()]
+    prof = next((d for d in cal.get("days", []) if d.get("id") == day_id), None)
+    if prof is None or not prof.get("switches"):
+        return None
+    sw = sorted(prof["switches"], key=lambda x: x["at"])
+    zones = []
+    if sw[0]["at"] != "00:00":
+        zones.append({"from": "00:00", "to": sw[0]["at"], "zone": sw[-1]["zone"]})
+    for i, x in enumerate(sw):
+        zones.append({"from": x["at"], "to": sw[i + 1]["at"] if i + 1 < len(sw) else "24:00", "zone": x["zone"]})
+    return {"season": season.get("name"), "week": week.get("name"), "day_id": day_id, "zones": zones}
+
+
+def zone_hours(cal):
+    """{zone: "06:00-10:00, 18:00-22:00"} for the zones every day profile of the calendar
+    gives the same hours (used for billing labels); a zone that differs by day is left out."""
+    if not cal or not cal.get("days"):
+        return {}
+    per_day = []
+    for prof in cal["days"]:
+        sw = sorted(prof.get("switches") or [], key=lambda x: x["at"])
+        if not sw:
+            continue
+        spans = {}
+        if sw[0]["at"] != "00:00":
+            spans.setdefault(sw[-1]["zone"], []).append(("00:00", sw[0]["at"]))
+        for i, x in enumerate(sw):
+            spans.setdefault(x["zone"], []).append((x["at"], sw[i + 1]["at"] if i + 1 < len(sw) else "24:00"))
+        merged = {}
+        for z, lst in spans.items():          # 22:00-24:00 + 00:00-06:00 -> 22:00-06:00
+            lst = sorted(lst)
+            if len(lst) > 1 and lst[0][0] == "00:00" and lst[-1][1] == "24:00":
+                lst = lst[1:-1] + [(lst[-1][0], lst[0][1])]
+            merged[z] = ", ".join(f"{a}-{b}" for a, b in lst)
+        per_day.append(merged)
+    if not per_day:
+        return {}
+    out = {}
+    for z in set().union(*per_day):
+        vals = {d.get(z) for d in per_day}
+        if len(vals) == 1:
+            out[z] = vals.pop()
+    return dict(sorted(out.items()))
+
+
+def schedule_text(entry):
+    """'day 1 of every month at 00:00' style text of an action schedule's times."""
+    out = []
+    for t in entry.get("times") or []:
+        y, mo, d = (t.get("date") or "*-*-*").split("-")
+        when = (f"{y}-{mo}-{d}" if "*" not in (y, mo, d) else
+                f"day {int(d)} of every month" if mo == "*" and d != "*" else
+                f"{int(d)} {MONTHS[int(mo) - 1]} every year" if y == "*" and "*" not in (mo, d) else
+                f"date {y}-{mo}-{d}")
+        out.append(f"{when} at {t.get('time') or '*'}")
+    return "; ".join(out)
+
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def cmd_tariff(conn, a):
+    mid = meter_id_of(conn, a.serial)
+    t = tariff_of(conn, mid)
+    if t is None:
+        print(f"no calendar read yet for meter {a.serial} (hes_cli.py enqueue {a.serial} tariff)")
+        return
+    try:
+        day = date.fromisoformat(a.date) if a.date else datetime.now(ZoneInfo(os.environ.get("HES_METER_TZ", "Asia/Kolkata"))).date()
+    except ValueError:
+        raise UsageError(f"bad date {a.date!r}: use YYYY-MM-DD") from None
+    obis, cal = calendar_of(t["data"])
+    if cal:
+        act = cal.get("active") or {}
+        td = tariff_day(act, day)
+        print(f"calendar {obis} '{act.get('name') or ''}'")
+        if td:
+            print(f"{day} ({day:%a}): season {td['season']}, week {td['week']}, day profile {td['day_id']}")
+            table([(z["from"], z["to"], z["zone"]) for z in td["zones"]], ["from", "to", "zone"])
+        else:
+            print(f"{day}: the calendar does not give the zones")
+        hours = zone_hours(act)
+        if hours:
+            print("zone hours: " + "; ".join(f"zone {z} {h}" for z, h in hours.items()))
+        pas = cal.get("passive")
+        if pas and pas.get("days"):
+            print(f"passive calendar '{pas.get('name') or ''}' takes over at {cal.get('activate_at') or '?'}")
+    for o in sorted(t["data"], key=obis_key):
+        e = t["data"][o]
+        if e.get("class") == 22:
+            print(f"schedule {o}: {schedule_text(e) or 'no times'}")
+    print(f"read {t['read_at']:%Y-%m-%d %H:%M:%S %Z}, last changed {t['changed_at']:%Y-%m-%d %H:%M:%S %Z}")
+
+
 # ---------------- OBIS names -------------------------------------------------
 # obis_names (schema 14): model '' = every model, std_name = the IS 15959 name init-db
 # seeds (kept across init-db; name may be edited). obis_name(key, model) in the database
@@ -1447,7 +1594,7 @@ def build_parser():
 
     s = sub.add_parser("enqueue"); s.set_defaults(fn=cmd_enqueue)
     s.add_argument("serial"); s.add_argument("kind", choices=["instant", "profile", "clock", "objects", "events",
-                                                               "nameplate"])
+                                                               "nameplate", "tariff"])
     s.add_argument("--from", dest="start", help="profile range start, ISO time (default: last stored row)")
     s.add_argument("--to", dest="end", help="profile range end, ISO time (default: now)")
     s.add_argument("--profile", dest="profiles", action="append", metavar="OBIS",
@@ -1485,6 +1632,9 @@ def build_parser():
 
     s = sub.add_parser("nameplate"); s.set_defaults(fn=cmd_nameplate)
     s.add_argument("serial")
+
+    s = sub.add_parser("tariff"); s.set_defaults(fn=cmd_tariff)
+    s.add_argument("serial"); s.add_argument("--date", help="this day's zones (YYYY-MM-DD, default today)")
 
     s = sub.add_parser("readings"); s.set_defaults(fn=cmd_readings)
     s.add_argument("serial")
