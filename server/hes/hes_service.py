@@ -127,9 +127,19 @@ def _cal_part(name, seasons, weeks, days):
                         for x in seasons or []],
             "weeks": [{"name": gx_text(x.name), "days": [x.monday, x.tuesday, x.wednesday, x.thursday, x.friday,
                                                          x.saturday, x.sunday]} for x in weeks or []],
+            # slot: the switch's place in the meter's list (some models number zones by it);
+            # switches with a time first, by time, then those without (unused slots)
             "days": [{"id": x.dayId, "switches": sorted(
-                ({"at": gx_hhmm(a.startTime), "zone": a.scriptSelector, "script": str(a.scriptLogicalName)}
-                 for a in x.daySchedules or []), key=lambda y: y["at"] or "")} for x in days or []]}
+                ({"at": gx_hhmm(a.startTime), "zone": a.scriptSelector, "script": str(a.scriptLogicalName),
+                  "slot": i + 1} for i, a in enumerate(x.daySchedules or [])),
+                key=lambda y: ("*" in (y["at"] or "*"), y["at"] or ""))} for x in days or []]}
+
+
+def _same_cal(a, b):
+    """Two calendar parts alike apart from their names and switch slots."""
+    strip = lambda c: None if c is None else dict(c, name=None, days=[dict(d, switches=[  # noqa: E731
+        {k: v for k, v in s.items() if k != "slot"} for s in d.get("switches") or []]) for d in c.get("days") or []])
+    return strip(a) == strip(b)
 
 
 def calendar_json(c):
@@ -151,7 +161,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -1166,7 +1176,7 @@ class Service:
         prev = conn.execute("SELECT data FROM meter_tariff WHERE meter_id = %s", (mid,)).fetchone()
         old = prev["data"] if prev else {}
         changed = [o for o, e in data.items() if o in old and
-                   (e.get("active"), e.get("times")) != (old[o].get("active"), old[o].get("times"))]
+                   (not _same_cal(e.get("active"), old[o].get("active")) or e.get("times") != old[o].get("times"))]
         result["changed"] = changed
         conn.execute("""INSERT INTO meter_tariff (meter_id, data, read_at, changed_at)
                         VALUES (%s, %s, now(), now())
@@ -1181,6 +1191,7 @@ class Service:
         for o, e in data.items():
             at, pas = e.get("activate_at"), e.get("passive")
             if (e.get("class") == 20 and pas and pas.get("days") and at and "*" not in at and at > now
+                    and not _same_cal(pas, e.get("active"))
                     and (o not in old or old[o].get("activate_at") != at)):
                 self.event(conn, mid, "tariff_pending", "info",
                            f"{o}: passive calendar '{pas.get('name') or ''}' takes over at {at.replace('T', ' ')}",

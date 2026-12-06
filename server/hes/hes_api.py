@@ -57,7 +57,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -73,7 +73,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 15
+API_SCHEMA_VERSION = 16
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -701,22 +701,22 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
 
     def tariff_out(conn, mid, day=None):
         """The meter's time-of-day calendar and schedules from the last tariff read, or None:
-        {read_at, changed_at, data (as stored), calendar: obis, today: {date, season, week,
+        {read_at, changed_at, data (as stored), calendar: obis, zones_by: selector | position
+        (the model's tod_zones), today: {date, season, week,
         day_id, zones: [{from, to, zone}]}, zone_hours: {zone: "06:00-10:00"}, pending:
         {name, activate_at} | null, schedules: [{obis, text, times}]}."""
         t = hes_cli.tariff_of(conn, mid)
         if t is None:
             return None
         day = day or datetime.now(zone).date()
+        by = hes_cli.tod_zones_of(conn, mid)
         obis, cal = hes_cli.calendar_of(t["data"])
         act = (cal or {}).get("active")
-        today = hes_cli.tariff_day(act, day)
-        pas = (cal or {}).get("passive")
+        today = hes_cli.tariff_day(act, day, by)
         return {"read_at": cell(t["read_at"]), "changed_at": cell(t["changed_at"]), "data": t["data"],
-                "calendar": obis, "today": dict(today, date=day.isoformat()) if today else None,
-                "zone_hours": {str(z): h for z, h in hes_cli.zone_hours(act).items()},
-                "pending": {"name": pas.get("name"), "activate_at": cal.get("activate_at")}
-                if pas and pas.get("days") else None,
+                "calendar": obis, "zones_by": by, "today": dict(today, date=day.isoformat()) if today else None,
+                "zone_hours": {str(z): h for z, h in hes_cli.zone_hours(act, by).items()},
+                "pending": hes_cli.pending_of(cal),
                 "schedules": [{"obis": o, "text": hes_cli.schedule_text(e), "times": e.get("times") or []}
                               for o, e in sorted(t["data"].items()) if e.get("class") == 22]}
 
@@ -1245,6 +1245,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     @app.get("/models")
     def models(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         return page("""SELECT mm.model, mm.manufacturer, mm.description, mm.instant_profile, mm.scaler_profile,
+                              mm.tod_zones,
                               (SELECT count(*) FROM model_objects o WHERE o.model = mm.model) AS objects,
                               (SELECT count(*) FROM model_objects o WHERE o.model = mm.model AND o.enabled)
                                 AS enabled_objects,
@@ -1743,6 +1744,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         scaler_profile: Optional[str] = Field(None, description="scalers of the instant profile's columns; null: none")
         manufacturer: Optional[str] = None
         description: Optional[str] = None
+        tod_zones: Optional[Literal["selector", "position"]] = Field(
+            None, description="a day profile switch's zone: its script selector (IS 15959) or its position (AVON)")
 
     class ObjectUpdate(BaseModel):
         enabled: Optional[bool] = None
@@ -1755,6 +1758,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         prune: bool = Field(False, description="remove model objects the meter does not have")
 
     MODEL_ONE = """SELECT mm.model, mm.manufacturer, mm.description, mm.instant_profile, mm.scaler_profile,
+                          mm.tod_zones,
                           (SELECT count(*) FROM model_objects o WHERE o.model = mm.model) AS objects,
                           (SELECT count(*) FROM model_objects o WHERE o.model = mm.model AND o.enabled)
                             AS enabled_objects,
@@ -1777,7 +1781,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                lambda c: hes_cli.update_model(
                    c, name, body.instant_profile if "instant_profile" in fs else hes_cli.KEEP,
                    body.scaler_profile if "scaler_profile" in fs else hes_cli.KEEP,
-                   body.manufacturer, body.description))
+                   body.manufacturer, body.description, body.tod_zones))
         return one(MODEL_ONE, (name,), f"model {name}")
 
     @app.patch("/models/{name}/objects/{obis}")

@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 15", r.status_code == 200 and r.json() == {"ok": True, "schema": 15}, r.text)
+    check("health: no token needed, schema 16", r.status_code == 200 and r.json() == {"ok": True, "schema": 16}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -942,7 +942,7 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
            "weeks": [{"name": "W1", "days": [1, 1, 1, 1, 1, 2, 2]}],
            "days": [{"id": 1, "switches": sw(("06:00", 2), ("18:00", 3), ("22:00", 1))},
                     {"id": 2, "switches": sw(("00:00", 1), ("22:00", 1))}]}
-    pas = dict(cal, name="TOD2")
+    pas = dict(cal, name="TOD2", weeks=[{"name": "W1", "days": [1] * 7}])
     conn.execute("""INSERT INTO meter_tariff (meter_id, data, read_at, changed_at)
                     VALUES (%s, %s, '2026-12-06 10:00+05:30', '2026-12-01 09:00+05:30')""",
                  (a1, json.dumps({"0.0.13.0.0.255": {"class": 20, "active": cal, "passive": pas,
@@ -964,6 +964,42 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           t["today"]["day_id"] == 2 and [z["zone"] for z in t["today"]["zones"]] == [1, 1], t)
     check("meter detail carries the tariff with today's zones",
           client.get("/meters/A1", headers=H(VIEW)).json()["tariff"]["calendar"] == "0.0.13.0.0.255")
+    # an AVON-shaped calendar: zones by position, unused slots without a time, the same
+    # calendar in the passive part with no activation date, billing listed once per month
+    sl = lambda *rows: [{"at": a, "zone": z, "slot": s, "script": "0.0.10.0.100.255"} for a, z, s in rows]  # noqa: E731
+    avon = {"name": "CALENDAR_2010", "seasons": [{"name": "SUMMER", "start": "2002-12-04", "week": "SUMMER"},
+                                                 {"name": "WINTER", "start": "2002-12-04", "week": "WINTER"}],
+            "weeks": [{"name": "SUMMER", "days": [1] * 7}, {"name": "WINTER", "days": [1] * 7}],
+            "days": [{"id": 1, "switches": sl(("*:*", 1, 7), ("*:*", 2, 8), ("00:00", 3, 1), ("06:00", 4, 2),
+                                              ("10:00", 5, 3), ("14:00", 6, 4), ("18:00", 255, 5), ("22:00", 255, 6))}]}
+    conn.execute("UPDATE meter_tariff SET data = %s WHERE meter_id = %s",
+                 (json.dumps({"0.0.13.0.0.255": {"class": 20, "active": avon, "passive": dict(avon, name="CALENDAR_2011"),
+                                                 "activate_at": "2000-*-*T00:00"},
+                              "0.0.15.0.0.255": {"class": 22, "script": "0.0.10.0.1.255", "selector": 1, "type": 1,
+                                                 "times": [{"date": f"*-{mo:02d}-01", "time": "00:00"}
+                                                           for mo in range(1, 13)]}}), a1))
+    t = client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-12-06"}).json()["tariff"]
+    check("meter tariff, zones by selector (default): unused slots left out, an identical passive calendar is "
+          "not pending, 12 monthly billing entries are one line",
+          t["zones_by"] == "selector" and [z["zone"] for z in t["today"]["zones"]] == [3, 4, 5, 6, 255, 255]
+          and t["pending"] is None and t["schedules"][0]["text"] == "day 1 of every month at 00:00", t)
+    r = call("PATCH", "/models/M", OPER, {"tod_zones": "position"})
+    check("model tod_zones: operator -> 403", r.status_code == 403, r.text)
+    r = call("PATCH", "/models/M", ADMIN, {"tod_zones": "position"})
+    check("model tod_zones: admin sets position", r.status_code == 200 and r.json()["tod_zones"] == "position", r.text)
+    check("model tod_zones: a bad value -> 422",
+          call("PATCH", "/models/M", ADMIN, {"tod_zones": "slot"}).status_code == 422)
+    t = client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-12-06"}).json()["tariff"]
+    check("meter tariff, zones by position: TZ1 00-06 ... TZ6 22-24, each with its hours",
+          t["zones_by"] == "position"
+          and [(z["from"], z["zone"]) for z in t["today"]["zones"]]
+          == [("00:00", 1), ("06:00", 2), ("10:00", 3), ("14:00", 4), ("18:00", 5), ("22:00", 6)]
+          and t["zone_hours"] == {"1": "00:00-06:00", "2": "06:00-10:00", "3": "10:00-14:00", "4": "14:00-18:00",
+                                  "5": "18:00-22:00", "6": "22:00-24:00"}, t)
+    check("models list carries tod_zones",
+          [m["tod_zones"] for m in client.get("/models", headers=H(VIEW)).json()["items"] if m["model"] == "M"]
+          == ["position"])
+    call("PATCH", "/models/M", ADMIN, {"tod_zones": "selector"})
     check("meter tariff: bad date -> 422, unknown meter -> 404",
           client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-13-01"}).status_code == 422
           and client.get("/meters/NOPE/tariff", headers=H(VIEW)).status_code == 404)

@@ -304,6 +304,14 @@ else:
     check("set-model --instant-profile", code == 0 and "through profile 1.0.94.91.0.255" in out, out)
     code, out, _ = run("set-model", "L1", "--no-instant-profile")
     check("set-model --no-instant-profile", code == 0 and "register by register" in out, out)
+    code, out, _ = run("set-model", "L1", "--tod-zones", "position")
+    check("set-model --tod-zones position", code == 0 and "time-of-day zones by position" in out, out)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad = run("set-model", "L1", "--tod-zones", "slot")[0]
+    except SystemExit as ex:          # argparse rejects a value outside its choices
+        bad = ex.code
+    check("set-model --tod-zones: only selector / position", bad == 2)
     check("set-model: bad OBIS, unknown model, nothing to change rejected",
           run("set-model", "L1", "--instant-profile", "1.0.94")[0] == 2
           and run("set-model", "NOPE", "--no-instant-profile")[0] == 2 and run("set-model", "L1")[0] == 2)
@@ -314,7 +322,7 @@ else:
     with psycopg.connect(DB) as c:
         au = c.execute("SELECT action, target FROM audit_log WHERE action IN ('set-model', 'forget-layout')").fetchall()
     check("set-model and forget-layout are audited",
-          au.count(("set-model", "L1")) == 2 and au.count(("forget-layout", "9120944")) == 1, au)
+          au.count(("set-model", "L1")) == 3 and au.count(("forget-layout", "9120944")) == 1, au)
 
     code, out, _ = run("add-token", "grafana", "--role", "viewer", "--expires", "90d")
     token = out.split("token: ")[1].split()[0] if "token: " in out else ""

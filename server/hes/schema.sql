@@ -812,4 +812,11 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '15') ON CONFLICT (key) DO UPDATE SET value = '15';
+-- ---- v16: how a model numbers its time-of-day zones ---------------------------
+-- selector: a day profile switch's script selector is the zone (IS 15959). position: the
+-- switch's place in the day profile is the zone (1st = TZ1), as AVON meters do: their
+-- selectors are 3..6, 255 while the billing registers TZ1..TZ6 fill up.
+ALTER TABLE meter_models ADD COLUMN IF NOT EXISTS tod_zones text NOT NULL DEFAULT 'selector'
+  CHECK (tod_zones IN ('selector', 'position'));
+
+INSERT INTO schema_meta VALUES ('version', '16') ON CONFLICT (key) DO UPDATE SET value = '16';
