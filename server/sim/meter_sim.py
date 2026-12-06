@@ -39,9 +39,12 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from gurux_dlms import GXDateTime, GXDLMSClient, GXDLMSServer, GXServerReply
-from gurux_dlms.enums import AccessMode, DataType, InterfaceType, MethodAccessMode, SourceDiagnostic, Unit
+from gurux_dlms import GXDateTime, GXDLMSClient, GXDLMSServer, GXServerReply, GXTime
+from gurux_dlms.enums import (AccessMode, DataType, DateTimeSkips, InterfaceType, MethodAccessMode, SourceDiagnostic,
+                              Unit)
 from gurux_dlms.objects import (GXDLMSActionSchedule, GXDLMSActivityCalendar, GXDLMSAssociationLogicalName,
+                                GXDLMSDayProfile, GXDLMSDayProfileAction, GXDLMSScriptTable, GXDLMSSeasonProfile,
+                                GXDLMSWeekProfile,
                                 GXDLMSCaptureObject, GXDLMSClock, GXDLMSData, GXDLMSExtendedRegister,
                                 GXDLMSHdlcSetup, GXDLMSProfileGeneric, GXDLMSRegister, GXDLMSSapAssignment)
 from gurux_dlms.ValueEventArgs import ValueEventArgs
@@ -55,6 +58,49 @@ PASSWORD = "Hello"
 FIXTURE = os.path.join(HERE, "avon3p.json")
 POWER_LOG = "0.0.99.98.2.255"
 log = logging.getLogger("sim")
+
+# --- time-of-day tariff (IS 15959): one season, every day the same zones
+#   00:00 zone 1, 06:00 zone 2, 09:00 zone 3 (peak), 12:00 zone 2, 18:00 zone 4 (peak), 22:00 zone 1
+TOD_SWITCHES = (("00:00", 1), ("06:00", 2), ("09:00", 3), ("12:00", 2), ("18:00", 4), ("22:00", 1))
+TARIFF_SCRIPT = "0.0.10.0.100.255"
+BILLING_SCRIPT = "0.0.10.0.1.255"
+_WILD_DATE = DateTimeSkips.YEAR | DateTimeSkips.DAY_OF_WEEK | DateTimeSkips.SECOND | DateTimeSkips.MILLISECOND
+
+
+def _at(hhmm):          # a 4-byte DLMS time (a GXDateTime would go out as 12 bytes)
+    return GXTime(datetime(2000, 1, 1, *map(int, hhmm.split(":"))))
+
+
+def _calendar_part(name, switches):
+    start = GXDateTime(datetime(2000, 1, 1))
+    start.skip = _WILD_DATE | DateTimeSkips.HOUR | DateTimeSkips.MINUTE
+    week = GXDLMSWeekProfile()
+    week.name = b"W1"
+    week.monday = week.tuesday = week.wednesday = week.thursday = week.friday = week.saturday = week.sunday = 1
+    day = GXDLMSDayProfile(1, [GXDLMSDayProfileAction(_at(at), TARIFF_SCRIPT, z) for at, z in switches])
+    return name, [GXDLMSSeasonProfile(b"S1", start, b"W1")], [week], [day]
+
+
+def fill_calendar(obj, switches=TOD_SWITCHES, passive=None, activate_at=None):
+    """Active calendar 'TOD1' with `switches`; `passive` switches (with activate_at, a
+    datetime) put a second calendar 'TOD2' in the passive part."""
+    (obj.calendarNameActive, obj.seasonProfileActive, obj.weekProfileTableActive,
+     obj.dayProfileTableActive) = _calendar_part("TOD1", switches)
+    if passive:
+        (obj.calendarNamePassive, obj.seasonProfilePassive, obj.weekProfileTablePassive,
+         obj.dayProfileTablePassive) = _calendar_part("TOD2", passive)
+        obj.time = GXDateTime(activate_at)
+    return obj
+
+
+def fill_billing_schedule(obj, day=1):
+    """Billing (MD reset) on `day` of every month at 00:00."""
+    obj.target = GXDLMSScriptTable(BILLING_SCRIPT)
+    obj.executedScriptSelector = 1
+    t = GXDateTime(datetime(2000, 1, day))
+    t.skip = _WILD_DATE | DateTimeSkips.MONTH
+    obj.executionTime = [t]
+    return obj
 
 
 # ------------------------------------------------------------------ fake meter
@@ -384,9 +430,9 @@ class AvonMeter(FakeMeter):
         elif cls == 17:
             obj = GXDLMSSapAssignment(obis)
         elif cls == 20:
-            obj = GXDLMSActivityCalendar(obis)
+            obj = fill_calendar(GXDLMSActivityCalendar(obis))
         elif cls == 22:
-            obj = GXDLMSActionSchedule(obis)
+            obj = fill_billing_schedule(GXDLMSActionSchedule(obis))
         elif cls == 23:
             obj = GXDLMSHdlcSetup(obis)
         else:

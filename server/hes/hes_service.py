@@ -83,8 +83,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "dlms_worker"))
 sys.path.insert(0, HERE)
 
 from gurux_dlms import GXDateTime, GXDLMSClient, GXDLMSException, GXReplyData  # noqa: E402
-from gurux_dlms.enums import ObjectType, Unit  # noqa: E402
-from gurux_dlms.objects import GXDLMSCaptureObject  # noqa: E402
+from gurux_dlms.enums import DateTimeSkips, ObjectType, Unit  # noqa: E402
+from gurux_dlms.objects import GXDLMSActionSchedule, GXDLMSActivityCalendar, GXDLMSCaptureObject  # noqa: E402
 
 from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
 from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
@@ -93,13 +93,71 @@ from hes_cli import NAMEPLATE_LABELS, SERIAL_OBIS, SUPPORTED_CLASSES  # noqa: E4
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 14
+
+# ---- time-of-day calendar to JSON (shape: see hes_cli "time-of-day calendar") ----------
+def gx_text(v):
+    """A calendar / season / week name: text when printable, else hex."""
+    if isinstance(v, (bytes, bytearray)):
+        b = bytes(v)
+        return b.decode("ascii") if all(32 <= c < 127 for c in b) else b.hex()
+    return "" if v is None else str(v)
+
+
+def gx_hhmm(g):
+    if g is None or getattr(g, "value", None) is None:
+        return None
+    sk = g.skip or 0
+    hh = "*" if sk & DateTimeSkips.HOUR else f"{g.value.hour:02d}"
+    mm = "*" if sk & DateTimeSkips.MINUTE else f"{g.value.minute:02d}"
+    return f"{hh}:{mm}"
+
+
+def gx_ymd(g):
+    if g is None or getattr(g, "value", None) is None:
+        return None
+    sk = g.skip or 0
+    return "-".join(("*" if sk & flag else fmt.format(x)) for flag, fmt, x in (
+        (DateTimeSkips.YEAR, "{:04d}", g.value.year), (DateTimeSkips.MONTH, "{:02d}", g.value.month),
+        (DateTimeSkips.DAY, "{:02d}", g.value.day)))
+
+
+def _cal_part(name, seasons, weeks, days):
+    return {"name": gx_text(name),
+            "seasons": [{"name": gx_text(x.name), "start": gx_ymd(x.start), "week": gx_text(x.weekName)}
+                        for x in seasons or []],
+            "weeks": [{"name": gx_text(x.name), "days": [x.monday, x.tuesday, x.wednesday, x.thursday, x.friday,
+                                                         x.saturday, x.sunday]} for x in weeks or []],
+            "days": [{"id": x.dayId, "switches": sorted(
+                ({"at": gx_hhmm(a.startTime), "zone": a.scriptSelector, "script": str(a.scriptLogicalName)}
+                 for a in x.daySchedules or []), key=lambda y: y["at"] or "")} for x in days or []]}
+
+
+def calendar_json(c):
+    pas = _cal_part(c.calendarNamePassive, c.seasonProfilePassive, c.weekProfileTablePassive,
+                    c.dayProfileTablePassive)
+    at = getattr(c, "time", None)
+    at = f"{gx_ymd(at)}T{gx_hhmm(at)}" if at is not None and getattr(at, "value", None) is not None else None
+    return {"class": 20,
+            "active": _cal_part(c.calendarNameActive, c.seasonProfileActive, c.weekProfileTableActive,
+                                c.dayProfileTableActive),
+            "passive": pas if (pas["seasons"] or pas["days"]) else None,
+            "activate_at": at}
+
+
+def schedule_json(s):
+    t = getattr(s, "target", None)
+    return {"class": 22, "script": str(t.logicalName) if t is not None else None,
+            "selector": getattr(s, "executedScriptSelector", None),
+            "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
+            "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
+
+SCHEMA_VERSION = 15
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
-JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "objects": 5}
+JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "tariff": 5, "objects": 6}
 FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
 # IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
 # scaler_profile). Block load verified on the AVON meter; the others are the standard's.
@@ -608,6 +666,8 @@ class Service:
                     result = self.read_events(w, m, objects, job["params"] or {})
                 elif job["kind"] == "nameplate":
                     result = self.read_nameplate(w, m, objects)
+                elif job["kind"] == "tariff":
+                    result = self.read_tariff(w, m, objects)
                 elif job["kind"] == "objects":
                     result = self.retrying(w, lambda: self.read_objects(w))
                 else:
@@ -710,6 +770,9 @@ class Service:
             return f"objects {r['objects']} ({r['readable']} readable)"
         if kind == "nameplate":
             return (f"nameplate {r['values']} value(s)" + (f" via {r['via']}" if r.get("via") else "")
+                    + (f", {len(r['errors'])} failed" if r["errors"] else ""))
+        if kind == "tariff":
+            return (f"tariff {r['objects']} object(s)" + (", calendar changed" if r.get("changed") else "")
                     + (f", {len(r['errors'])} failed" if r["errors"] else ""))
         if kind == "events":
             return (f"events {r['events']} new" + (f", {r['alarms']} alarm(s)" if r.get("alarms") else "")
@@ -1062,6 +1125,67 @@ class Service:
                 units[o["obis"]] = u
         return {"values": len(vals), "via": via, "errors": errors, "_nameplate": (vals, units)}
 
+    # attributes of the activity calendar (class 20) and an action schedule (class 22)
+    CALENDAR_ATTRS = ((2, "calendarNameActive"), (3, "seasonProfileActive"), (4, "weekProfileTableActive"),
+                      (5, "dayProfileTableActive"), (6, "calendarNamePassive"), (7, "seasonProfilePassive"),
+                      (8, "weekProfileTablePassive"), (9, "dayProfileTablePassive"), (10, "time"))
+    SCHEDULE_ATTRS = ((2, "target"), (3, "type_"), (4, "executionTime"))
+
+    def read_tariff(self, w, m, objects):
+        """The model's 'tariff' objects: activity calendars and action schedules, attribute
+        by attribute (a passive part the meter refuses does not lose the active one)."""
+        data, errors = {}, {}
+        for o in objects:
+            if o["read_group"] != "tariff" or o["class_id"] not in (20, 22):
+                continue
+            cal = o["class_id"] == 20
+            obj = GXDLMSActivityCalendar(o["obis"]) if cal else GXDLMSActionSchedule(o["obis"])
+            got = set()
+            for idx, _ in (self.CALENDAR_ATTRS if cal else self.SCHEDULE_ATTRS):
+                try:
+                    self.retrying(w, lambda: w.read_attribute(obj, idx))
+                    got.add(idx)
+                except LinkError:
+                    raise
+                except GXDLMSException as ex:
+                    errors[f"{o['obis']}:{idx}"] = str(ex)
+                except Exception as ex:
+                    errors[f"{o['obis']}:{idx}"] = f"{type(ex).__name__}: {ex}"
+            need = {3, 4, 5} if cal else {4}
+            if need <= got:
+                data[o["obis"]] = calendar_json(obj) if cal else schedule_json(obj)
+        return {"objects": len(data), "errors": errors, "_tariff": data}
+
+    def store_tariff(self, conn, m, job, result):
+        """Merge into meter_tariff; a changed active calendar or schedule time is a
+        tariff_changed event, a new passive calendar due later a tariff_pending event."""
+        data = result["_tariff"]
+        if not data:
+            return
+        mid = m["meter_id"]
+        prev = conn.execute("SELECT data FROM meter_tariff WHERE meter_id = %s", (mid,)).fetchone()
+        old = prev["data"] if prev else {}
+        changed = [o for o, e in data.items() if o in old and
+                   (e.get("active"), e.get("times")) != (old[o].get("active"), old[o].get("times"))]
+        result["changed"] = changed
+        conn.execute("""INSERT INTO meter_tariff (meter_id, data, read_at, changed_at)
+                        VALUES (%s, %s, now(), now())
+                        ON CONFLICT (meter_id) DO UPDATE SET data = meter_tariff.data || EXCLUDED.data,
+                          read_at = now(),
+                          changed_at = CASE WHEN %s THEN now() ELSE meter_tariff.changed_at END""",
+                     (mid, Jsonb(data), bool(changed)))
+        for o in changed:
+            self.event(conn, mid, "tariff_changed", "info", f"{o}: time-of-day calendar or schedule changed",
+                       job["job_id"], {"obis": o, "old": old[o], "new": data[o]})
+        now = datetime.now(self.tz).strftime("%Y-%m-%dT%H:%M")
+        for o, e in data.items():
+            at, pas = e.get("activate_at"), e.get("passive")
+            if (e.get("class") == 20 and pas and pas.get("days") and at and "*" not in at and at > now
+                    and (o not in old or old[o].get("activate_at") != at)):
+                self.event(conn, mid, "tariff_pending", "info",
+                           f"{o}: passive calendar '{pas.get('name') or ''}' takes over at {at.replace('T', ' ')}",
+                           job["job_id"], {"obis": o, "activate_at": at, "passive": pas})
+
     @staticmethod
     def serial_text(v):
         return str(v).strip().lstrip("0") if v is not None else None
@@ -1336,6 +1460,8 @@ class Service:
             self.store_events(conn, m, job, result)
         if "_nameplate" in result:
             self.store_nameplate(conn, m, job, result)
+        if "_tariff" in result:
+            self.store_tariff(conn, m, job, result)
         with conn.cursor() as cur:
             if result.get("_readings"):
                 cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)

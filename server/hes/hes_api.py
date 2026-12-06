@@ -73,7 +73,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 14
+API_SCHEMA_VERSION = 15
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -86,7 +86,7 @@ UI_HEADERS = {
     "Cache-Control": "no-cache",
 }
 JSON_LIMIT, JSON_MAX, CSV_MAX = 1000, 10_000, 1_000_000
-READ_KINDS = ("instant", "profile", "clock", "objects", "events", "nameplate")
+READ_KINDS = ("instant", "profile", "clock", "objects", "events", "nameplate", "tariff")
 # an HES event (alias e) that still needs an operator: error / warning, not acknowledged
 OPEN_EVENT = "(e.acked_at IS NULL AND e.severity IN ('warning', 'error'))"
 
@@ -683,6 +683,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             out["latest_readings"] = [{n: cell(v) for n, v in zip(names, r)} for r in cur]
             mid, model = meter_row(conn, serial)
             out["nameplate"] = nameplate_out(conn, mid, model)
+            out["tariff"] = tariff_out(conn, mid)
         return out
 
     def nameplate_out(conn, mid, model):
@@ -697,6 +698,36 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         values = [{"obis": k, "name": names.get(k) or "", "value": v,
                    "unit": np["units"].get(k)} for k, v in sorted(np["vals"].items(), key=order)]
         return {"read_at": cell(np["read_at"]), "changed_at": cell(np["changed_at"]), "values": values}
+
+    def tariff_out(conn, mid, day=None):
+        """The meter's time-of-day calendar and schedules from the last tariff read, or None:
+        {read_at, changed_at, data (as stored), calendar: obis, today: {date, season, week,
+        day_id, zones: [{from, to, zone}]}, zone_hours: {zone: "06:00-10:00"}, pending:
+        {name, activate_at} | null, schedules: [{obis, text, times}]}."""
+        t = hes_cli.tariff_of(conn, mid)
+        if t is None:
+            return None
+        day = day or datetime.now(zone).date()
+        obis, cal = hes_cli.calendar_of(t["data"])
+        act = (cal or {}).get("active")
+        today = hes_cli.tariff_day(act, day)
+        pas = (cal or {}).get("passive")
+        return {"read_at": cell(t["read_at"]), "changed_at": cell(t["changed_at"]), "data": t["data"],
+                "calendar": obis, "today": dict(today, date=day.isoformat()) if today else None,
+                "zone_hours": {str(z): h for z, h in hes_cli.zone_hours(act).items()},
+                "pending": {"name": pas.get("name"), "activate_at": cal.get("activate_at")}
+                if pas and pas.get("days") else None,
+                "schedules": [{"obis": o, "text": hes_cli.schedule_text(e), "times": e.get("times") or []}
+                              for o, e in sorted(t["data"].items()) if e.get("class") == 22]}
+
+    @app.get("/meters/{serial}/tariff")
+    def meter_tariff(serial: str, day: Optional[date] = Query(None, alias="date",
+                                                              description="zones of this day (default today)"),
+                     _=Depends(viewer)):
+        """Time-of-day zones from the last tariff read (null: none yet)."""
+        with pool.connection() as conn:
+            mid, _model = meter_row(conn, serial)
+            return {"tariff": tariff_out(conn, mid, day)}
 
     @app.get("/meters/{serial}/nameplate")
     def meter_nameplate(serial: str, _=Depends(viewer)):

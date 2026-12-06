@@ -392,16 +392,17 @@ CREATE TABLE IF NOT EXISTS billing_current (
 -- non-roll-over, control) are read whole by 'events' jobs (the AVON meter ignores the
 -- dates of a range read) into meter_log; rows already stored are skipped. meter_events
 -- keeps the HES's own events; a new tamper / supply event raises a meter_alarm there.
--- v13 adds 'nameplate' (name plate and configuration reads)
+-- v13 adds 'nameplate' (name plate and configuration reads), v15 'tariff' (time-of-day
+-- calendar and action schedules)
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_kind_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
-  CHECK (kind IN ('instant', 'profile', 'clock', 'objects', 'events', 'nameplate'));
+  CHECK (kind IN ('instant', 'profile', 'clock', 'objects', 'events', 'nameplate', 'tariff'));
 ALTER TABLE schedules DROP CONSTRAINT IF EXISTS schedules_kind_check;
 ALTER TABLE schedules ADD CONSTRAINT schedules_kind_check
-  CHECK (kind IN ('instant', 'profile', 'clock', 'events', 'nameplate'));
+  CHECK (kind IN ('instant', 'profile', 'clock', 'events', 'nameplate', 'tariff'));
 ALTER TABLE model_objects DROP CONSTRAINT IF EXISTS model_objects_read_group_check;
 ALTER TABLE model_objects ADD CONSTRAINT model_objects_read_group_check
-  CHECK (read_group IN ('instant', 'profile', 'clock', 'events', 'nameplate'));
+  CHECK (read_group IN ('instant', 'profile', 'clock', 'events', 'nameplate', 'tariff'));
 UPDATE model_objects SET read_group = 'events'
   WHERE class_id = 7 AND obis LIKE '0.0.99.98.%' AND read_group = 'profile';
 
@@ -777,4 +778,38 @@ CREATE OR REPLACE FUNCTION obis_name(k text, mdl text) RETURNS text LANGUAGE sql
   ORDER BY x.p LIMIT 1
 $$;
 
-INSERT INTO schema_meta VALUES ('version', '14') ON CONFLICT (key) DO UPDATE SET value = '14';
+-- ---- v15: time-of-day calendar ---------------------------------------------------------
+-- 'tariff' jobs read the activity calendar (class 20, IS 15959 0.0.13.0.0.255: which
+-- tariff zone runs when; active and passive calendar, activation time) and the action
+-- schedules (class 22, 0.0.15.0.0.255: the billing date), once a week. meter_tariff keeps
+-- the latest per object as JSON (see hes_service.calendar_json); a changed active calendar
+-- or billing date is a 'tariff_changed' event, a passive calendar waiting to take over a
+-- 'tariff_pending' event. (The 'tariff' kind and read group are in the v11 checks above.)
+CREATE TABLE IF NOT EXISTS meter_tariff (
+  meter_id   bigint PRIMARY KEY REFERENCES meters ON DELETE CASCADE,
+  data       jsonb NOT NULL DEFAULT '{}',     -- {"<obis>": {calendar or schedule}}
+  read_at    timestamptz NOT NULL,
+  changed_at timestamptz NOT NULL
+);
+
+-- Once: the calendar and action schedules the meters reported in their object list
+-- become 'tariff' objects of their model (enabled), and a weekly schedule reads them.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'tariff_seeded') THEN
+    INSERT INTO model_objects (model, obis, class_id, name, read_group, enabled, sort)
+    SELECT DISTINCT ON (m.model, o.obis) m.model, o.obis, o.class_id,
+           CASE o.class_id WHEN 20 THEN 'Activity calendar' ELSE 'Action schedule' END, 'tariff', true,
+           CASE o.class_id WHEN 20 THEN 230 ELSE 231 END
+    FROM meter_objects o JOIN meters m USING (meter_id)
+    WHERE o.class_id IN (20, 22)
+    ORDER BY m.model, o.obis
+    ON CONFLICT (model, obis) DO UPDATE SET read_group = 'tariff', enabled = true;
+    INSERT INTO schedules (name, kind, every, at, spread) VALUES
+      ('tariff-weekly', 'tariff', interval '7 days', time '02:00', interval '3 hours')
+    ON CONFLICT (name) DO NOTHING;
+    INSERT INTO schema_meta VALUES ('tariff_seeded', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '15') ON CONFLICT (key) DO UPDATE SET value = '15';

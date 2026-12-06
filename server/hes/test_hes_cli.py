@@ -105,7 +105,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -177,10 +177,11 @@ else:
     check("list models counts objects and meters", code == 0 and "AVON-3P" in out)
 
     code, out, _ = run("list", "schedules")
-    check("init-db seeds the four default schedules",
+    check("init-db seeds the five default schedules",
           code == 0 and "instant-4h" in out and "after last" in out and "profile-daily" in out
           and "00:30" in out and "3h" in out and "all meters" in out and "events-6h" in out
-          and "nameplate-daily" in out and "01:00" in out and "(4 rows)" in out, out)
+          and "nameplate-daily" in out and "01:00" in out and "tariff-weekly" in out and "7d" in out
+          and "(5 rows)" in out, out)
     check("add-group", run("add-group", "pilot", "--description", "first meters")[0] == 0)
     check("duplicate group rejected", run("add-group", "pilot")[0] == 2)
     code, out, _ = run("group-add", "pilot", "9120944")
@@ -199,7 +200,7 @@ else:
                                                   "--disable")[0] == 0)
     code, out, _ = run("list", "schedules")
     check("list schedules shows target and state",
-          code == 0 and "meter 9120944" in out and "False" in out and "(5 rows)" in out)
+          code == 0 and "meter 9120944" in out and "False" in out and "(6 rows)" in out)
     code, out, _ = run("list", "groups")
     check("list groups", code == 0 and "pilot" in out and "first meters" in out)
     code, out, _ = run("group-remove", "pilot", "9120944")

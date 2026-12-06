@@ -54,7 +54,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 14", r.status_code == 200 and r.json() == {"ok": True, "schema": 14}, r.text)
+    check("health: no token needed, schema 15", r.status_code == 200 and r.json() == {"ok": True, "schema": 15}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -934,6 +934,39 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("meter detail carries the name plate",
           client.get("/meters/A1", headers=H(VIEW)).json()["nameplate"] == np)
     check("meter nameplate: unknown meter -> 404", client.get("/meters/NOPE/nameplate", headers=H(VIEW)).status_code == 404)
+    check("meter tariff: none yet -> null",
+          client.get("/meters/A1/tariff", headers=H(VIEW)).json() == {"tariff": None}
+          and client.get("/meters/A1", headers=H(VIEW)).json()["tariff"] is None)
+    sw = lambda *pairs: [{"at": a, "zone": z, "script": "0.0.10.0.100.255"} for a, z in pairs]  # noqa: E731
+    cal = {"name": "TOD1", "seasons": [{"name": "S1", "start": "*-01-01", "week": "W1"}],
+           "weeks": [{"name": "W1", "days": [1, 1, 1, 1, 1, 2, 2]}],
+           "days": [{"id": 1, "switches": sw(("06:00", 2), ("18:00", 3), ("22:00", 1))},
+                    {"id": 2, "switches": sw(("00:00", 1), ("22:00", 1))}]}
+    pas = dict(cal, name="TOD2")
+    conn.execute("""INSERT INTO meter_tariff (meter_id, data, read_at, changed_at)
+                    VALUES (%s, %s, '2026-12-06 10:00+05:30', '2026-12-01 09:00+05:30')""",
+                 (a1, json.dumps({"0.0.13.0.0.255": {"class": 20, "active": cal, "passive": pas,
+                                                     "activate_at": "2027-04-01T00:00"},
+                                  "0.0.15.0.0.255": {"class": 22, "script": "0.0.10.0.1.255", "selector": 1,
+                                                     "type": 1, "times": [{"date": "*-*-01", "time": "00:00"}]}})))
+    t = client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-12-07"}).json()["tariff"]
+    check("meter tariff: a weekday's zones (before the first switch the last zone runs on), the zone hours "
+          "every day profile agrees on, the pending calendar and the billing date",
+          t["calendar"] == "0.0.13.0.0.255" and t["today"]["date"] == "2026-12-07" and t["today"]["day_id"] == 1
+          and [(z["from"], z["to"], z["zone"]) for z in t["today"]["zones"]]
+          == [("00:00", "06:00", 1), ("06:00", "18:00", 2), ("18:00", "22:00", 3), ("22:00", "24:00", 1)]
+          and t["zone_hours"] == {} and t["pending"] == {"name": "TOD2", "activate_at": "2027-04-01T00:00"}
+          and t["schedules"] == [{"obis": "0.0.15.0.0.255", "text": "day 1 of every month at 00:00",
+                                  "times": [{"date": "*-*-01", "time": "00:00"}]}]
+          and t["read_at"].startswith("2026-12-06T10:00") and t["changed_at"].startswith("2026-12-01T09:00"), t)
+    t = client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-12-12"}).json()["tariff"]
+    check("meter tariff: a Saturday uses day profile 2",
+          t["today"]["day_id"] == 2 and [z["zone"] for z in t["today"]["zones"]] == [1, 1], t)
+    check("meter detail carries the tariff with today's zones",
+          client.get("/meters/A1", headers=H(VIEW)).json()["tariff"]["calendar"] == "0.0.13.0.0.255")
+    check("meter tariff: bad date -> 422, unknown meter -> 404",
+          client.get("/meters/A1/tariff", headers=H(VIEW), params={"date": "2026-13-01"}).status_code == 422
+          and client.get("/meters/NOPE/tariff", headers=H(VIEW)).status_code == 404)
     r = client.get("/meters/A1/daily", headers=H(VIEW), params={"from": "2026-12-01"})
     check("meter daily: daily profile in range", [x["ts"][:10] for x in r.json()["items"]] == ["2026-12-02", "2026-12-01"], r.text)
 

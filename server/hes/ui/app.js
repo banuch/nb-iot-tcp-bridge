@@ -967,7 +967,7 @@ async function viewDashboard() {
         : empty('No reads finished in these days.', '', 'chart'), null, 'span-6');
 
     const KIND = { instant: 'Instant values', profile: 'Load profile', events: 'Event logs', nameplate: 'Name plate',
-      clock: 'Clock', objects: 'Object list' };
+      tariff: 'Tariff zones', clock: 'Clock', objects: 'Object list' };
     const perfCard = card('Polling performance by read type', `Reads finished · ${rangeLabel}`, jobs.kinds.length ? table([
       ['Read type', k => KIND[k.kind] || k.kind], ['Successful', k => fmtNum(k.done), 'num'], ['Failed', k => fmtNum(k.failed), 'num'],
       ['Success rate', k => {
@@ -1056,7 +1056,7 @@ function csvBtn(onclick) {
 }
 
 const READ_KIND_OPTIONS = [['instant', 'Instant values'], ['profile', 'Load profile'], ['events', 'Event logs'],
-  ['nameplate', 'Name plate'], ['clock', 'Clock'], ['objects', 'Object list']];
+  ['nameplate', 'Name plate'], ['tariff', 'Tariff zones'], ['clock', 'Clock'], ['objects', 'Object list']];
 const readKindLabel = k => (READ_KIND_OPTIONS.find(o => o[0] === k) || [k, k])[1].toLowerCase();
 
 async function viewMeters() {
@@ -1440,7 +1440,7 @@ async function meterOverview(ctx) {
   await load();
   ctx.live(load);
   const more = (label, id) => h('button', { type: 'button', class: 'link small', onclick: () => ctx.show(id) }, label);
-  return h('div', {}, status, nameplatePanel(ctx), await clockPanel(ctx),
+  return h('div', {}, status, nameplatePanel(ctx), tariffPanel(ctx), await clockPanel(ctx),
     h('div', { class: 'grid-2' },
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent jobs'), more('All jobs', 'jobs')), jobsWrap),
       h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Recent events'), more('All events', 'events')), evWrap)));
@@ -1460,6 +1460,55 @@ function nameplatePanel(ctx) {
   return h('section', { class: 'panel' }, head, h('dl', { class: 'kv' }, np.values.flatMap(v => [
     h('dt', { title: v.obis }, v.name || v.obis),
     h('dd', {}, String(v.value), unit(v) ? h('span', { class: 'muted' }, ' ' + unit(v)) : null)])));
+}
+
+// time-of-day zones (IS 15959 activity calendar, tariff jobs once a week). Zone n wears
+// categorical slot n (--zone-n); labels, a legend and a table carry it too, never colour alone.
+const zoneCls = z => 'zone-' + (z >= 1 && z <= 8 ? z : 'x');
+const hhmm = t => { const [a, b] = t.split(':').map(Number); return a * 60 + b; };
+function zoneBar(zones) {
+  const bar = h('div', { class: 'zone-bar', role: 'img',
+    'aria-label': zones.map(z => `zone ${z.zone} ${z.from} to ${z.to}`).join(', ') },
+  zones.map(z => {
+    const mins = hhmm(z.to) - hhmm(z.from);
+    return h('span', { class: 'zone-seg ' + zoneCls(z.zone), style: `flex-grow:${mins}`,
+      onmousemove: e => showTip(e, `Zone ${z.zone}`, [[zoneCls(z.zone), 'Hours', `${z.from}–${z.to}`]]),
+      onmouseleave: hideTip }, mins >= 90 ? 'Z' + z.zone : '');
+  }));
+  const ticks = h('div', { class: 'zone-ticks small muted' }, ['00', '06', '12', '18', '24'].map(t => h('span', {}, t)));
+  return [bar, ticks];
+}
+function tariffPanel(ctx) {
+  const t = ctx.m.tariff;
+  const head = h('div', { class: 'panel-head' }, h('h2', {}, 'Tariff zones'),
+    t ? h('span', { class: 'small muted' }, `read ${fmtTime(t.read_at)} · last changed ${fmtTime(t.changed_at)}`) : null);
+  if (!t) {
+    return h('section', { class: 'panel' }, head, empty('No tariff calendar read yet',
+      can('operator') ? 'Choose "Tariff zones" next to Read now.' : 'It is read once a week.', 'inbox'));
+  }
+  const cal = t.calendar ? t.data[t.calendar] : null;
+  const act = cal?.active;
+  const day = t.today;
+  const zones = day ? [...new Set(day.zones.map(z => z.zone))].sort((a, b) => a - b) : [];
+  const facts = h('dl', { class: 'kv' },
+    h('dt', {}, 'Calendar'), h('dd', {}, act ? (act.name || h('span', { class: 'muted' }, 'no name')) :
+      h('span', { class: 'muted' }, 'the meter did not answer for its calendar')),
+    day ? [h('dt', {}, 'Today'), h('dd', {}, `${day.date} · season ${day.season || '?'} · week ${day.week || '?'} · day profile ${day.day_id}`)] : null,
+    h('dt', {}, 'Billing date'), h('dd', {}, t.schedules.length ? t.schedules.map(x => x.text).join('; ') :
+      h('span', { class: 'muted' }, 'not read')),
+    h('dt', {}, 'Next calendar'), h('dd', {}, t.pending ? [badge('pending', 'warn'), ` ${t.pending.name || 'no name'} from ` +
+      (t.pending.activate_at || '?')] : h('span', { class: 'muted' }, 'none waiting')));
+  const today = day ? [legend(zones.map(z => [zoneCls(z), `Zone ${z}`])), ...zoneBar(day.zones),
+    table([['From', z => z.from], ['To', z => z.to], ['Zone', z => 'Zone ' + z.zone],
+      ['Every day', z => t.zone_hours[z.zone] ? t.zone_hours[z.zone] : h('span', { class: 'muted' }, 'differs by day')]], day.zones)]
+    : empty('No zones for today', 'The calendar does not say which day profile applies today.', 'chart');
+  const details = act ? h('details', { class: 'tariff-details' }, h('summary', {}, 'Seasons, weeks and day profiles'),
+    table([['Season', x => x.name], ['Starts', x => x.start], ['Week', x => x.week]], act.seasons || [], 'No seasons.'),
+    table([['Week', x => x.name], ...['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d, i) => [d, x => String(x.days[i])])],
+      act.weeks || [], 'No weeks.'),
+    table([['Day profile', x => String(x.id)], ['Switches', x => x.switches.map(s => `${s.at} zone ${s.zone}`).join(' · '), 'wrap']],
+      act.days || [], 'No day profiles.')) : null;
+  return h('section', { class: 'panel' }, head, facts, today, details);
 }
 
 // meter clock: offset at the last check, jumps, offset over 7 days. The HES never writes the
@@ -1799,7 +1848,9 @@ async function meterBilling(ctx) {
       const [, , , d] = obisParts(k);
       (k.startsWith('1.') && d === 8 ? grp.energy : k.startsWith('1.') && d === 6 ? grp.md : grp.other).push(k);
     }
-    const kv = list => h('dl', { class: 'kv' }, list.flatMap(k => [h('dt', { title: k }, chanName(k)),
+    const hours = ctx.m.tariff?.zone_hours || {};
+    const zoneLabel = k => { const e = obisParts(k)[4]; return k.startsWith('1.') && e && hours[e] ? ` (${hours[e]})` : ''; };
+    const kv = list => h('dl', { class: 'kv' }, list.flatMap(k => [h('dt', { title: k }, chanName(k) + zoneLabel(k)),
       h('dd', {}, fmtReg(r, k), r.vals[k + ':5'] !== undefined ? h('span', { class: 'muted small' },
         r.vals[k + ':5'] ? ' at ' + fmtTime(r.vals[k + ':5']) : ' (no demand)') : null)]));
     detail.replaceChildren(...[h('div', { class: 'grid-2' },
@@ -2797,7 +2848,7 @@ async function viewSchedule(name) {
   const f = {
     name: h('input', { value: isNew ? '' : name, disabled: !isNew, required: true }),
     kind: select([['instant', 'instant'], ['profile', 'profile'], ['events', 'events'], ['nameplate', 'nameplate'],
-      ['clock', 'clock']], s.kind),
+      ['tariff', 'tariff'], ['clock', 'clock']], s.kind),
     every: h('input', { value: s.every, required: true, placeholder: '15m, 4h, 1d' }),
     at: h('input', { type: 'time', value: s.at || '' }),
     spread: h('input', { value: s.at && s.spread !== '0s' ? s.spread : '', placeholder: 'e.g. 3h' }),
