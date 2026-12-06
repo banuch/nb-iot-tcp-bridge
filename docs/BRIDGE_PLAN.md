@@ -67,6 +67,8 @@ The same firmware can instead **listen** for the head end. A build flag picks th
 | `port 4059` | NVS `listen_port` (default 4059) |
 | `allow <ip>[,<ip>]` / `allow *` | NVS `allow_ip` (default: banuch's IPv6) |
 | `restart` | restart the board |
+| `hold` / `run` | pause / resume the bridge (modem left alone, for debugging) |
+| `at <AT command>` | send one AT command to the modem, print its lines for 5 s |
 
 - **Listener.** After attach, the board runs `AT+QIOPEN=1,1,"TCP LISTENER","::",0,<port>,0,1`. If that bind address fails, it tries `::1`, then `127.0.0.1`.
 - **Accepting a call.** The board waits for `+QIURC: "incoming",<id>,1,<ip>,<port>`. A caller that is not in the allow list is closed. There is one session at a time, so a second caller is closed too.

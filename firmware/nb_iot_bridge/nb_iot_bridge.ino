@@ -34,6 +34,7 @@
 //         recovery ladder) when it is gone. No HELLO / boot report is sent.
 //    USB serial commands: show | mode client|server | port <n> |
 //         allow <ip,ip|*> | restart   (saved in NVS, the board restarts)
+//         debug: hold | run (pause the bridge) | at <AT command>
 //
 //  Client mode: device dials OUT to the bridge broker (server/bridge_broker.js):
 //    broker -> {"type":"CHALLENGE","nonce":"<hex>"}\n
@@ -133,6 +134,7 @@ String   allowIp    = ALLOW_IP;
 HardwareSerial &MODEM = Serial1;
 HardwareSerial Meter(2);
 
+bool     held        = false;   // "hold" command: bridge paused, modem left alone (debug)
 bool     linkUp      = false;   // client: TCP open + authenticated; server: a caller is connected
 int      sockId      = 0;       // data socket (connectID) for QIRD / QISEND / QICLOSE
 bool     listening   = false;   // server mode: listener open
@@ -233,6 +235,17 @@ void serialCommands() {
     Preferences p;
     bool saved = false;
     if (l == "show") { showConfig(); continue; }
+    if (l == "hold") { held = true; LOG.println("[CFG] bridge on hold - \"run\" resumes"); continue; }
+    if (l == "run")  { held = false; LOG.println("[CFG] bridge running"); continue; }
+    if (l.startsWith("at ") || l.startsWith("AT")) {   // modem passthrough (debug): print every line for 5 s
+      String c = l.startsWith("at ") ? arg : l;
+      LOG.println("[AT] > " + c);
+      MODEM.print(c); MODEM.print("\r\n");
+      String r;
+      uint32_t t0 = millis();
+      while (millis() - t0 < 5000) if (readLine(r, 5000 - (millis() - t0))) LOG.println("[AT] < " + r);
+      continue;
+    }
     if (l == "restart") { LOG.println("[CFG] restarting"); delay(200); ESP.restart(); }
     if (l.startsWith("mode ") && (arg == "client" || arg == "server")) {
       if (p.begin("amr_cfg", false)) { saved = p.putString("link_mode", arg) > 0; p.end(); }
@@ -241,7 +254,7 @@ void serialCommands() {
     } else if (l.startsWith("allow ") && arg.length()) {
       if (p.begin("amr_cfg", false)) { saved = p.putString("allow_ip", arg) > 0; p.end(); }
     } else {
-      LOG.println("[CFG] commands: show | mode client|server | port <n> | allow <ip,ip|*> | restart");
+      LOG.println("[CFG] commands: show | mode client|server | port <n> | allow <ip,ip|*> | restart | hold | run | at <AT command>");
       continue;
     }
     if (!saved) { LOG.println("[CFG] NVS write failed"); continue; }
@@ -856,6 +869,7 @@ void clientLoop() {
 void loop() {
   feed();
   serialCommands();
+  if (held) { delay(10); return; }
   if (linkMode == MODE_SERVER) serverLoop();
   else clientLoop();
 }
