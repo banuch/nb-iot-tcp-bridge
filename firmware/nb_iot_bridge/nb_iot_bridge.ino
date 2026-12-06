@@ -24,16 +24,22 @@
 //
 //  Link mode (build flag LINK_MODE, NVS "amr_cfg" key link_mode wins):
 //    client (0, default): the device dials OUT to the broker, below.
-//    server (1): the BC65 listens on LISTEN_PORT (default 4059, DLMS) and
-//         the head end dials IN to the board's IPv6 address (logged at every
-//         attach). No handshake: only callers in the allow list (ALLOW_IP /
-//         NVS allow_ip, comma separated, "*" = anyone) are kept, one session
-//         at a time; the bytes go straight to the meter. A session ends when
-//         the caller hangs up or after SESSION_IDLE_MS; the listener stays.
-//         The listener is checked every LINK_CHECK_MS and reopened (same
-//         recovery ladder) when it is gone. No HELLO / boot report is sent.
+//    server (1, UDP): the BC65 cannot run a TCP listener (+CME ERROR 53 on
+//         BC65PBR02A02), so the board opens one UDP socket on LISTEN_PORT
+//         (default 4059) tied to the peer PEER_IP:PEER_PORT (default the
+//         broker, UDP 5000). The peer sends HDLC in datagrams at any time
+//         (Jio delivers them unasked); they go to the meter, and the meter's
+//         reply (BRIDGE_SILENCE_MS) goes back as datagrams of <= QSEND_MAX B.
+//         Every ANNOUNCE_MS (and at open) the board sends one JSON line:
+//           {"type":"BRIDGE_ANNOUNCE","deviceId":"..","ip":"<board ip>",
+//            "port":4059,"boot_id":"<8 hex>","seq":N,"boot":{...},
+//            "signature":HMAC-SHA256(secret, deviceId|boot_id|seq|ip)}
+//         boot_id is random per ESP32 start and seq counts up, so the broker
+//         can refuse replays; the broker learns the board's address from it.
+//         The socket is checked every LINK_CHECK_MS and reopened (same
+//         recovery ladder) when it is gone.
 //    USB serial commands: show | mode client|server | port <n> |
-//         allow <ip,ip|*> | restart   (saved in NVS, the board restarts)
+//         peer <ip> [port] | restart   (saved in NVS, the board restarts)
 //         ip (print the board address) | debug: hold | run | at <AT command>
 //
 //  Client mode: device dials OUT to the bridge broker (server/bridge_broker.js):
@@ -62,7 +68,6 @@
 #include <mbedtls/md.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
-#include <lwip/sockets.h>   // inet_pton (allow-list compare)
 
 // ---------------- Bridge broker --------------------------------------
 #define BRIDGE_HOST "2401:c080:2400:1480:5400:6ff:fe3d:7402"   // banuch (Vultr), IPv4 65.20.77.137
@@ -77,12 +82,14 @@
 #define LINK_MODE MODE_CLIENT
 #endif
 #ifndef LISTEN_PORT
-#define LISTEN_PORT 4059   // server mode: local TCP port (IANA DLMS/COSEM)
+#define LISTEN_PORT 4059   // server mode: the board's local UDP port
 #endif
-#ifndef ALLOW_IP
-#define ALLOW_IP BRIDGE_HOST   // server mode: callers kept (banuch), "*" = anyone
+#ifndef PEER_IP
+#define PEER_IP BRIDGE_HOST    // server mode: the only peer (broker, UDP)
 #endif
-#define LISTEN_ID 1        // server mode: listener connectID (client mode uses 0)
+#ifndef PEER_PORT
+#define PEER_PORT BRIDGE_PORT  // server mode: broker UDP port (same number as its TCP device port)
+#endif
 
 // Default credentials: secrets.h (git-ignored, copy from secrets.example.h).
 // Must match the device entry in server/devices.json.
@@ -95,7 +102,8 @@ String DEVICE_ID     = BRIDGE_DEVICE_ID;
 String SHARED_SECRET = BRIDGE_SHARED_SECRET;
 uint8_t  linkMode   = LINK_MODE;
 uint16_t listenPort = LISTEN_PORT;
-String   allowIp    = ALLOW_IP;
+String   peerIp     = PEER_IP;
+uint16_t peerPort   = PEER_PORT;
 
 // ---------------- Pins (ESP32-S3 AMR board) ---------------------------
 #define MODEM_TX_PIN 17
@@ -128,7 +136,7 @@ String   allowIp    = ALLOW_IP;
 #define REG_WAIT_MS         180000UL      // network registration (NB-IoT search can take > 2 min)
 #define WDT_TIMEOUT_MS      120000UL      // no progress this long -> ESP32 restart
 #define LINK_CHECK_MS       120000UL      // quiet link: ask the modem for the socket state
-#define SESSION_IDLE_MS     (5UL * 60UL * 1000UL)  // server mode: drop a quiet caller
+#define ANNOUNCE_MS         120000UL      // server mode: signed announce to the peer
 
 #define LOG Serial
 HardwareSerial &MODEM = Serial1;
@@ -136,12 +144,8 @@ HardwareSerial Meter(2);
 
 bool     held        = false;   // "hold" command: bridge paused, modem left alone (debug)
 String   myIp        = "";      // board's IP address (AT+CGPADDR), the one to dial in server mode
-bool     linkUp      = false;   // client: TCP open + authenticated; server: a caller is connected
+bool     linkUp      = false;   // client: TCP open + authenticated; server: UDP socket open
 int      sockId      = 0;       // data socket (connectID) for QIRD / QISEND / QICLOSE
-bool     listening   = false;   // server mode: listener open
-bool     listenLost  = false;   // server mode: listener closed / data context dropped
-int      incoming[4] = { -1, -1, -1, -1 };   // server mode: callers waiting for accept()
-String   incomingIp[4];
 bool     dataPending = false;   // +QIURC "recv" seen
 bool     peerClosed  = false;   // +QIURC "closed" seen
 bool     pdpLost     = false;   // +QIURC "pdpdeact" seen: re-attach before the next open
@@ -150,7 +154,8 @@ uint32_t lastTraffic = 0;
 uint32_t lastCheck   = 0;       // last AT+QISTATE while the link is up
 uint32_t txBytes = 0, rxBytes = 0;
 // since boot, sent in the HELLO
-uint32_t sessions = 0, rejected = 0;     // server mode
+uint32_t annSeq = 0, lastAnnounce = 0;   // server mode
+char     bootId[9] = "00000000";         // server mode: random per ESP32 start
 uint32_t logins = 0, openFailsTotal = 0, reattaches = 0, modemRestarts = 0;
 const char *bootReason = "unknown";
 
@@ -201,7 +206,7 @@ void loadCredentials() {
   LOG.println("[WARN] No NVS credentials - using sketch defaults");
 }
 
-// Link mode, listen port and allow list: NVS wins over the build flags.
+// Link mode, listen port and peer: NVS wins over the build flags.
 void loadLinkConfig() {
   Preferences p;
   if (!p.begin("amr_cfg", true)) return;
@@ -210,15 +215,17 @@ void loadLinkConfig() {
   else if (m == "client") linkMode = MODE_CLIENT;
   uint16_t port = p.getUShort("listen_port", 0);
   if (port) listenPort = port;
-  String a = p.getString("allow_ip", "");
-  if (a.length()) allowIp = a;
+  String a = p.getString("peer_ip", "");
+  if (a.length()) peerIp = a;
+  uint16_t pp = p.getUShort("peer_port", 0);
+  if (pp) peerPort = pp;
   p.end();
 }
 
 void showConfig() {
   LOG.printf("[NET] IP address: %s\n", myIp.length() ? myIp.c_str() : "none yet (not attached)");
   LOG.printf("[CFG] mode %s, device %s\n", linkMode == MODE_SERVER ? "server" : "client", DEVICE_ID.c_str());
-  if (linkMode == MODE_SERVER) LOG.printf("[CFG] listen port %u, allow %s\n", listenPort, allowIp.c_str());
+  if (linkMode == MODE_SERVER) LOG.printf("[CFG] UDP port %u, peer [%s]:%u\n", listenPort, peerIp.c_str(), peerPort);
   else LOG.printf("[CFG] broker [%s]:%d\n", BRIDGE_HOST, BRIDGE_PORT);
 }
 
@@ -254,10 +261,17 @@ void serialCommands() {
       if (p.begin("amr_cfg", false)) { saved = p.putString("link_mode", arg) > 0; p.end(); }
     } else if (l.startsWith("port ") && arg.toInt() > 0 && arg.toInt() < 65536) {
       if (p.begin("amr_cfg", false)) { saved = p.putUShort("listen_port", (uint16_t)arg.toInt()) > 0; p.end(); }
-    } else if (l.startsWith("allow ") && arg.length()) {
-      if (p.begin("amr_cfg", false)) { saved = p.putString("allow_ip", arg) > 0; p.end(); }
+    } else if (l.startsWith("peer ") && arg.length()) {      // peer <ip> [port]
+      String ip = arg, port = "";
+      int sp = arg.indexOf(' ');
+      if (sp > 0) { ip = arg.substring(0, sp); port = arg.substring(sp + 1); port.trim(); }
+      if (p.begin("amr_cfg", false)) {
+        saved = p.putString("peer_ip", ip) > 0;
+        if (saved && port.toInt() > 0 && port.toInt() < 65536) saved = p.putUShort("peer_port", (uint16_t)port.toInt()) > 0;
+        p.end();
+      }
     } else {
-      LOG.println("[CFG] commands: show | mode client|server | port <n> | allow <ip,ip|*> | restart | ip | hold | run | at <AT command>");
+      LOG.println("[CFG] commands: show | mode client|server | port <n> | peer <ip> [port] | restart | ip | hold | run | at <AT command>");
       continue;
     }
     if (!saved) { LOG.println("[CFG] NVS write failed"); continue; }
@@ -267,32 +281,9 @@ void serialCommands() {
   }
 }
 
-// Is this caller in the allow list? IPv6 is compared as an address, so
-// "2401:c080::1" matches "2401:C080:0000:...:0001".
-bool ipAllowed(String ip) {
-  ip.replace("\"", "");
-  ip.trim();
-  struct in6_addr want6, got6;
-  bool got6ok = inet_pton(AF_INET6, ip.c_str(), &got6) == 1;
-  int from = 0;
-  while (from <= (int)allowIp.length()) {
-    int comma = allowIp.indexOf(',', from);
-    if (comma < 0) comma = allowIp.length();
-    String a = allowIp.substring(from, comma);
-    a.trim();
-    from = comma + 1;
-    if (!a.length()) continue;
-    if (a == "*") return true;
-    if (got6ok && inet_pton(AF_INET6, a.c_str(), &want6) == 1) {
-      if (memcmp(&want6, &got6, sizeof(got6)) == 0) return true;
-    } else if (a.equalsIgnoreCase(ip)) return true;
-  }
-  return false;
-}
-
 // ---------------- Modem line I/O ------------------------------------
 // Every line read from the modem goes through here so URCs are never lost.
-// connectID after the URC name: +QIURC: "recv",<id> / "closed",<id> / "incoming",<id>,...
+// connectID after the URC name: +QIURC: "recv",<id>[,"buff full"] / "closed",<id>
 int urcId(const String &l) {
   int c = l.indexOf(',');
   return c > 0 ? l.substring(c + 1).toInt() : -1;
@@ -300,29 +291,8 @@ int urcId(const String &l) {
 
 void handleUrc(const String &l) {
   if (l.startsWith("+QIURC: \"recv\""))   { if (urcId(l) == sockId) dataPending = true; return; }
-  if (l.startsWith("+QIURC: \"closed\"")) {
-    int id = urcId(l);
-    if (linkMode == MODE_SERVER && id == LISTEN_ID) { listenLost = true; LOG.println("[TCP] listener closed"); return; }
-    if (id == sockId && (linkMode == MODE_CLIENT || linkUp)) { peerClosed = true; LOG.println("[TCP] closed by peer"); }
-    return;
-  }
-  if (l.startsWith("+QIURC: \"pdpdeact\"")) {
-    pdpLost = peerClosed = true;
-    if (linkMode == MODE_SERVER) listenLost = true;
-    LOG.println("[MDM] data context dropped by the network");
-    return;
-  }
-  // +QIURC: "incoming",<connectID>,<serverID>,<remoteIP>,<remote_port>  (server mode)
-  if (l.startsWith("+QIURC: \"incoming full\"")) { LOG.println("[TCP] incoming refused: modem has no free socket"); return; }
-  if (l.startsWith("+QIURC: \"incoming\"")) {
-    int c1 = l.indexOf(','), c2 = l.indexOf(',', c1 + 1), c3 = l.indexOf(',', c2 + 1), c4 = l.lastIndexOf(',');
-    if (c1 < 0 || c2 < 0 || c3 < 0) return;
-    int id = l.substring(c1 + 1).toInt();
-    String ip = c4 > c3 ? l.substring(c3 + 1, c4) : l.substring(c3 + 1);
-    for (int i = 0; i < 4; i++) if (incoming[i] < 0) { incoming[i] = id; incomingIp[i] = ip; return; }
-    LOG.println("[TCP] incoming queue full - caller left open");   // closed at the next listener check
-    return;
-  }
+  if (l.startsWith("+QIURC: \"closed\"")) { if (urcId(l) == sockId) { peerClosed = true; LOG.println("[TCP] closed by peer"); } return; }
+  if (l.startsWith("+QIURC: \"pdpdeact\"")) { pdpLost = peerClosed = true; LOG.println("[MDM] data context dropped by the network"); return; }
 }
 
 bool readLine(String &out, uint32_t timeoutMs) {
@@ -588,6 +558,17 @@ bool tcpSend(const uint8_t *d, size_t n) {
   return true;
 }
 
+// Boot report (HELLO and announce): why the ESP32 last started, seconds since,
+// logins since (1 = first after the restart) and recovery counts.
+String bootJson(uint32_t login) {
+  char boot[200];
+  snprintf(boot, sizeof(boot), "{\"reason\":\"%s\",\"uptime_s\":%lu,\"login\":%lu,\"open_fails\":%lu,"
+           "\"reattaches\":%lu,\"modem_restarts\":%lu}", bootReason, (unsigned long)(millis() / 1000),
+           (unsigned long)login, (unsigned long)openFailsTotal, (unsigned long)reattaches,
+           (unsigned long)modemRestarts);
+  return String(boot);
+}
+
 // Challenge / HELLO handshake.
 bool authenticate() {
   uint8_t buf[256];
@@ -609,14 +590,9 @@ bool authenticate() {
   if (p < 0) { LOG.println("[AUTH] no challenge: " + ch); return false; }
   String nonce = ch.substring(p + 9, ch.indexOf('"', p + 9));
 
-  char boot[200];
-  snprintf(boot, sizeof(boot), "{\"reason\":\"%s\",\"uptime_s\":%lu,\"login\":%lu,\"open_fails\":%lu,"
-           "\"reattaches\":%lu,\"modem_restarts\":%lu}", bootReason, (unsigned long)(millis() / 1000),
-           (unsigned long)(logins + 1), (unsigned long)openFailsTotal, (unsigned long)reattaches,
-           (unsigned long)modemRestarts);
   String hello = "{\"type\":\"BRIDGE_HELLO\",\"deviceId\":\"" + DEVICE_ID +
                  "\",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + nonce) +
-                 "\",\"boot\":" + boot + "}\n";
+                 "\",\"boot\":" + bootJson(logins + 1) + "}\n";
   if (!tcpSend((const uint8_t *)hello.c_str(), hello.length())) return false;
 
   n = 0;
@@ -662,14 +638,14 @@ void pumpTcpToMeter() {
     Meter.write(b, n);
     rxBytes += n;
     lastTraffic = millis();
-    LOG.printf("[BRIDGE] TCP->meter %d B\n", n);
+    LOG.printf("[BRIDGE] net->meter %d B\n", n);
   }
 }
 
 void pumpMeterToTcp() {
   while (Meter.available() && mlen < sizeof(mbuf)) { mbuf[mlen++] = Meter.read(); mlast = millis(); }
   if (mlen && (millis() - mlast >= BRIDGE_SILENCE_MS || mlen == sizeof(mbuf))) {
-    LOG.printf("[BRIDGE] meter->TCP %u B\n", (unsigned)mlen);
+    LOG.printf("[BRIDGE] meter->net %u B\n", (unsigned)mlen);
     if (!tcpSend(mbuf, mlen)) peerClosed = true;
     txBytes += mlen;
     mlen = 0;
@@ -709,7 +685,7 @@ void setup() {
   loadCredentials();
   loadLinkConfig();
   showConfig();
-  if (linkMode == MODE_SERVER) sockId = -1;          // no caller yet
+  snprintf(bootId, sizeof(bootId), "%08lx", (unsigned long)esp_random());
   LOG.println("[CFG] type \"help\" for commands");
 }
 
@@ -732,7 +708,7 @@ void recover() {
   }
 }
 
-// Socket state from AT+QISTATE=1,<id>: 2 = connected, 3 = listening, other = not usable,
+// Socket state from AT+QISTATE=1,<id>: 2 = connected (TCP) / open (UDP), other = not usable,
 // SOCK_GONE = no +QISTATE line (no socket), SOCK_UNKNOWN = ERROR / no answer (proves nothing).
 #define SOCK_GONE    -1
 #define SOCK_UNKNOWN -2
@@ -759,103 +735,55 @@ void linkCheck() {
   peerClosed = true;
 }
 
-// ---------------- Server mode ------------------------------------------
-// Listener bind address: the BC65 manual's IPv4 example is 127.0.0.1; with
-// protocol_type 1 (IPv6) it may want an IPv6 one. Try each, keep what works.
-const char *LISTEN_ADDRS[] = { "::", "::1", "127.0.0.1" };
-int listenAddr = 0;
-
-bool listenOpen() {
-  listenLost = false;
-  for (int i = 0; i < 4; i++) incoming[i] = -1;
-  closeSock(LISTEN_ID, 3000);
-  for (int tries = 0; tries < 3; tries++) {
-    char cmd[96];
-    snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,%d,\"TCP LISTENER\",\"%s\",0,%u,0,1", LISTEN_ID, LISTEN_ADDRS[listenAddr], listenPort);
-    LOG.printf("[TCP] %s\n", cmd);
-    MODEM.print(cmd); MODEM.print("\r\n");
-    String hit;
-    if (waitLine(5000, "OK", "ERROR") == 0 && waitLine(QIOPEN_WAIT_MS, "+QIOPEN:", nullptr, nullptr, &hit) == 0) {
-      if (hit.startsWith("+QIOPEN: 1,0")) {
-        listening = true;
-        lastCheck = millis();
-        LOG.printf("[TCP] listening - dial [%s]:%u\n", myIp.c_str(), listenPort);
-        return true;
-      }
-      LOG.println("[TCP] listener failed: " + hit);
-    } else LOG.println("[TCP] listener: no result");
-    closeSock(LISTEN_ID, 3000);
-    listenAddr = (listenAddr + 1) % 3;                // next bind address
-  }
-  return false;
+// ---------------- Server mode (UDP) -----------------------------------
+// Signed announce to the peer: the broker learns the board's address and
+// sees it online; a lost announce only delays that.
+bool announce() {
+  lastAnnounce = millis();
+  annSeq++;
+  String seq = String(annSeq);
+  String msg = "{\"type\":\"BRIDGE_ANNOUNCE\",\"deviceId\":\"" + DEVICE_ID + "\",\"ip\":\"" + myIp +
+               "\",\"port\":" + String(listenPort) + ",\"boot_id\":\"" + bootId + "\",\"seq\":" + seq +
+               ",\"boot\":" + bootJson(logins) +
+               ",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + bootId + "|" + seq + "|" + myIp) + "\"}\n";
+  bool ok = tcpSend((const uint8_t *)msg.c_str(), msg.length());
+  LOG.printf("[UDP] announce %lu %s\n", (unsigned long)annSeq, ok ? "sent" : "FAILED");
+  if (!ok) peerClosed = true;
+  return ok;
 }
 
-void sessionEnd(const char *why) {
-  LOG.printf("[BRIDGE] session %s (tx %lu B, rx %lu B)\n", why, (unsigned long)txBytes, (unsigned long)rxBytes);
-  tcpClose();
-  digitalWrite(METER_DTR_PIN, !DTR_ACTIVE);
-  peerClosed = dataPending = false;
-  sockId = -1;                                        // no caller
-}
-
-// Take the callers the listener reported: keep one allowed caller, close the rest.
-void acceptCallers() {
-  for (int i = 0; i < 4; i++) {
-    if (incoming[i] < 0) continue;
-    int id = incoming[i];
-    String ip = incomingIp[i];
-    incoming[i] = -1;
-    if (!ipAllowed(ip)) {
-      rejected++;
-      LOG.printf("[TCP] caller %s not allowed - closed\n", ip.c_str());
-      closeSock(id);
-      continue;
-    }
-    if (linkUp) {
-      LOG.printf("[TCP] caller %s refused - session busy\n", ip.c_str());
-      closeSock(id);
-      continue;
-    }
-    sockId = id;
-    linkUp = true;
-    peerClosed = false;
-    dataPending = true;                               // bytes may have come before the accept
-    mlen = 0;
-    while (Meter.available()) Meter.read();           // stale meter bytes belong to nobody
-    txBytes = rxBytes = 0;
-    sessions++;
-    lastTraffic = lastCheck = millis();
-    digitalWrite(METER_DTR_PIN, DTR_ACTIVE);
-    LOG.printf("[BRIDGE] session %lu from %s (socket %d) - transparent mode\n", (unsigned long)sessions, ip.c_str(), id);
+// One UDP socket: local port listenPort, tied to the peer.
+bool udpOpen() {
+  dataPending = peerClosed = false;
+  closeSock(sockId, 3000);
+  char cmd[128];
+  snprintf(cmd, sizeof(cmd), "AT+QIOPEN=1,%d,\"UDP\",\"%s\",%u,%u,0,1", sockId, peerIp.c_str(), peerPort, listenPort);
+  LOG.printf("[UDP] %s\n", cmd);
+  MODEM.print(cmd); MODEM.print("\r\n");
+  if (waitLine(5000, "OK", "ERROR") != 0) { LOG.println("[UDP] open refused"); return false; }
+  String hit, want = "+QIOPEN: " + String(sockId) + ",0";
+  if (waitLine(QIOPEN_WAIT_MS, "+QIOPEN:", nullptr, nullptr, &hit) != 0 || !hit.startsWith(want)) {
+    LOG.println("[UDP] open failed: " + hit);
+    closeSock(sockId, 5000);
+    return false;
   }
-}
-
-// Listener health: reopen it when the modem no longer has it. Sockets the
-// queue could not hold are closed here too.
-void listenCheck() {
-  lastCheck = millis();
-  int state = sockState(LISTEN_ID);
-  if (state != 3 && state != SOCK_UNKNOWN) {
-    LOG.printf("[TCP] listener check: %s - reopening\n", state == SOCK_GONE ? "gone" : "not listening");
-    listenLost = true;
-    return;
-  }
-  for (int id = 0; id < 5; id++) {                    // BC65 connectIDs 0-4
-    if (id == LISTEN_ID || (linkUp && id == sockId)) continue;
-    bool queued = false;
-    for (int i = 0; i < 4; i++) if (incoming[i] == id) queued = true;
-    if (queued) continue;
-    int s = sockState(id);
-    if (s == 2) { LOG.printf("[TCP] stray socket %d - closed\n", id); closeSock(id); }
-  }
+  linkUp = true;
+  logins++;
+  lastTraffic = lastCheck = millis();
+  digitalWrite(METER_DTR_PIN, DTR_ACTIVE);         // meter port awake while the socket is open
+  LOG.printf("[UDP] open - board [%s]:%u, peer [%s]:%u\n", myIp.c_str(), listenPort, peerIp.c_str(), peerPort);
+  if (!announce()) { tcpClose(); digitalWrite(METER_DTR_PIN, !DTR_ACTIVE); return false; }
+  dataPending = true;                              // datagrams may have come before the URC was seen
+  LOG.println("[BRIDGE] up - UDP server mode");
+  return true;
 }
 
 void serverLoop() {
-  if (!listening) {
+  if (!linkUp) {
     if (millis() < retryAt) return;
     if (!modemReady) modemReady = modemUp();
     else if (pdpLost && !reattach()) modemReady = false;
-    if (modemReady && listenOpen()) {
+    if (modemReady && udpOpen()) {
       retryGap = RETRY_MIN_MS;
       openFails = 0;
     } else {
@@ -868,30 +796,19 @@ void serverLoop() {
   }
 
   String l;
-  if (MODEM.available()) readLine(l, 20);            // URCs
-  acceptCallers();
+  if (MODEM.available()) readLine(l, 20);        // URCs
+  if (dataPending) { dataPending = false; pumpTcpToMeter(); }
+  pumpMeterToTcp();
 
-  if (listenLost) {
-    if (linkUp) sessionEnd("ended: listener lost");
-    closeSock(LISTEN_ID, 3000);
-    listening = false;
+  if (peerClosed) {
+    LOG.printf("[BRIDGE] UDP socket down (tx %lu B, rx %lu B) - reopening\n", txBytes, rxBytes);
+    tcpClose();
+    digitalWrite(METER_DTR_PIN, !DTR_ACTIVE);
     retryAt = millis() + RETRY_MIN_MS;
     return;
   }
-  if (!linkUp) {
-    while (Meter.available()) Meter.read();          // nobody to send meter bytes to
-    if (millis() - lastCheck > LINK_CHECK_MS) listenCheck();
-    return;
-  }
-
-  if (dataPending) { dataPending = false; pumpTcpToMeter(); }
-  pumpMeterToTcp();
-  if (peerClosed) { sessionEnd("closed"); return; }
-  if (millis() - lastTraffic > SESSION_IDLE_MS && mlen == 0) { sessionEnd("idle - closed"); return; }
-  if (mlen == 0 && millis() - lastTraffic > LINK_CHECK_MS && millis() - lastCheck > LINK_CHECK_MS) {
-    linkCheck();                                      // the caller's socket
-    if (!peerClosed) listenCheck();
-  }
+  if (mlen == 0 && millis() - lastAnnounce >= ANNOUNCE_MS) announce();
+  if (mlen == 0 && millis() - lastTraffic > LINK_CHECK_MS && millis() - lastCheck > LINK_CHECK_MS) linkCheck();
 }
 
 void clientLoop() {

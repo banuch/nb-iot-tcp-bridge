@@ -7,7 +7,7 @@
   "engines": { "node": ">=16" },
   "scripts": {
     "start": "node bridge_broker.js devices.json",
-    "test": "node test/test_broker.js && node test/test_device_idle.js",
+    "test": "node test/test_broker.js && node test/test_device_idle.js && node test/test_udp_device.js",
     "replay": "node tools/dlms_replay.js 4059 Hello",
     "soak": "node tools/soak.js 4059 Hello 24 15 broker.log",
     "objects": "python dlms_worker/dlms_worker.py --port 4059 --password Hello",

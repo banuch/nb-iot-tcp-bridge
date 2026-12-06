@@ -13,6 +13,19 @@
 //    broker -> {"status":"ok"}\n            (or {"status":"error",...} + close)
 //  then raw bytes both ways.
 //
+//  Devices in UDP server mode (firmware LINK_MODE=1) use UDP_PORT (default =
+//  DEVICE_PORT, UDP). The board's socket is tied to this port and it sends:
+//    {"type":"BRIDGE_ANNOUNCE","deviceId":"..","ip":"<board ip>","port":4059,
+//     "boot_id":"<8 hex>","seq":N,"boot":{..},"signature":"<hex>"}\n
+//              signature = HMAC-SHA256(secret, deviceId|boot_id|seq|ip)
+//  at open and every 2 min. A valid announce puts the device online at the
+//  datagram's source address (the "ip" must be that address unless
+//  UDP_CHECK_IP=0; within one boot_id the seq must grow, so a replay is
+//  ignored). Other datagrams from that address are meter bytes; client bytes
+//  go to it as datagrams of <= 512 B. No announce for UDP_OFFLINE_MS ->
+//  offline (reason "idle"). To DLMS clients and the HES a UDP device looks
+//  like any other: same router, events and /devices (plus "transport").
+//
 //  DLMS clients reach a meter in one of two ways:
 //
 //  1. Router port (ROUTER_PORT, default 4100) -- one port for all devices:
@@ -56,9 +69,12 @@
 //          RELOAD_POLL_MS=2000 (0 = reload on SIGHUP only)
 //          DEVICE_KEEPALIVE_MS=0 (TCP keepalive delay, 0 = off)
 //          DEVICE_IDLE_MS=420000 (close a device silent this long, 0 = never)
+//          UDP_PORT=<DEVICE_PORT> (0 = no UDP devices)  UDP_OFFLINE_MS=390000
+//          UDP_CHECK_IP=1 (announce "ip" must equal the source address)
 // =============================================================================
 'use strict';
 const net = require('net');
+const dgram = require('dgram');
 const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -73,6 +89,10 @@ const CLIENT_IDLE_MS = parseInt(env('CLIENT_IDLE_MS', '300000'), 10);
 const LOG_FRAMES = env('LOG_FRAMES', '1') !== '0';
 const DEVICE_KEEPALIVE_MS = parseInt(env('DEVICE_KEEPALIVE_MS', '0'), 10);
 const DEVICE_IDLE_MS = parseInt(env('DEVICE_IDLE_MS', '420000'), 10);
+const UDP_PORT = parseInt(env('UDP_PORT', String(DEVICE_PORT)), 10);
+const UDP_OFFLINE_MS = parseInt(env('UDP_OFFLINE_MS', '390000'), 10);   // 3 announces + margin
+const UDP_CHECK_IP = env('UDP_CHECK_IP', '1') !== '0';
+const UDP_MAX = 512;              // bytes per datagram to a board (BC65 AT+QIRD chunk)
 const HELLO_TIMEOUT_MS = 30000;   // NB-IoT is slow; challenge -> hello can take seconds
 const OPEN_TIMEOUT_MS = 10000;    // router client must send OPEN promptly (it is local)
 const devicesFile = process.argv[2] || __dirname + '/devices.json';
@@ -101,10 +121,11 @@ function loadDevices() {
 }
 let devices = loadDevices();
 
-// deviceId -> { dev, peer, since, lastSeen, client, session }
+// deviceId -> { dev, peer, since, lastSeen, client, session, transport }
+//   dev = TCP socket, or a UDP device object with the same write()/destroy()
 //   session = { via: 'router'|'legacy', peer, since, up, down } while a client is attached
 const links = {};
-const newLink = () => ({ dev: null, peer: null, since: null, lastSeen: null, client: null, session: null });
+const newLink = () => ({ dev: null, peer: null, since: null, lastSeen: null, client: null, session: null, transport: null });
 for (const id of Object.keys(devices)) links[id] = newLink();
 
 // ---------------- Events ----------------------------------------------------
@@ -181,15 +202,14 @@ net.createServer((sock) => {
       dropClient(id, 'device reconnected');
     }
     link.dev = sock;
+    link.transport = 'tcp';
     link.peer = peer;
     link.since = link.lastSeen = new Date().toISOString();
     link.boot = cleanBoot(msg.boot);
     sock.write(JSON.stringify({ status: 'ok' }) + '\n');
     const b = link.boot;
-    log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : '')
-      + (b ? ` (boot: ${b.reason}, up ${b.uptime_s ?? '?'} s, login ${b.login ?? '?'}, open fails ${b.open_fails ?? '?'},`
-        + ` re-attaches ${b.reattaches ?? '?'}, modem restarts ${b.modem_restarts ?? '?'})` : ''));
-    emit('device_online', b ? { deviceId: id, peer, boot: b } : { deviceId: id, peer });
+    logOnline(id, peer, 'tcp');
+    emit('device_online', b ? { deviceId: id, peer, transport: 'tcp', boot: b } : { deviceId: id, peer, transport: 'tcp' });
     sock.removeListener('data', onHandshake);
     armIdle();
     sock.on('data', (d) => {
@@ -212,10 +232,130 @@ net.createServer((sock) => {
   + ` (TCP keepalive ${DEVICE_KEEPALIVE_MS > 0 ? DEVICE_KEEPALIVE_MS + ' ms' : 'off'},`
   + ` idle close ${DEVICE_IDLE_MS > 0 ? DEVICE_IDLE_MS + ' ms' : 'off'})`));
 
+function logOnline(id, peer, transport) {
+  const b = links[id].boot, cfg = devices[id];
+  log(`device ${id} online (${transport}) ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : '')
+    + (b ? ` (boot: ${b.reason}, up ${b.uptime_s ?? '?'} s, login ${b.login ?? '?'}, open fails ${b.open_fails ?? '?'},`
+      + ` re-attaches ${b.reattaches ?? '?'}, modem restarts ${b.modem_restarts ?? '?'})` : ''));
+}
+
+// ---------------- Device side, UDP (firmware server mode) --------------------
+// Canonical text form of an address, so "2405:203:4B3C:6F::10" from the board
+// equals Node's "2405:203:4b3c:6f::10"; IPv4-mapped "::ffff:1.2.3.4" -> "1.2.3.4".
+function canonIp(ip) {
+  if (typeof ip !== 'string') return '';
+  ip = ip.trim().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '');
+  if (net.isIPv4(ip)) return ip;
+  if (!net.isIPv6(ip)) return '';
+  try { return new URL(`http://[${ip}]/`).hostname.slice(1, -1); } catch { return ''; }
+}
+
+const udpPeers = new Map();       // "address|port" -> deviceId, for boards online over UDP
+let udpSock = null;
+let udpUnknownLogged = 0;
+
+function udpDevice(id, address, port) {
+  const key = `${address}|${port}`;
+  const dev = {
+    transport: 'udp', key, timer: null, destroyed: false,
+    write(d) { for (let i = 0; i < d.length; i += UDP_MAX) udpSock.send(d.subarray(i, i + UDP_MAX), port, address); },
+    destroy() {
+      if (dev.destroyed) return;
+      dev.destroyed = true;
+      clearTimeout(dev.timer);
+      if (udpPeers.get(key) === id) udpPeers.delete(key);
+    },
+    arm() {
+      clearTimeout(dev.timer);
+      if (UDP_OFFLINE_MS <= 0) return;
+      dev.timer = setTimeout(() => {
+        if (has(links, id) && links[id].dev === dev) {
+          log(`device ${id}: no announce for ${UDP_OFFLINE_MS} ms`);
+          deviceGone(id, 'idle');
+        }
+        dev.destroy();
+      }, UDP_OFFLINE_MS);
+    },
+  };
+  return dev;
+}
+
+function onAnnounce(msg, rinfo, key, peer) {
+  const id = msg && msg.deviceId;
+  const cfg = has(devices, id) ? devices[id] : null;
+  const shape = cfg && typeof msg.boot_id === 'string' && /^[0-9a-f]{8}$/.test(msg.boot_id)
+    && Number.isInteger(msg.seq) && msg.seq > 0 && typeof msg.ip === 'string' && msg.ip.length <= 64;
+  const want = shape && crypto.createHmac('sha256', cfg.secret).update(`${id}|${msg.boot_id}|${msg.seq}|${msg.ip}`).digest('hex');
+  const ipOk = !UDP_CHECK_IP || (shape && canonIp(msg.ip) !== '' && canonIp(msg.ip) === canonIp(rinfo.address));
+  if (!shape || !safeEqualHex(msg.signature, want) || !ipOk) {
+    log(`udp ${peer} announce rejected (id=${id}${shape && !ipOk ? `, ip ${msg.ip} is not the source` : ''})`);
+    emit('device_rejected', { deviceId: typeof id === 'string' ? id : null, peer, transport: 'udp' });
+    return;
+  }
+  const link = links[id];
+  if (link.udpBoot === msg.boot_id && msg.seq <= link.udpSeq) {
+    log(`udp ${id} announce seq ${msg.seq} not newer than ${link.udpSeq} - ignored`);
+    return;
+  }
+  const now = new Date().toISOString();
+  link.udpBoot = msg.boot_id;
+  link.udpSeq = msg.seq;
+  link.boot = cleanBoot(msg.boot);
+  link.lastSeen = now;
+  const cur = link.dev;
+  if (cur && cur.transport === 'udp' && cur.key === key) { cur.arm(); return; }   // still online there
+  if (cur) {
+    log(`device ${id}: replacing old connection`);
+    link.dev = null;
+    cur.destroy();
+    dropClient(id, 'device reconnected');
+  }
+  const dev = udpDevice(id, rinfo.address, rinfo.port);
+  udpPeers.set(key, id);
+  link.dev = dev;
+  link.transport = 'udp';
+  link.peer = peer;
+  link.since = now;
+  dev.arm();
+  logOnline(id, peer, 'udp');
+  const b = link.boot;
+  emit('device_online', b ? { deviceId: id, peer, transport: 'udp', boot: b } : { deviceId: id, peer, transport: 'udp' });
+}
+
+const ANNOUNCE_PREFIX = Buffer.from('{"type":"BRIDGE_ANNOUNCE"');
+
+if (UDP_PORT > 0) {
+  udpSock = dgram.createSocket({ type: net.isIPv6(DEVICE_HOST) ? 'udp6' : 'udp4' });
+  udpSock.on('error', (e) => log(`udp error ${e.message}`));
+  udpSock.on('message', (d, rinfo) => {
+    const key = `${rinfo.address}|${rinfo.port}`;
+    const peer = `[${rinfo.address}]:${rinfo.port}`;
+    if (d.length >= ANNOUNCE_PREFIX.length && d.subarray(0, ANNOUNCE_PREFIX.length).equals(ANNOUNCE_PREFIX)) {
+      let msg = null;
+      try { msg = JSON.parse(d.toString('utf8')); } catch { /* rejected below */ }
+      return onAnnounce(msg || {}, rinfo, key, peer);
+    }
+    const id = udpPeers.get(key);
+    const link = id && has(links, id) ? links[id] : null;
+    if (!link || !link.dev || link.dev.key !== key) {
+      if (Date.now() - udpUnknownLogged > 60000) { udpUnknownLogged = Date.now(); log(`udp ${peer}: ${d.length} B from no online device - dropped`); }
+      return;
+    }
+    link.dev.arm();
+    link.lastSeen = new Date().toISOString();
+    if (LOG_FRAMES) log(`${id} meter->client ${d.length} B: ${hex(d)}`);
+    if (link.client) { link.client.write(d); link.session.down += d.length; }
+    else log(`${id} no client connected - ${d.length} B dropped`);
+  });
+  udpSock.bind(UDP_PORT, DEVICE_HOST, () => log(`devices: UDP on [${DEVICE_HOST}]:${UDP_PORT}`
+    + ` (offline after ${UDP_OFFLINE_MS} ms without announce, ip check ${UDP_CHECK_IP ? 'on' : 'off'})`));
+}
+
 function deviceGone(id, reason) {
   const link = links[id];
   const peer = link.peer;
   link.dev = null;
+  link.transport = null;
   link.peer = link.since = null;
   log(`device ${id} ${reason}`);
   emit('device_offline', { deviceId: id, peer, reason });
@@ -370,7 +510,7 @@ process.on('SIGHUP', () => reload('SIGHUP'));
 function deviceStatus(id) {
   const l = links[id];
   return {
-    deviceId: id, online: !!l.dev, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
+    deviceId: id, online: !!l.dev, transport: l.transport, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
     session: l.session ? { via: l.session.via, since: l.session.since } : null,
     boot: l.boot || null,
   };
@@ -383,7 +523,7 @@ if (STATUS_PORT > 0) http.createServer((req, res) => {
   if (url === '/health') {
     const all = Object.keys(links);
     return json(200, { ok: true, devices: all.length, online: all.filter((id) => links[id].dev).length,
-      deviceKeepaliveMs: DEVICE_KEEPALIVE_MS, deviceIdleMs: DEVICE_IDLE_MS });
+      deviceKeepaliveMs: DEVICE_KEEPALIVE_MS, deviceIdleMs: DEVICE_IDLE_MS, udpPort: UDP_PORT, udpOfflineMs: UDP_OFFLINE_MS });
   }
   if (url === '/devices') return json(200, Object.keys(links).map(deviceStatus));
   if (url === '/events') {

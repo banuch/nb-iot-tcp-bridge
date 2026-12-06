@@ -56,28 +56,39 @@ the modem sleeps (PSM/eDRX). So:
    short TCP-level ping line before the raw phase). On drop → reconnect with
    backoff.
 
-### Server mode (optional, LINK_MODE=1)
+### Server mode (optional, LINK_MODE=1): UDP
 
-The same firmware can instead **listen** for the head end. A build flag picks the mode (`firmware\build.bat nb_iot_bridge COM22 all server`, or `-DLINK_MODE=1`). A setting in NVS `amr_cfg` wins over the build flag. To change it, use the USB serial commands below; the board saves the setting and restarts.
+In server mode the board does not dial the broker over TCP. Instead it keeps a **UDP socket** open, and the server can send to it at any time. A build flag picks the mode (`firmware\build.bat nb_iot_bridge COM22 all server`, or `-DLINK_MODE=1`). A setting in NVS `amr_cfg` wins over the build flag. To change it, use the USB serial commands below; the board saves the setting and restarts.
+
+**Why UDP and not TCP.** On 2026-12-06 we tested the board:
+- **No TCP listener.** BC65PBR02A02 lists `"TCP LISTENER"` in `AT+QIOPEN=?`, but rejects every form with `+CME ERROR: 53`. We tried bind addresses `::`, `127.0.0.1` and its own IP, IPv4 and IPv6, and remote ports 0 and 1.
+- **UDP works both ways.** A UDP socket on local port 4059 received datagrams that the VM sent unasked; Jio delivers them because the SIMs are whitelisted to the VM. The board's datagrams reached the VM too.
 
 | Command | Effect |
 |---|---|
-| `show` | print mode, port, allow list |
+| `show` | print IP address, mode, UDP port, peer |
 | `mode client` / `mode server` | NVS `link_mode` |
-| `port 4059` | NVS `listen_port` (default 4059) |
-| `allow <ip>[,<ip>]` / `allow *` | NVS `allow_ip` (default: banuch's IPv6) |
+| `port 4059` | NVS `listen_port`, the board's UDP port (default 4059) |
+| `peer <ip> [port]` | NVS `peer_ip` / `peer_port`, the broker (default banuch IPv6, UDP 5000) |
 | `restart` | restart the board |
 | `ip` | ask the modem and print the board's IP address (also printed as `[NET] IP address` at every attach and by `show`) |
 | `hold` / `run` | pause / resume the bridge (modem left alone, for debugging) |
 | `at <AT command>` | send one AT command to the modem, print its lines for 5 s |
 
-- **Listener.** After attach, the board runs `AT+QIOPEN=1,1,"TCP LISTENER","::",0,<port>,0,1`. If that bind address fails, it tries `::1`, then `127.0.0.1`.
-- **Accepting a call.** The board waits for `+QIURC: "incoming",<id>,1,<ip>,<port>`. A caller that is not in the allow list is closed. There is one session at a time, so a second caller is closed too.
-- **The session.** There is no handshake: the bytes go straight to the meter. The session ends when the caller hangs up, or after 5 minutes of silence. The listener stays open.
-- **Health check.** Every 2 minutes the board checks the listener with `AT+QISTATE=1,1`; it should report state 3. If the listener is gone, or `pdpdeact` arrives, the board re-attaches and opens it again. The recovery steps are the same as in client mode.
-- **The address to dial.** This is the board's IPv6 address. The `[MDM] address` log line prints it at every attach, and it may change after a re-attach or a restart.
-- **What is not sent.** Server mode sends no HELLO and no boot report. The HES still uses the broker, so it shows the board as offline.
-- **Not yet proven.** Jio's IoT APN may firewall inbound IPv6. Test this on the board before relying on server mode.
+- **The socket.** After attach, the board runs `AT+QIOPEN=1,0,"UDP","<peer_ip>",<peer_port>,<listen_port>,0,1`. The socket is tied to the peer. Together with Jio's whitelist this works as the allow list: the board cannot see who sent a datagram, because `+QIRD` does not report the sender.
+- **Data.** Each datagram goes to the meter. The meter's reply is collected until there is `BRIDGE_SILENCE_MS` of silence, then sent back in datagrams of at most 512 B. Meter DTR is on while the socket is open. HDLC frames delimit themselves, and the DLMS client retries a lost datagram.
+- **Announce.** At open and every 2 minutes, the board sends one line from the same socket:
+  `{"type":"BRIDGE_ANNOUNCE","deviceId":..,"ip":..,"port":4059,"boot_id":"<8 hex>","seq":N,"boot":{..},"signature":HMAC(secret, deviceId|boot_id|seq|ip)}`.
+  - `boot_id` is random for each ESP32 start, and `seq` counts up.
+  - `boot` is the same report as in the HELLO.
+  - The broker learns the board's address from the announce, so a new address after a re-attach is picked up by itself.
+- **Health check.** Every 2 minutes, while quiet, the board checks the socket with `AT+QISTATE` and expects state 2. If the socket is gone, or `pdpdeact` arrives, the board re-attaches and reopens it. The recovery steps are the same as in client mode.
+- **Broker.** `bridge_broker.js` also listens on **UDP `UDP_PORT`** (default: the same number as `DEVICE_PORT`, 5000).
+  - **Accepting an announce:** the deviceId must be known, the signature must be correct, `ip` must equal the source address (`UDP_CHECK_IP=1`), and within one `boot_id` the `seq` must grow. A valid announce puts the device online at the source address and port.
+  - **Data:** other datagrams from that address are meter bytes.
+  - **Offline:** after `UDP_OFFLINE_MS` (390 s) without an announce, the board goes offline with reason `idle`.
+  - **For clients and the HES** a UDP board looks like any other device: the same router, events and `/devices`, plus a `transport` field. **The HES needs no change.**
+  - **Switching transport:** a TCP login replaces a UDP device, and the other way round.
 
 ## 3. Device bridge loop
 
