@@ -24,6 +24,9 @@ last_error(_at) are the outcome of the meter's last visit. Problems go to
 meter_events (partial read, link error, busy, association failed, job failed,
 stuck job requeued, clock drift over --drift-warn once a day); board online /
 offline changes only with --link-events (boards reconnect every few minutes).
+Boards: a board_offline warning when a board has been offline for --offline-warn
+minutes (once per outage); a bridge_restart warning when a board logs in for the
+first time after a watchdog / crash / brown-out restart (its HELLO boot report).
 Instant values: register by register, or with the model's instant_profile set
 (IS 15959: 1.0.94.91.0.255) all columns of that profile in one read, scaled from
 its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the registers
@@ -349,6 +352,7 @@ class Service:
                         with self.lock:
                             self.online.add(dev)
                         self.set_online(conn, dev, True)
+                        self.board_boot(conn, dev, ev.get("boot"))
                         self.bump(conn, dev)
                     elif ev.get("type") == "device_offline" and dev:
                         with self.lock:
@@ -411,17 +415,56 @@ class Service:
 
     def set_online(self, conn, device_id, on):
         """One board came online / went offline. last_seen_at is refreshed at most once a
-        minute: boards reconnect every few minutes, so these events are frequent."""
+        minute: boards reconnect every few minutes, so these events are frequent. Going
+        offline also sets it (seen until now): --offline-warn counts from there."""
         rows = conn.execute(
             """WITH s AS (SELECT meter_id, online AS was, %(on)s AS now_on FROM meters WHERE device_id = %(d)s)
                UPDATE meters m SET online = s.now_on,
-                                   last_seen_at = CASE WHEN s.now_on THEN now() ELSE m.last_seen_at END
+                                   last_seen_at = CASE WHEN s.now_on OR s.was THEN now() ELSE m.last_seen_at END
                FROM s WHERE m.meter_id = s.meter_id
                  AND (s.was IS DISTINCT FROM s.now_on
                       OR (s.now_on AND (m.last_seen_at IS NULL OR m.last_seen_at < now() - interval '1 minute')))
                RETURNING m.meter_id, s.now_on, s.was IS DISTINCT FROM s.now_on AS changed""",
             {"on": on, "d": device_id}).fetchall()
         self.link_changes(conn, rows)
+
+    # resets of the board's ESP32 that mean something went wrong (not power-on / reset button)
+    RESTART_ALARM = {"task_watchdog": "the watchdog restarted it (it had stopped)",
+                     "int_watchdog": "the interrupt watchdog restarted it", "watchdog": "a watchdog restarted it",
+                     "panic": "it crashed and restarted", "cpu_lockup": "it locked up and restarted",
+                     "brownout": "its supply dropped (brown-out)", "power_glitch": "its supply glitched"}
+
+    def board_boot(self, conn, device_id, boot):
+        """A board's boot report (firmware with a watchdog). On its first login after a
+        watchdog / crash / brown-out restart: a bridge_restart warning on its meters."""
+        if not isinstance(boot, dict) or boot.get("login") != 1:
+            return
+        reason = str(boot.get("reason") or "unknown")
+        if reason not in self.RESTART_ALARM:
+            log.info("board %s started (%s)", device_id, reason)
+            return
+        log.warning("board %s restarted: %s", device_id, reason)
+        for r in conn.execute("SELECT meter_id FROM meters WHERE device_id = %s", (device_id,)).fetchall():
+            self.event(conn, r["meter_id"], "bridge_restart", "warning",
+                       f"board {device_id}: {self.RESTART_ALARM[reason]}", data={"device_id": device_id, **boot})
+
+    def check_offline(self, conn):
+        """A board_offline warning for each meter whose board has been offline longer than
+        --offline-warn minutes, once per outage (none since it was last seen)."""
+        if self.cfg.offline_warn <= 0:
+            return
+        for r in conn.execute(
+                """SELECT m.meter_id, m.device_id, m.last_seen_at,
+                          round(extract(epoch FROM now() - m.last_seen_at) / 60) AS mins
+                   FROM meters m
+                   WHERE m.enabled AND m.device_id IS NOT NULL AND m.online = false
+                     AND m.last_seen_at < now() - %s * interval '1 minute'
+                     AND NOT EXISTS (SELECT 1 FROM meter_events e WHERE e.meter_id = m.meter_id
+                                     AND e.kind = 'board_offline' AND e.ts >= m.last_seen_at)""",
+                (self.cfg.offline_warn,)).fetchall():
+            self.event(conn, r["meter_id"], "board_offline", "warning",
+                       f"board {r['device_id']} offline for {int(r['mins'])} min",
+                       data={"device_id": r["device_id"], "last_seen_at": r["last_seen_at"].isoformat()})
 
     def read_done(self, conn, m, partial):
         """A job of this visit finished: the meter answered."""
@@ -1605,6 +1648,7 @@ class Service:
                 if conn is None or conn.closed:
                     conn = self.connect_db()
                 self.schedule(conn)
+                self.check_offline(conn)
                 self.heartbeat(conn)
                 if self.cfg.prune_every > 0 and time.monotonic() >= next_prune:
                     self.prune(conn)
@@ -1633,6 +1677,7 @@ class Service:
                 self.prune(conn)
             online = self.fetch_devices()
             self.sync_online(conn, online)
+            self.check_offline(conn)
         log.info("once: %d device(s) online", len(online))
         threads = [threading.Thread(target=self.worker, args=(i,), daemon=True) for i in range(self.cfg.workers)]
         for t in threads:
@@ -1694,6 +1739,8 @@ def build_parser():
                         "clock_jump event and the rows in between are marked uncertain (60, 0 = off)")
     p.add_argument("--drift-warn", type=float, default=120,
                    help="seconds of clock drift that raise a clock_drift event, at most one a day (120, 0 = off)")
+    p.add_argument("--offline-warn", type=float, default=30,
+                   help="minutes a board may stay offline before a board_offline warning (30, 0 = off)")
     p.add_argument("--link-events", action="store_true",
                    help="also log board online / offline changes as meter events (frequent: off by default)")
     p.add_argument("--keep-jobs-days", type=float, default=30, help="delete finished jobs older than this (30, 0 = keep)")
