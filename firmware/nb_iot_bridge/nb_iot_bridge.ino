@@ -409,21 +409,68 @@ bool modemUp() {
   return attach();
 }
 
-// Wait for registration, attach, log signal, cell and address.
+const char *regText(int st) {
+  switch (st) {
+    case 0: return "not searching";
+    case 1: return "registered (home)";
+    case 2: return "searching";
+    case 3: return "DENIED by the network";
+    case 4: return "unknown";
+    case 5: return "registered (roaming)";
+    default: return "?";
+  }
+}
+
+// Registration state from a +CEREG line. The query answer is "+CEREG: <n>,<stat>,...";
+// an unsolicited one is "+CEREG: <stat>,..." (its 2nd field is quoted or absent).
+int regStat(const String &l) {
+  int c1 = l.indexOf(',');
+  String f1 = l.substring(8, c1 < 0 ? l.length() : c1);
+  f1.trim();
+  if (c1 < 0) return f1.toInt();
+  int c2 = l.indexOf(',', c1 + 1);
+  String f2 = l.substring(c1 + 1, c2 < 0 ? l.length() : c2);
+  f2.trim();
+  if (f2.length() && f2[0] != '"') return f2.toInt();   // query form
+  return f1.toInt();                                    // unsolicited form
+}
+
+// Wait for registration, attach, log signal, cell and address. Every change of the
+// registration state is logged with the raw +CEREG line (n=5 adds the reject cause
+// when the network refuses the attach). A modem that has stopped searching
+// (stat 0) for REG_KICK_MS is pushed with AT+CFUN=0/1.
+#define REG_KICK_MS 30000UL
 bool attach() {
   String l;
-  uint32_t t = millis();
+  if (!at("AT+CEREG=5", 1000)) at("AT+CEREG=2", 1000);
+  uint32_t t = millis(), idleSince = millis();
   bool reg = false;
+  int last = -1;
   while (millis() - t < REG_WAIT_MS) {
     if (at("AT+CEREG?", 1000, &l, "+CEREG:")) {
-      int comma = l.indexOf(',');
-      int st = comma > 0 ? l.substring(comma + 1).toInt() : 0;
+      int st = regStat(l);
+      if (st != last) {
+        LOG.printf("[MDM] %lu s: %s (%s)\n", (unsigned long)((millis() - t) / 1000), regText(st), l.c_str());
+        last = st;
+        idleSince = millis();
+      }
       if (st == 1 || st == 5) { reg = true; break; }
+      if (st == 0 && millis() - idleSince > REG_KICK_MS) {
+        // AT+COPS=0 is not used: on the BC65 it blocked the AT port for minutes.
+        LOG.println("[MDM] not searching - AT+CFUN=0/1 (restart the search)");
+        at("AT+CFUN=0", 15000); delay(2000); at("AT+CFUN=1", 15000);
+        idleSince = millis();
+      }
     }
     feed();
     delay(2000);
   }
-  if (!reg) { LOG.println("[MDM] not registered"); return false; }
+  if (!reg) {
+    if (at("AT+CEER", 1000, &l, "+CEER:")) LOG.println("[MDM] last error " + l);
+    if (at("AT+CSQ", 1000, &l, "+CSQ:")) LOG.println("[MDM] " + l);
+    LOG.printf("[MDM] not registered after %lu s (last state: %s)\n", REG_WAIT_MS / 1000, regText(last));
+    return false;
+  }
   at("AT+CGATT=1", 10000);
   if (at("AT+CSQ", 1000, &l, "+CSQ:")) LOG.println("[MDM] " + l);
   if (at("AT+QENG=0", 2000, &l, "+QENG:")) LOG.println("[MDM] cell " + l);
