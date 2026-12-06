@@ -501,4 +501,22 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '11') ON CONFLICT (key) DO UPDATE SET value = '11';
+-- ---- v12: alarm acknowledge ---------------------------------------------------------
+-- event_id names one HES event (not unique-indexed: a hypertable needs ts in a unique
+-- index; the sequence makes it unique). Error and warning events stay open until an
+-- operator acknowledges them (acked_at / acked_by / ack_note); info events never need it.
+-- Existing events get an id once and start open.
+CREATE SEQUENCE IF NOT EXISTS meter_events_event_id_seq;
+ALTER TABLE meter_events ADD COLUMN IF NOT EXISTS event_id bigint;
+ALTER TABLE meter_events ADD COLUMN IF NOT EXISTS acked_at timestamptz;
+ALTER TABLE meter_events ADD COLUMN IF NOT EXISTS acked_by text;
+ALTER TABLE meter_events ADD COLUMN IF NOT EXISTS ack_note text;
+UPDATE meter_events SET event_id = nextval('meter_events_event_id_seq') WHERE event_id IS NULL;
+ALTER TABLE meter_events ALTER COLUMN event_id SET DEFAULT nextval('meter_events_event_id_seq');
+ALTER TABLE meter_events ALTER COLUMN event_id SET NOT NULL;
+ALTER SEQUENCE meter_events_event_id_seq OWNED BY meter_events.event_id;
+CREATE INDEX IF NOT EXISTS meter_events_id ON meter_events (event_id);
+CREATE INDEX IF NOT EXISTS meter_events_open ON meter_events (ts DESC)
+  WHERE acked_at IS NULL AND severity IN ('warning', 'error');
+
+INSERT INTO schema_meta VALUES ('version', '12') ON CONFLICT (key) DO UPDATE SET value = '12';

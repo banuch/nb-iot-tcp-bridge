@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 11", r.status_code == 200 and r.json() == {"ok": True, "schema": 11}, r.text)
+    check("health: no token needed, schema 12", r.status_code == 200 and r.json() == {"ok": True, "schema": 12}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -1016,6 +1016,90 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
     r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["A1", "B2"], "kind": "events"})
     check("bulk events read", r.status_code == 202 and len(r.json()["queued"]) == 2, r.text)
+
+    # ---------------------------------------------------------------- alarm acknowledge
+    cli("add-meter", "K1", "--model", "M")
+    cli("add-meter", "K2", "--model", "M")
+    cli("add-group", "kgrp")
+    cli("group-add", "kgrp", "K1")
+    k1 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'K1'")[0][0]
+    k2 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'K2'")[0][0]
+    ins ="INSERT INTO meter_events (ts, meter_id, kind, severity, message) VALUES (%s, %s, %s, %s, 'k') RETURNING event_id"
+    e_old = q(conn, ins, "2026-11-01T10:00+05:30", k1, "job_failed", "error")[0][0]
+    e_warn = q(conn, ins, q(conn, "SELECT now()")[0][0], k1, "link_error", "warning")[0][0]
+    e_info = q(conn, ins, q(conn, "SELECT now()")[0][0], k1, "online", "info")[0][0]
+    e_k2 = q(conn, ins, q(conn, "SELECT now()")[0][0], k2, "busy", "warning")[0][0]
+    e_future = q(conn, ins, q(conn, "SELECT now() + interval '1 hour'")[0][0], k1, "busy", "warning")[0][0]
+    check("events get ids from the sequence", len({e_old, e_warn, e_info, e_k2, e_future}) == 5)
+    ev = {e["event_id"]: e for e in client.get("/events", headers=H(VIEW), params={"serial": "K1"}).json()["items"]}
+    check("/events: id, open flag (errors / warnings only), no ack yet",
+          ev[e_old]["open"] and ev[e_warn]["open"] and ev[e_info]["open"] is False
+          and ev[e_old]["acked_at"] is None and ev[e_old]["acked_by"] is None, ev)
+    r = client.get("/events", headers=H(VIEW), params={"serial": "K1", "status": "open"})
+    check("/events?status=open", sorted(e["event_id"] for e in r.json()["items"]) == sorted([e_old, e_warn, e_future]), r.text)
+    check("/events?status=bad: 422",
+          client.get("/events", headers=H(VIEW), params={"status": "x"}).status_code == 422)
+
+    r = client.post("/events/ack", headers=H(VIEW), json={"event_ids": [e_warn]})
+    check("ack: viewer 403, refusal audited",
+          r.status_code == 403 and audit_rows(conn, "ack")[-1][:5] == ("grafana", "api", "ack", None, False), r.text)
+    r = client.post("/events/ack", headers=H(OPER), json={"event_ids": [e_warn, e_info, 987654321], "note": "cable fixed"})
+    check("ack by ids: only the open one; info and unknown ids left alone",
+          r.status_code == 200 and r.json() == {"acked": 1, "event_ids": [e_warn]}, r.text)
+    row = q(conn, "SELECT acked_by, ack_note, acked_at IS NOT NULL FROM meter_events WHERE event_id = %s", e_warn)[0]
+    check("ack stores who, note and time", row == ("ops", "cable fixed", True), row)
+    check("info event never acknowledged",
+          q(conn, "SELECT acked_at FROM meter_events WHERE event_id = %s", e_info)[0][0] is None)
+    r = client.post("/events/ack", headers=H(OPER), json={"event_ids": [e_warn]})
+    check("ack again: nothing changes, first ack kept", r.json()["acked"] == 0
+          and q(conn, "SELECT ack_note FROM meter_events WHERE event_id = %s", e_warn)[0][0] == "cable fixed", r.text)
+    au = audit_rows(conn, "ack")
+    check("ack audited with the count", au[-2][:5] == ("ops", "api", "ack", None, True)
+          and au[-2][5]["acked"] == 1 and au[-2][5]["note"] == "cable fixed", au[-2:])
+    check("ack: no ids, no filter 400", client.post("/events/ack", headers=H(OPER), json={}).status_code == 400)
+    check("ack: ids and a filter 400", client.post("/events/ack", headers=H(OPER),
+                                                   json={"event_ids": [e_old], "serial": "K1"}).status_code == 400)
+    check("ack: empty id list 400", client.post("/events/ack", headers=H(OPER), json={"event_ids": []}).status_code == 400)
+    check("ack: severity info 422", client.post("/events/ack", headers=H(OPER), json={"severity": "info"}).status_code == 422)
+    check("ack: long note 422", client.post("/events/ack", headers=H(OPER),
+                                            json={"event_ids": [e_old], "note": "x" * 501}).status_code == 422)
+    r = client.post("/events/ack", headers=H(OPER), json={"serial": "NOPE"})
+    check("ack: unknown meter 404, audited", r.status_code == 404 and audit_rows(conn, "ack")[-1][4] is False, r.text)
+    check("ack: unknown group 404", client.post("/events/ack", headers=H(OPER), json={"group": "nogrp"}).status_code == 404)
+
+    now_s = q(conn, "SELECT now()")[0][0].isoformat()
+    r = client.post("/events/ack", headers=H(OPER), json={"group": "kgrp", "to": now_s})
+    check("ack by filter: the group's open events up to `to`; newer and other meters stay open",
+          r.status_code == 200 and r.json() == {"acked": 1, "event_ids": None}
+          and q(conn, "SELECT event_id FROM meter_events WHERE acked_at IS NULL AND meter_id IN (%s, %s) "
+                      "AND severity <> 'info' ORDER BY event_id", k1, k2) == [(e_k2,), (e_future,)], r.text)
+    r = client.get("/events", headers=H(VIEW), params={"serial": "K1", "status": "acked"})
+    check("/events?status=acked", sorted(e["event_id"] for e in r.json()["items"]) == sorted([e_old, e_warn])
+          and all(e["open"] is False for e in r.json()["items"]), r.text)
+    r = client.post("/events/ack", headers=H(OPER), json={"serial": "K1", "severity": "warning", "from": now_s})
+    check("ack by serial + severity + from", r.json()["acked"] == 1
+          and q(conn, "SELECT acked_at IS NOT NULL FROM meter_events WHERE event_id = %s", e_future)[0][0], r.text)
+    sum2 = client.get("/stats/summary", headers=H(VIEW)).json()["events"]
+    want = q(conn, """SELECT count(*) FILTER (WHERE severity = 'error'), count(*) FILTER (WHERE severity = 'warning'),
+                             count(DISTINCT meter_id)
+                      FROM meter_events WHERE acked_at IS NULL AND severity IN ('error', 'warning')""")[0]
+    check("summary open counts match at once after an ack (cache cleared)",
+          (sum2["open_errors"], sum2["open_warnings"], sum2["open_meters"]) == want, (sum2, want))
+    se = client.get("/stats/events", headers=H(VIEW)).json()
+    check("/stats/events: open_by_severity", set(se["open_by_severity"]) == {"error", "warning"}
+          and se["open_by_severity"]["warning"] >= 1, se.get("open_by_severity"))
+
+    out = cli("events", "K2", "--unacked")
+    check("cli events --unacked: id and open", str(e_k2) in out and " open " in out, out)
+    out = cli("ack", "K2", "--note", "seen")
+    check("cli ack SERIAL", "1 event(s) acknowledged" in out
+          and q(conn, "SELECT acked_by IS NOT NULL, ack_note FROM meter_events WHERE event_id = %s", e_k2)[0] == (True, "seen"), out)
+    check("cli ack audited", q(conn, "SELECT target, details->>'note' FROM audit_log WHERE source = 'cli' AND action = 'ack'")
+          == [("K2", "seen")])
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = hes_cli.main(["--db", DB, "ack"])
+    check("cli ack without id / filter / --all: error", code == 2 and "--all" in err.getvalue(), err.getvalue())
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")

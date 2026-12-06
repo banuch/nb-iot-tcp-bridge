@@ -88,7 +88,7 @@ from hes_cli import SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",

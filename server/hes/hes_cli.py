@@ -62,8 +62,12 @@ Commands:
                                              since the previous frame; --visits lists them
   status [--problems]                        per meter: online, last read, last error
                                              (--problems: offline, error or partial only)
-  events [SERIAL] [--kind K] [--severity S] [--limit 50]
-                                             HES events (failed reads, alarms ...), newest first
+  events [SERIAL] [--kind K] [--severity S] [--unacked] [--limit 50]
+                                             HES events (failed reads, alarms ...), newest first;
+                                             --unacked: open errors / warnings only
+  ack [SERIAL] [--id N ...] [--kind K] [--severity S] [--group G] [--from T] [--to T]
+      [--all] [--note T]                     acknowledge open error / warning events (by id,
+                                             or all matching up to --to, default now)
   meter-log SERIAL [--log OBIS] [--limit 50]  the meter's own event log (events jobs), newest first
   import-devices devices.json                add / update boards from a broker devices.json
   export-devices [--out devices.json]        write the broker's devices.json (enabled
@@ -684,6 +688,49 @@ def audit(conn, actor, source, action, target=None, details=None, ok=True):
                   None if details is None else json.dumps(details, default=str), ok))
 
 
+ACK_IDS_MAX, ACK_NOTE_MAX = 500, 500
+ACK_FILTERS = ("serial", "kind", "severity", "group", "start", "end")
+
+
+def ack_events(conn, actor, event_ids=None, note=None, **filters):
+    """Acknowledge open (error / warning, not yet acknowledged) HES events: the given
+    event_ids, or every open event matching filters (serial, kind, severity, group,
+    start <= ts < end). Returns [(event_id, serial)] of the events acknowledged now.
+    Does not write the audit row (the caller does, with its own target)."""
+    filters = {k: v for k, v in filters.items() if v not in (None, "")}
+    if filters.keys() - set(ACK_FILTERS):
+        raise UsageError("unknown filter: " + ", ".join(sorted(filters.keys() - set(ACK_FILTERS))))
+    if (event_ids is None) == (not filters):
+        raise UsageError("give either event ids or at least one filter")
+    if note is not None and len(note) > ACK_NOTE_MAX:
+        raise UsageError(f"note: at most {ACK_NOTE_MAX} characters")
+    if filters.get("severity") not in (None, "warning", "error"):
+        raise UsageError("only error and warning events are acknowledged")
+    where = ["e.acked_at IS NULL", "e.severity IN ('warning', 'error')"]
+    vals = []
+    if event_ids is not None:
+        ids = sorted(set(event_ids))
+        if not 1 <= len(ids) <= ACK_IDS_MAX:
+            raise UsageError(f"give 1..{ACK_IDS_MAX} event ids")
+        where.append("e.event_id = ANY(%s)"); vals.append(ids)
+    if "serial" in filters:
+        where.append("e.meter_id = %s"); vals.append(meter_id_of(conn, filters["serial"]))
+    if "group" in filters:
+        if not conn.execute("SELECT 1 FROM meter_groups WHERE name = %s", (filters["group"],)).fetchone():
+            raise NotFound(f"no group {filters['group']}")
+        where.append("""EXISTS (SELECT 1 FROM meter_group_members gm JOIN meter_groups g USING (group_id)
+                                WHERE gm.meter_id = e.meter_id AND g.name = %s)"""); vals.append(filters["group"])
+    for key, col in (("kind", "e.kind = %s"), ("severity", "e.severity = %s"),
+                     ("start", "e.ts >= %s"), ("end", "e.ts < %s")):
+        if key in filters:
+            where.append(col); vals.append(filters[key])
+    rows = conn.execute(
+        """UPDATE meter_events e SET acked_at = now(), acked_by = %s, ack_note = %s
+           FROM meters m WHERE m.meter_id = e.meter_id AND """ + " AND ".join(where)
+        + " RETURNING e.event_id, m.serial", (actor or "unknown", note or None, *vals)).fetchall()
+    return sorted(rows)
+
+
 def enqueue_job(conn, meter_id, kind, params, source, requested_by, batch_id=None):
     """Queue a read now. Returns the job id, or None when one is already running.
     An already queued job of the kind is moved to now instead of adding a second one
@@ -969,13 +1016,33 @@ def cmd_events(conn, a):
         where.append("e.kind = %s"); vals.append(a.kind)
     if a.severity:
         where.append("e.severity = %s"); vals.append(a.severity)
+    if a.unacked:
+        where.append("e.acked_at IS NULL AND e.severity IN ('warning', 'error')")
     rows = conn.execute(
-        """SELECT to_char(e.ts, 'YYYY-MM-DD HH24:MI:SS'), m.serial, e.severity, e.kind, e.job_id,
+        """SELECT e.event_id, to_char(e.ts, 'YYYY-MM-DD HH24:MI:SS'), m.serial, e.severity, e.kind, e.job_id,
+                  CASE WHEN e.acked_at IS NOT NULL THEN e.acked_by
+                       WHEN e.severity IN ('warning', 'error') THEN 'open' END,
                   left(e.message, 80)
            FROM meter_events e JOIN meters m USING (meter_id)"""
         + (" WHERE " + " AND ".join(where) if where else "")
         + " ORDER BY e.ts DESC LIMIT %s", (*vals, a.limit)).fetchall()
-    table(rows, ["time", "meter", "severity", "kind", "job", "message"])
+    table(rows, ["id", "time", "meter", "severity", "kind", "job", "ack", "message"])
+
+
+def cmd_ack(conn, a):
+    filters = {"serial": a.serial, "kind": a.kind, "severity": a.severity, "group": a.group,
+               "start": a.start, "end": a.end}
+    if a.ids:
+        if any(v for v in filters.values()) or a.all:
+            raise UsageError("--id cannot be combined with filters or --all")
+        rows = ack_events(conn, os_user(), a.ids, a.note)
+    else:
+        if not any(v for v in filters.values()) and not a.all:
+            raise UsageError("give --id, a filter (SERIAL, --kind, --severity, --group, --from, --to) or --all")
+        if a.end is None:
+            filters["end"] = conn.execute("SELECT now()").fetchone()[0]
+        rows = ack_events(conn, os_user(), None, a.note, **filters)
+    print(f"{len(rows)} event(s) acknowledged")
 
 
 def cmd_meter_log(conn, a):
@@ -1116,7 +1183,7 @@ AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model":
            "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name", "delete-group": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
            "revoke-token": "name", "learn-model": "name", "set-object": "model",
-           "set-model": "name", "forget-layout": "serial"}
+           "set-model": "name", "forget-layout": "serial", "ack": "serial"}
 SECRET_ARGS = {"secret", "password"}
 
 
@@ -1275,7 +1342,19 @@ def build_parser():
     s = sub.add_parser("events"); s.set_defaults(fn=cmd_events)
     s.add_argument("serial", nargs="?"); s.add_argument("--kind")
     s.add_argument("--severity", choices=["info", "warning", "error"])
+    s.add_argument("--unacked", action="store_true", help="open errors and warnings only (not acknowledged)")
     s.add_argument("--limit", type=int, default=50, help="rows (default 50)")
+
+    s = sub.add_parser("ack"); s.set_defaults(fn=cmd_ack)
+    s.add_argument("serial", nargs="?")
+    s.add_argument("--id", dest="ids", type=int, action="append", metavar="EVENT_ID",
+                   help="acknowledge this event (repeat for more; ids from `events`)")
+    s.add_argument("--kind"); s.add_argument("--severity", choices=["warning", "error"])
+    s.add_argument("--group", help="events of this group's meters")
+    s.add_argument("--from", dest="start", help="events at or after this ISO time")
+    s.add_argument("--to", dest="end", help="events before this ISO time (default: now)")
+    s.add_argument("--all", action="store_true", help="every open event (no filter)")
+    s.add_argument("--note", help=f"why (at most {ACK_NOTE_MAX} characters)")
 
     s = sub.add_parser("import-devices"); s.set_defaults(fn=cmd_import_devices)
     s.add_argument("file")

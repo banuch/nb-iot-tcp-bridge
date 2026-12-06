@@ -301,7 +301,7 @@ function pagedList(path, params, columns, emptyText, { onRows = null } = {}) {
     draw();
     count.textContent = rows.length ? `Showing ${rows.length}${next ? '+' : ''}` : '';
     more.hidden = !next;
-    if (onRows) onRows(rows);
+    if (onRows) onRows(rows, !!next);
   }
   more.addEventListener('click', () => run(more, box, load));
   const first = () => load().catch(e => {
@@ -914,6 +914,10 @@ async function viewDashboard() {
       kpi({ label: 'Errors (24 h)', value: fmtNum(ev.errors_24h), ic: 'bell', tone: ev.errors_24h ? 'bad' : 'good',
         sub: `${fmtNum(ev.warnings_24h)} warnings`, tr: trend(ev.errors_24h, ev.errors_prev, false),
         title: 'Error-level HES events in the last 24 hours, compared with the 24 hours before' }),
+      kpi({ label: 'Unacknowledged alarms', value: fmtNum(ev.open_errors + ev.open_warnings), ic: 'alert', href: '#/events',
+        tone: ev.open_errors ? 'bad' : ev.open_warnings ? 'warn' : 'good',
+        sub: `${fmtNum(ev.open_errors)} errors · ${fmtNum(ev.open_warnings)} warnings · ${plural(ev.open_meters, 'meter')}`,
+        title: 'Error and warning events of any age that no operator has acknowledged yet' }),
       kpi({ label: 'Read coverage (24 h)', value: fmtPct(m.coverage_24h), ic: 'chart',
         tone: m.coverage_24h === null ? '' : m.coverage_24h >= 95 ? 'good' : m.coverage_24h >= 80 ? 'warn' : 'bad',
         sub: `${fmtNum(m.read_24h)} of ${fmtNum(m.enabled)} enabled meters read`,
@@ -1236,10 +1240,85 @@ const JOB_COLUMNS = [
   ['Error', x => x.error || '', 'wrap'],
 ];
 function sevBadge(s) { return badge(s, { error: 'bad', warning: 'warn', info: 'info' }[s] || ''); }
+// error / warning events stay open until an operator acknowledges them; info events never need it
+function ackCell(e) {
+  if (e.open) return badge('Open', e.severity === 'error' ? 'bad' : 'warn');
+  if (!e.acked_at) return '';
+  return h('span', { class: 'ack', title: e.ack_note ? 'Note: ' + e.ack_note : null },
+    badge('Acknowledged', 'ok plain'), h('span', { class: 'muted small' }, ` ${e.acked_by} · ${fmtTime(e.acked_at)}`),
+    e.ack_note ? h('div', { class: 'muted small' }, e.ack_note) : null);
+}
 const EVENT_COLUMNS = [
   ['Time', e => fmtTime(e.ts)], ['Severity', e => sevBadge(e.severity)], ['Kind', e => h('span', { class: 'mono' }, e.kind)],
-  ['Message', e => e.message || '', 'wrap'], ['Job', e => e.job_id ?? '', 'num'],
+  ['Message', e => e.message || '', 'wrap'], ['Status', ackCell, 'wrap'], ['Job', e => e.job_id ?? '', 'num'],
 ];
+const EVENT_STATUS = [['open', 'Unacknowledged'], ['acked', 'Acknowledged'], ['all', 'All']];
+
+// Ask for an optional note: resolves the note ('' when none) or null when cancelled.
+function askNote(title, text, ok) {
+  const dlg = $('dialog');
+  return new Promise(resolve => {
+    const note = h('textarea', { rows: 3, maxlength: 500, placeholder: 'Optional: why, what was done (shown with the event)' });
+    const cancel = h('button', { type: 'button', value: 'cancel' }, 'Cancel');
+    const yes = h('button', { type: 'submit', class: 'primary', value: 'ok' }, ok);
+    const form = h('form', { method: 'dialog' }, h('h2', {}, title), text ? h('p', {}, text) : null,
+      field('Note', note), h('div', { class: 'actions' }, cancel, yes));
+    cancel.addEventListener('click', () => dlg.close('cancel'));
+    dlg.replaceChildren(form);
+    dlg.returnValue = '';
+    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? note.value.trim() : null), { once: true });
+    dlg.showModal();
+    note.focus();
+  });
+}
+
+// An event list; operators tick open events and acknowledge them. onRows(rows, more) after each page.
+function eventTable(params, columns, { emptyText = 'No events match.', onChange = null, onRows = null } = {}) {
+  const op = can('operator');
+  const selected = new Set();            // event_id of open events
+  let rows = [], list = null;
+  const openRows = () => rows.filter(e => e.open);
+  const allBox = h('input', { type: 'checkbox', 'aria-label': 'Select all loaded open events', onchange: () => {
+    openRows().forEach(e => allBox.checked ? selected.add(e.event_id) : selected.delete(e.event_id));
+    list.redraw(); bar();
+  } });
+  const nSel = h('strong');
+  const ackBtn = h('button', { type: 'button', class: 'primary', onclick: async () => {
+    const ids = [...selected];
+    const note = await askNote(`Acknowledge ${plural(ids.length, 'event')}?`,
+      'They stop counting as open alarms. Your name, the time and the note are kept with each event.', 'Acknowledge');
+    if (note === null) return;
+    run(ackBtn, null, async () => {
+      const r = await api('POST', '/events/ack', { event_ids: ids, note: note || null });
+      toast(`${plural(r.acked, 'event')} acknowledged` + (r.acked < ids.length ? `, ${ids.length - r.acked} had been acknowledged already` : '') + '.', 'ok');
+      done();
+    });
+  } }, icon('check', 'sm'), 'Acknowledge');
+  const selBar = h('div', { class: 'bulk-bar', hidden: true }, h('span', {}, nSel, ' selected'), ackBtn,
+    h('button', { type: 'button', class: 'link', onclick: () => { selected.clear(); list.redraw(); bar(); } }, 'Clear selection'));
+  function bar() {
+    nSel.textContent = String(selected.size);
+    selBar.hidden = !selected.size;
+    ackBtn.replaceChildren(icon('check', 'sm'), `Acknowledge ${selected.size}`);
+    const o = openRows();
+    allBox.disabled = !o.length;
+    allBox.checked = o.length > 0 && o.every(e => selected.has(e.event_id));
+    allBox.indeterminate = !allBox.checked && o.some(e => selected.has(e.event_id));
+  }
+  const cols = [op ? [allBox, e => e.open ? h('input', { type: 'checkbox', checked: selected.has(e.event_id), 'aria-label': 'Select event ' + e.event_id,
+    onchange: ev => { if (ev.target.checked) selected.add(e.event_id); else selected.delete(e.event_id); bar(); } }) : '', 'sel'] : null,
+  ...columns].filter(Boolean);
+  const wrap = h('div');
+  function load() {
+    selected.clear(); rows = [];
+    list = pagedList('/events', params(), cols, emptyText, { onRows: (r, more) => { rows = r; bar(); if (onRows) onRows(r, more); } });
+    wrap.replaceChildren(list);
+    bar();
+  }
+  function done() { load(); if (onChange) onChange(); }
+  load();
+  return { node: h('div', {}, op ? selBar : null, wrap), reload: load, done };
+}
 
 async function viewMeter(serial, tab) {
   const m = await api('GET', '/meters/' + enc(serial));
@@ -1952,14 +2031,17 @@ function viewDaily() {
 // --- tab: events
 function meterEvents(ctx) {
   const sev = select([['', 'Any severity'], ['error', 'error'], ['warning', 'warning'], ['info', 'info']], '');
+  const status = select(EVENT_STATUS, 'all');
   const kind = h('input', { placeholder: 'e.g. link_error' });
   const from = h('input', { type: 'datetime-local' }), to = h('input', { type: 'datetime-local' });
   const list = h('div');
-  const params = () => ({ serial: ctx.serial, severity: sev.value, kind: kind.value.trim(), from: from.value, to: to.value });
-  const refresh = () => list.replaceChildren(pagedList('/events', params(), EVENT_COLUMNS, 'No events match.'));
-  [sev, kind, from, to].forEach(el => el.addEventListener('change', refresh));
+  const params = () => ({ serial: ctx.serial, severity: sev.value, status: status.value === 'all' ? '' : status.value,
+    kind: kind.value.trim(), from: from.value, to: to.value });
+  const refresh = () => list.replaceChildren(eventTable(params, EVENT_COLUMNS).node);
+  [sev, status, kind, from, to].forEach(el => el.addEventListener('change', refresh));
   refresh();
-  return h('div', {}, h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), field('From', from), field('To', to),
+  return h('div', {}, h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Status', status), field('Kind', kind),
+    field('From', from), field('To', to),
     h('div', { class: 'toolbar-end' }, csvBtn(b => downloadCsv(b, '/events', params(), `events-${ctx.serial}.csv`)))), list);
 }
 
@@ -2384,16 +2466,42 @@ async function viewEvents() {
   const kinds = h('datalist', { id: 'event-kinds' });
   const group = select([['', 'Any group'], ...groups.items.map(g => g.name)], routeQuery.get('group') || '');
   const serial = h('input', { type: 'search', placeholder: 'Exact serial', value: routeQuery.get('serial') || '' });
+  const status = select(EVENT_STATUS, routeQuery.get('status') || 'open');
   const summary = h('div', {}, skeleton());
   const list = h('div');
+  const op = can('operator');
+  let asOf = null;           // server time when the list was loaded: "acknowledge all" stops there
+  // Unacknowledged: open alarms of any age (the range applies to the summary only)
   const params = () => ({ severity: sev.value, kind: kind.value.trim(), group: group.value, serial: serial.value.trim(),
-    from: isoAgo(rangeMs(range)) });
+    status: status.value === 'all' ? '' : status.value, from: status.value === 'open' ? '' : isoAgo(rangeMs(range)) });
+  const rangeNote = h('span', { class: 'muted small' });
+  const ackAll = h('button', { type: 'button', hidden: true, onclick: async () => {
+    const p = params();
+    const what = [p.severity ? p.severity + 's' : 'errors and warnings', p.kind && `of kind ${p.kind}`, p.group && `of group ${p.group}`,
+      p.serial && `of meter ${p.serial}`, p.from ? 'in the selected time range' : 'of any age'].filter(Boolean).join(' ');
+    const note = await askNote(`Acknowledge ${ackAll.dataset.n} open events?`,
+      `Every open ${what} up to ${fmtTime(asOf)} (when this list was loaded). Newer events stay open.`, 'Acknowledge all');
+    if (note === null) return;
+    run(ackAll, null, async () => {
+      const r = await api('POST', '/events/ack', { severity: p.severity || null, kind: p.kind || null, group: p.group || null,
+        serial: p.serial || null, from: p.from || null, to: asOf, note: note || null });
+      toast(`${plural(r.acked, 'event')} acknowledged.`, 'ok');
+      refresh();
+    });
+  } });
+  function onRows(rows, more) {
+    const n = rows.filter(e => e.open).length;
+    ackAll.hidden = !op || !n || status.value === 'acked';
+    ackAll.dataset.n = more ? `${fmtNum(n)}+` : fmtNum(n);
+    ackAll.replaceChildren(icon('check', 'sm'), `Acknowledge all matching (${ackAll.dataset.n})`);
+  }
   async function loadSummary() {
     const d = await api('GET', '/stats/events' + qs({ from: isoAgo(rangeMs(range)) }));
     kinds.replaceChildren(...d.by_kind.map(k => h('option', { value: k.kind })));
     const sevCard = (s, cls, ic) => h('button', { type: 'button', class: 'sev ' + cls + (sev.value === s ? ' on' : ''),
       'aria-pressed': sev.value === s ? 'true' : 'false', onclick: () => { sev.value = sev.value === s ? '' : s; refresh(); } },
-    icon(ic, 'sm'), s, h('b', {}, fmtNum(d.by_severity[s])));
+    icon(ic, 'sm'), s, d.open_by_severity[s] ? h('span', { class: 'small' }, `${fmtNum(d.open_by_severity[s])} open`) : null,
+    h('b', {}, fmtNum(d.by_severity[s])));
     summary.replaceChildren(h('div', { class: 'dash-grid' },
       h('section', { class: 'panel span-4' }, h('h2', {}, 'By severity'),
         h('div', { class: 'sev-col' }, sevCard('error', 'm-bad', 'failed'), sevCard('warning', 'm-warn', 'alert'), sevCard('info', 'm-none', 'bell'))),
@@ -2405,24 +2513,36 @@ async function viewEvents() {
           ['Meter', m => h('a', { href: '#/meters/' + enc(m.serial) + '/events', class: 'mono' }, m.serial)],
           ['Errors', m => m.errors, 'num'], ['Warnings', m => m.warnings, 'num'], ['Last', m => fmtTime(m.last_at)],
         ], d.top_meters) : empty('No errors or warnings in this range.', '', 'check'))));
+    return d;
   }
-  function refresh() {
-    history.replaceState(null, '', '#/events' + qs({ ...params(), from: '', range: range === '24h' ? '' : range }));
-    list.replaceChildren(pagedList('/events', params(), [
+  async function refresh() {
+    history.replaceState(null, '', '#/events' + qs({ ...params(), from: '', status: status.value === 'open' ? '' : status.value,
+      range: range === '24h' ? '' : range }));
+    rangeNote.textContent = status.value === 'open' ? 'Open alarms of any age; the time range applies to the summary.' : '';
+    ackAll.hidden = true;
+    list.replaceChildren(skeleton());
+    try {
+      asOf = (await loadSummary()).to;
+    } catch (e) {
+      asOf = new Date().toISOString();
+      if (e.status !== 401) summary.replaceChildren(errorState(e.message, refresh));
+    }
+    list.replaceChildren(eventTable(params, [
       ['Time', e => fmtTime(e.ts)], ['Meter', e => h('a', { href: '#/meters/' + enc(e.serial) + '/events', class: 'mono' }, e.serial)],
-      ...EVENT_COLUMNS.slice(1)], 'No events match.'));
-    loadSummary().catch(e => summary.replaceChildren(errorState(e.message, refresh)));
+      ...EVENT_COLUMNS.slice(1)], { onRows, onChange: () => loadSummary().catch(() => {}) }).node);
   }
-  [sev, kind, group, serial].forEach(el => el.addEventListener('change', refresh));
+  [sev, kind, group, serial, status].forEach(el => el.addEventListener('change', refresh));
   refresh();
   live(loadSummary);
   return h('div', {},
     pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift and jumps, billing periods, link changes.',
       actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/events', params(), 'events.csv'))] }),
     summary,
-    h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Kind', kind), kinds, field('Group', group), field('Meter', serial)),
+    h('div', { class: 'panel toolbar' }, field('Status', status), field('Severity', sev), field('Kind', kind), kinds, field('Group', group),
+      field('Meter', serial), h('div', { class: 'toolbar-end' }, rangeNote, ackAll)),
     list,
-    h('p', { class: 'muted small' }, 'Events are read-only here. A meter_alarm is a tamper or supply event newly read from the meter\'s own ',
+    h('p', { class: 'muted small' }, 'Errors and warnings stay open until an operator acknowledges them (who, when and the note are kept). ',
+      'A meter_alarm is a tamper or supply event newly read from the meter\'s own ',
       'event logs: all of them are in the ', h('a', { href: '#/meter-log' }, 'meter event log'), '.'));
 }
 
