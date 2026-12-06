@@ -14,8 +14,9 @@ Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs
                 trace on / off and reads traces; adds and changes meters
                 (POST /meters, PATCH /meters/{serial}), groups and their members,
                 and schedules; acknowledges alarms (POST /events/ack)
-       admin    also changes meter models and their objects, lists, adds and
-                changes boards (/devices), and reads the audit log (GET /audit)
+       admin    also changes meter models and their objects, the display names of
+                OBIS codes (PUT / DELETE /names/{obis}), lists, adds and changes
+                boards (/devices), and reads the audit log (GET /audit)
 
 Changes take the same checks as hes_cli.py (the same functions do the work). Answers:
 400 bad input, 404 no such meter / group / schedule / model / board, 409 the name
@@ -72,7 +73,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 13
+API_SCHEMA_VERSION = 14
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -674,9 +675,9 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                 """SELECT g.name FROM meter_groups g JOIN meter_group_members gm USING (group_id)
                    JOIN meters m USING (meter_id) WHERE m.serial = %s ORDER BY g.name""", (serial,))]
             cur = conn.execute(
-                """SELECT DISTINCT ON (r.obis) r.obis, o.name, r.value, r.value_text, r.unit, r.ts
+                """SELECT DISTINCT ON (r.obis) r.obis, obis_name(r.obis, m.model) AS name, r.value,
+                          r.value_text, r.unit, r.ts
                    FROM readings r JOIN meters m USING (meter_id)
-                   LEFT JOIN model_objects o ON o.model = m.model AND o.obis = r.obis
                    WHERE m.serial = %s ORDER BY r.obis, r.ts DESC""", (serial,))
             names = [d.name for d in cur.description]
             out["latest_readings"] = [{n: cell(v) for n, v in zip(names, r)} for r in cur]
@@ -690,10 +691,10 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         np = hes_cli.nameplate_of(conn, mid)
         if np is None:
             return None
-        names = dict(conn.execute("SELECT obis, name FROM model_objects WHERE model = %s", (model,)).fetchall())
+        names = hes_cli.names_of_keys(conn, mid, list(np["vals"]))
         order = lambda kv: (kv[0] not in hes_cli.NAMEPLATE_LABELS,  # noqa: E731
                             hes_cli.obis_key(kv[0].split(":")[0]), kv[0])
-        values = [{"obis": k, "name": hes_cli.NAMEPLATE_LABELS.get(k) or names.get(k, ""), "value": v,
+        values = [{"obis": k, "name": names.get(k) or "", "value": v,
                    "unit": np["units"].get(k)} for k, v in sorted(np["vals"].items(), key=order)]
         return {"read_at": cell(np["read_at"]), "changed_at": cell(np["changed_at"]), "values": values}
 
@@ -703,6 +704,33 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         with pool.connection() as conn:
             mid, model = meter_row(conn, serial)
             return {"nameplate": nameplate_out(conn, mid, model)}
+
+    @app.get("/names")
+    def names(model: Optional[str] = None, search: Optional[str] = None, _=Depends(viewer)):
+        """Display names of OBIS codes. names: {code: name} for the model (its own names,
+        then the IS 15959 / edited general names, then its object names; no model: the
+        general names). items: the same as rows with their source (standard, edited,
+        custom, model, object) and the IS 15959 name; search filters items. A key
+        "code:5" is named "<name> time", "code:N" "<name> (attribute N)"."""
+        with pool.connection() as conn:
+            try:
+                hes_cli.check_model(conn, model)
+            except hes_cli.NotFound as e:
+                raise HTTPException(404, str(e))
+            items = hes_cli.names_list(conn, model or "")
+        found = [dict(r, updated_at=cell(r["updated_at"])) for r in items]
+        if search:
+            t = search.lower()
+            found = [r for r in found if t in r["obis"] or t in r["name"].lower()]
+        return {"model": model, "names": {r["obis"]: r["name"] for r in items}, "items": found}
+
+    @app.get("/meters/{serial}/unnamed")
+    def unnamed(serial: str, _=Depends(viewer)):
+        """Codes the meter has stored values for (readings, profiles, billing, logs, name
+        plate) that have no name: [{key, source}]."""
+        with pool.connection() as conn:
+            mid, model = meter_row(conn, serial)
+            return {"model": model, "items": hes_cli.unnamed_keys(conn, mid)}
 
     @app.get("/meters/{serial}/readings")
     def readings(serial: str, start: Optional[datetime] = Query(None, alias="from"),
@@ -715,8 +743,9 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         time_range("r.ts", start, end, where, vals)
         if obis:
             where.append("r.obis = ANY(%s)"); vals.append(obis)
-        return page("""SELECT r.ts, r.obis, o.name, r.value, r.value_text, r.unit, r.ts AS _k0, r.obis AS _k1
-                       FROM readings r LEFT JOIN model_objects o ON o.model = %s AND o.obis = r.obis""",
+        return page("""SELECT r.ts, r.obis, obis_name(r.obis, %s) AS name, r.value, r.value_text, r.unit,
+                              r.ts AS _k0, r.obis AS _k1
+                       FROM readings r""",
                     where, [model] + vals, [("r.ts", "timestamptz"), ("r.obis", "text")], True,
                     format, limit, cursor, f"readings-{serial}")
 
@@ -1737,6 +1766,36 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                    lambda c: hes_cli.learn_model(c, name, body.from_meter, body.manufacturer, body.description,
                                                  body.prune))
         return {k: cell(v) for k, v in r.items()}
+
+    class NameFields(BaseModel):
+        name: str = Field(description="display name, 1-100 characters")
+        model: Optional[str] = Field(None, description="only for this model (default: every model)")
+
+    def name_out(obis, model):
+        with pool.connection() as conn:
+            row = conn.execute("""SELECT obis, model, name, std_name, updated_at FROM obis_names
+                                  WHERE obis = %s AND model = %s""", (obis, model or "")).fetchone()
+            resolved = conn.execute("SELECT obis_name(%s, %s)", (obis, model or "")).fetchone()[0]
+        out = {"obis": obis, "model": model, "resolved": resolved}
+        if row:
+            out.update(name=row[2], std_name=row[3], updated_at=cell(row[4]))
+        return out
+
+    @app.put("/names/{obis}")
+    def set_name(obis: str, body: NameFields, p: Principal = Depends(require("admin", "set-name"))):
+        """Name a code for every model, or (model) for one model only."""
+        change(p, "set-name", obis, masked(body),
+               lambda c: hes_cli.set_name(c, obis, body.name, body.model or ""))
+        return name_out(obis, body.model)
+
+    @app.delete("/names/{obis}")
+    def unset_name(obis: str, model: Optional[str] = None,
+                   p: Principal = Depends(require("admin", "unset-name"))):
+        """A general name goes back to its IS 15959 name; a model's own name or a custom
+        name is removed. Answers {obis, model, result: reset|removed, resolved}."""
+        r = change(p, "unset-name", obis, {"model": model} if model else {},
+                   lambda c: hes_cli.unset_name(c, obis, model or ""))
+        return dict(name_out(obis, model), result=r)
 
     # boards (admin) ---------------------------------------------------
     class DeviceFields(BaseModel):
