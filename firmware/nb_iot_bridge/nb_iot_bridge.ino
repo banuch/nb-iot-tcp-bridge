@@ -31,7 +31,7 @@
 //              signature = HMAC-SHA256(secret, deviceId + "|" + nonce), hex
 //              boot: why the ESP32 last started, seconds since, logins since
 //              (1 = first after the restart) and recovery counts since boot
-//              modem: IMEI (AT+CGSN=1), IP (AT+CGPADDR=1, read again after
+//              modem: IMEI (AT+CGSN=1), IP (AT+CGPADDR / AT+CGCONTRDP, read again after
 //              every attach) and SIM ICCID (AT+QCCID); a value not read is ""
 //    broker -> {"status":"ok"}\n
 //  After that the socket is raw bytes: TCP -> meter, meter -> TCP
@@ -274,17 +274,77 @@ void readModemIds() {
   }
 }
 
-// +CGPADDR: 1,"2405:203:4b3c:6f::10" (or an IPv4 and an IPv6 address): the
-// first one. Read after every attach: the network can hand out a new address.
-void readModemIp() {
+// Send cmd and collect the lines that start with prefix until OK / ERROR.
+int atLines(const char *cmd, const char *prefix, String *out, int maxOut, uint32_t timeoutMs = 3000) {
+  MODEM.print(cmd); MODEM.print("\r\n");
+  int n = 0;
+  uint32_t t = millis();
   String l;
-  if (!at("AT+CGPADDR=1", 2000, &l, "+CGPADDR:")) { LOG.println("[MDM] no address"); return; }
-  String v = afterColon(l);                     // 1,2405:...[,10.x.x.x]
-  int c = v.indexOf(',');
-  v = c >= 0 ? v.substring(c + 1) : "";
-  c = v.indexOf(',');
-  if (c >= 0) v = v.substring(0, c);
-  String ip = keepChars(v, "0123456789abcdefABCDEF:.", 45);
+  while (millis() - t < timeoutMs) {
+    if (!readLine(l, timeoutMs - (millis() - t))) break;
+    if (l == "OK" || l.startsWith("ERROR") || l.startsWith("+CME ERROR")) break;
+    if (l.startsWith(prefix) && n < maxOut) out[n++] = l;
+  }
+  return n;
+}
+
+// Field i (0-based) of a comma list, quotes removed.
+String field(const String &v, int i) {
+  int s = 0;
+  for (int k = 0; k < i; k++) { s = v.indexOf(',', s); if (s < 0) return ""; s++; }
+  int e = v.indexOf(',', s);
+  String f = e < 0 ? v.substring(s) : v.substring(s, e);
+  f.trim();
+  f.replace("\"", "");
+  return f;
+}
+
+// An address as the modem prints it -> text: "2405:..." / "10.1.2.3" as they are;
+// "a.b.c.d.m.m.m.m" (IPv4 + mask) -> the first 4; 16 or 32 dotted bytes (IPv6 [+ mask])
+// -> hex groups. Space-separated "addr mask" -> addr. "" when it is none of these.
+String addrText(String v) {
+  int sp = v.indexOf(' ');
+  if (sp > 0) v = v.substring(0, sp);
+  v = keepChars(v, "0123456789abcdefABCDEF:.", 140);
+  if (v.indexOf(':') >= 0) return v.length() <= 45 ? v : "";
+  int b[32], n = 0, s = 0;
+  while (n < 32) {
+    int e = v.indexOf('.', s);
+    String p = e < 0 ? v.substring(s) : v.substring(s, e);
+    if (!p.length()) break;
+    b[n++] = p.toInt();
+    if (e < 0) break;
+    s = e + 1;
+  }
+  if ((n == 4 || n == 8) && (b[0] | b[1] | b[2] | b[3])) return String(b[0]) + "." + b[1] + "." + b[2] + "." + b[3];
+  if (n == 16 || n == 32) {
+    char o[40]; int k = 0;
+    for (int i = 0; i < 16; i += 2) k += snprintf(o + k, sizeof(o) - k, i ? ":%x" : "%x", (b[i] << 8) | b[i + 1]);
+    return String(o);
+  }
+  return "";
+}
+
+// The modem's address, read after every attach (the network can hand out a new one).
+// AT+CGPADDR (all contexts): the first address; else AT+CGCONTRDP: the local address
+// (4th field). Raw answers are logged, so a modem that answers differently shows why.
+void readModemIp() {
+  String lines[4], ip;
+  int n = atLines("AT+CGPADDR", "+CGPADDR:", lines, 4);
+  for (int i = 0; i < n && !ip.length(); i++) {
+    LOG.println("[MDM] " + lines[i]);
+    String v = afterColon(lines[i]);            // cid,addr[,addr2]
+    ip = addrText(field(v, 1));
+    if (!ip.length()) ip = addrText(field(v, 2));
+  }
+  if (!ip.length()) {
+    n = atLines("AT+CGCONTRDP", "+CGCONTRDP:", lines, 4);
+    for (int i = 0; i < n && !ip.length(); i++) {
+      LOG.println("[MDM] " + lines[i]);
+      ip = addrText(field(afterColon(lines[i]), 3));
+    }
+  }
+  if (!ip.length()) { LOG.println("[MDM] no address from the modem"); return; }
   if (ip != modemIp) LOG.printf("[MDM] address %s\n", ip.c_str());
   modemIp = ip;
 }

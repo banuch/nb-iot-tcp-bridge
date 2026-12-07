@@ -12,7 +12,8 @@
 //              and in device_online (login 1 = first login after a restart)
 //              ..."modem":{"imei","ip","iccid"} (optional): the board's modem
 //              identity; the device ID is normally the IMEI. Cleaned, logged,
-//              in /devices and in device_online
+//              in /devices and in device_online. Without an ip the source
+//              address of the connection is used ("ip_src":"peer")
 //    broker -> {"status":"ok"}\n            (or {"status":"error",...} + close)
 //  then raw bytes both ways.
 //
@@ -134,6 +135,7 @@ function cleanModem(m) {
   if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
   const out = {};
   for (const [k, re] of Object.entries(MODEM_FIELDS)) if (typeof m[k] === 'string' && re.test(m[k])) out[k] = m[k];
+  if (out.ip) out.ip = out.ip.toLowerCase();       // BC65 prints IPv6 in capitals; one spelling per address
   return Object.keys(out).length ? out : null;
 }
 
@@ -198,6 +200,12 @@ net.createServer((sock) => {
     link.since = link.lastSeen = new Date().toISOString();
     link.boot = cleanBoot(msg.boot);
     link.modem = cleanModem(msg.modem);
+    // No IP from the modem: the address the board connects from. NB-IoT IPv6 has no NAT,
+    // so it is the board's own address (an IPv4 behind carrier NAT would not be).
+    if (link.modem && !link.modem.ip) {
+      const src = (sock.remoteAddress || '').replace(/^::ffff:/, '');
+      if (MODEM_FIELDS.ip.test(src)) { link.modem.ip = src; link.modem.ip_src = 'peer'; }
+    }
     sock.write(JSON.stringify({ status: 'ok' }) + '\n');
     const b = link.boot, m = link.modem;
     log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : '')
