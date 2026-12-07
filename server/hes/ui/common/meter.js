@@ -369,6 +369,8 @@ function deltas(rows, key) {
   }
   return out;
 }
+// energy per day: only between snapshots one day apart (a gap of days is no one day's energy)
+const dayDeltas = (rows, key) => deltas(rows, key).filter(x => Math.abs(Date.parse(x.row.ts) - Date.parse(x.prev.ts) - 864e5) < 3 * 3600e3);
 // Single-series columns: items [{label, full, v}]
 function columnChart(items, name, unit) {
   return chartBox(name, w => {
@@ -486,7 +488,7 @@ async function meterDaily(ctx) {
   const rows = d.items.slice().reverse();
   const keys = [...new Set(rows.flatMap(r => Object.keys(r.vals || {})))];
   const main = keys.includes('1.0.1.8.0.255') ? '1.0.1.8.0.255' : keys[0];
-  const dl = deltas(rows, main);
+  const dl = dayDeltas(rows, main);
   const unit = dl[0]?.unit || '';
   const byTs = new Map(dl.map(x => [x.row.ts, x]));
   const exp = csvBtn(b => downloadCsv(b, path, {}, `daily-${serial}.csv`));
