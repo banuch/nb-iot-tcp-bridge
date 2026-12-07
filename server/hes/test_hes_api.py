@@ -535,10 +535,22 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.get("/ui/")
     csp = r.headers.get("content-security-policy", "")
     check("page served without a token, with a strict CSP",
-          r.status_code == 200 and r.headers["content-type"].startswith("text/html") and 'src="app.js"' in r.text
+          r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+          and 'href="dashboard/"' in r.text and 'href="config/"' in r.text
           and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
           and r.headers.get("x-frame-options") == "DENY", (r.status_code, r.headers))
-    r = client.get("/ui/app.js")
+    pages = {a: client.get(f"/ui/{a}/") for a in ("dashboard", "config")}
+    check("both apps served: their own script after the shared ones, with the CSP",
+          all(p.status_code == 200 and 'src="../common/core.js"' in p.text and 'src="../common/meter.js"' in p.text
+              and 'src="app.js"' in p.text and 'id="appswitch"' in p.text
+              and "content-security-policy" in p.headers for p in pages.values()),
+          {a: p.status_code for a, p in pages.items()})
+    check("app scripts and shared code served",
+          all(client.get(u).status_code == 200 for u in ("/ui/common/core.js", "/ui/common/meter.js", "/ui/common/landing.js",
+                                                          "/ui/common/style.css", "/ui/config/app.js", "/ui/dashboard/app.js")))
+    check("no inline script or style in the app pages",
+          all("<script>" not in p.text and "style=" not in p.text and "<style" not in p.text for p in pages.values()))
+    r = client.get("/ui/config/app.js")
     check("page script served with the CSP", r.status_code == 200 and "javascript" in r.headers["content-type"]
           and "content-security-policy" in r.headers, r.headers)
     check("API answers and /docs carry no page CSP",
@@ -683,7 +695,7 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("/service: stopped -> not ok", r.json()["ok"] is False and r.json()["message"] == "the HES service was stopped",
           r.text)
     check("/service needs a token", client.get("/service").status_code == 401)
-    check("page has the banner slot", 'id="banner"' in client.get("/ui/").text)
+    check("page has the banner slot", 'id="banner"' in client.get("/ui/config/").text and 'id="banner"' in client.get("/ui/dashboard/").text)
     acts = {a: (oks.count(True), oks.count(False)) for a in ("set-meter", "group-add", "add-schedule", "set-device")
             for oks in [[x[4] for x in audit_rows(conn, a)]]}
     check("changes and refusals audited per action",
