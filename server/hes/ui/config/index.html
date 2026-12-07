@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HES Configuration · Wintek HES</title>
+  <link rel="stylesheet" href="../common/style.css">
+  <script src="../common/core.js" defer></script>
+  <script src="../common/meter.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="app" class="app" hidden>
+    <aside id="sidebar" class="sidebar" aria-label="Main navigation">
+      <a class="brand" href="#/" id="brand">
+        <span class="brand-mark" id="brand-mark"></span>
+        <span class="brand-text"><span class="brand-name" id="brand-name">Wintek HES</span><span class="brand-sub" id="brand-sub"></span></span>
+      </a>
+      <nav id="nav" class="nav"></nav>
+      <div class="sidebar-foot">
+        <button type="button" id="collapse" class="icon-btn side-btn" aria-label="Collapse sidebar" title="Collapse sidebar"></button>
+        <div class="company">WINTEK SOLUTIONS</div>
+      </div>
+    </aside>
+    <div id="backdrop" class="backdrop" hidden></div>
+    <div class="shell">
+      <header class="topbar">
+        <button type="button" id="menu" class="icon-btn menu-btn" aria-label="Open navigation"></button>
+        <nav id="appswitch" class="appswitch" aria-label="Switch app"></nav>
+        <ol id="crumbs" class="crumbs" aria-label="Breadcrumb"></ol>
+        <form id="gsearch" class="gsearch" role="search">
+          <span id="gsearch-icon" class="gsearch-icon"></span>
+          <input id="gsearch-input" type="search" placeholder="Go to meter serial…" aria-label="Go to meter by serial" autocomplete="off">
+          <kbd>/</kbd>
+        </form>
+        <div class="top-tools">
+          <span id="health" class="health" role="status" title="HES service"><span class="dot"></span><span class="health-text">Checking…</span></span>
+          <span id="clock" class="clock"></span>
+          <label class="refresh" title="Auto-refresh of live parts (jobs in progress)">
+            <span id="refresh-icon"></span>
+            <select id="refresh" aria-label="Auto-refresh">
+              <option value="0">Off</option><option value="5">5 s</option><option value="15">15 s</option><option value="60">60 s</option>
+            </select>
+          </label>
+          <button type="button" id="theme" class="icon-btn" aria-label="Switch theme" title="Switch theme"></button>
+          <div class="user">
+            <span id="user-icon" class="avatar"></span>
+            <span class="user-text"><span id="who" class="user-name"></span><span id="role" class="user-role"></span></span>
+            <button type="button" id="signout" class="icon-btn" aria-label="Sign out" title="Sign out"></button>
+          </div>
+        </div>
+      </header>
+      <div id="banner" class="banner" role="alert" hidden></div>
+      <main id="view" class="view"></main>
+    </div>
+  </div>
+  <main id="login" class="login-page" hidden></main>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+  <dialog id="dialog" class="dialog"></dialog>
+  <noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

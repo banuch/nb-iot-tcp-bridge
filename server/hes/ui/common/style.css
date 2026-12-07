@@ -82,12 +82,9 @@ svg.icon.lg { width: 28px; height: 28px; }
 }
 .nav-item:hover { background: var(--sidebar-hover); text-decoration: none; color: #fff; }
 .nav-item.active { background: var(--sidebar-active); color: #fff; }
-.nav-item.planned { color: var(--sidebar-muted); }
-.nav-item.planned:hover { color: var(--sidebar-text); }
 .nav-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tag { font-size: 10px; padding: 0 6px; border-radius: 9px; border: 1px solid currentColor; line-height: 16px; white-space: nowrap; }
 .sidebar-foot { border-top: 1px solid #1e293b; padding: 8px 12px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.planned-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sidebar-muted); flex: 1; cursor: pointer; }
 .company { width: 100%; font-size: 10.5px; letter-spacing: .14em; color: var(--sidebar-muted); font-weight: 600; }
 .side-btn { color: var(--sidebar-text); }
 .side-btn:hover { background: var(--sidebar-hover); }
@@ -96,12 +93,10 @@ svg.icon.lg { width: 28px; height: 28px; }
   .app.collapsed .sidebar { width: var(--side-w-collapsed); }
   .app.collapsed .brand { padding: 14px 16px; }
   .app.collapsed .brand-text, .app.collapsed .nav-label, .app.collapsed .nav-item .tag,
-  .app.collapsed .nav-title, .app.collapsed .planned-toggle, .app.collapsed .company,
-  .app.collapsed .nav-item.planned { display: none; }
+  .app.collapsed .nav-title, .app.collapsed .company { display: none; }
   .app.collapsed .nav-item { justify-content: center; padding: 9px 0; }
   .app.collapsed .nav-section { margin-top: 6px; padding-top: 6px; border-top: 1px solid #1e293b; }
   .app.collapsed .nav-section:first-child { border-top: 0; }
-  .app.collapsed .nav-section:not(:has(.nav-item:not(.planned))) { display: none; }
   .app.collapsed .sidebar-foot { justify-content: center; }
   .app.collapsed #collapse svg { transform: rotate(180deg); }
 }
@@ -118,7 +113,7 @@ svg.icon.lg { width: 28px; height: 28px; }
 .crumbs li + li::before { content: "/"; margin-right: 6px; color: var(--line); }
 .crumbs li:last-child { color: var(--text); font-weight: 500; }
 .crumbs a { color: var(--muted); }
-.gsearch { position: relative; display: flex; align-items: center; width: 260px; }
+.gsearch { position: relative; display: flex; align-items: center; width: 260px; flex: 0 1 260px; min-width: 160px; }
 .gsearch input { width: 100%; padding-left: 32px; padding-right: 30px; background: var(--panel-2); border-color: transparent; }
 .gsearch input:focus { background: var(--panel); border-color: var(--line); }
 .gsearch-icon { position: absolute; left: 9px; color: var(--muted); display: flex; }
@@ -242,8 +237,6 @@ button:disabled { opacity: .5; cursor: default; }
 .empty .icon { color: var(--muted); }
 .empty strong { color: var(--text); font-weight: 600; }
 .state-error { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
-.planned-page { max-width: 640px; margin: 40px auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
-.planned-page .ident-icon { width: 56px; height: 56px; }
 
 /* ------------------------------------------------------------ dialog and toasts */
 .dialog { border: 1px solid var(--line); border-radius: 10px; padding: 0; background: var(--panel); color: var(--text); width: min(460px, calc(100vw - 32px)); box-shadow: var(--shadow-lg); }
@@ -423,6 +416,8 @@ button.sev.on { border-color: var(--accent); }
   .clock, .user-text { display: none; }
   .gsearch { width: 200px; }
 }
+/* the app switch and the page title say where you are: the breadcrumb goes first when space runs out */
+@media (max-width: 1280px) { .crumbs { display: none; } .appswitch { margin-right: auto; } }
 @media (max-width: 900px) {
   .sidebar { position: fixed; left: 0; top: 0; transform: translateX(-100%); transition: transform .18s ease; width: var(--side-w) !important; }
   .app.nav-open .sidebar { transform: none; }
@@ -461,3 +456,30 @@ input.narrow { width: 7em; }
 .zone-seg.zone-7, .sw.zone-7 { background: var(--zone-7); }
 .zone-seg.zone-8, .sw.zone-8 { background: var(--zone-8); }
 .zone-seg.zone-x, .sw.zone-x { background: var(--viz-none); }
+
+/* ---- the two apps: switch in the top bar, landing page (/ui/) */
+.appswitch { display: flex; gap: 2px; padding: 3px; background: var(--panel-2); border-radius: 8px; flex: none; }
+.app-tab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 6px; color: var(--muted); font-weight: 500; font-size: 13px; white-space: nowrap; }
+.app-tab:hover { color: var(--text); text-decoration: none; }
+.app-tab.on { background: var(--panel); color: var(--accent); box-shadow: var(--shadow); }
+a.button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--text); font-weight: 500; }
+a.button:hover { background: var(--panel-2); text-decoration: none; }
+@media (max-width: 640px) { .app-tab span { display: none; } .app-tab { padding: 5px 8px; } }
+
+.landing { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; padding: 32px 16px; }
+.landing-brand { display: flex; align-items: center; gap: 12px; }
+.landing-brand .brand-name { font-size: 20px; font-weight: 700; display: block; }
+.landing-brand .brand-sub { color: var(--muted); font-size: 13px; }
+.landing h1 { margin: 0; font-size: 22px; font-weight: 600; }
+.landing-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 340px)); gap: 18px; justify-content: center; width: 100%; }
+.landing-tile { display: flex; flex-direction: column; gap: 10px; padding: 24px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel); color: var(--text); box-shadow: var(--shadow); transition: border-color .15s, transform .15s; }
+.landing-tile:hover { text-decoration: none; border-color: var(--accent); transform: translateY(-2px); }
+.landing-icon { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
+.landing-icon .icon.lg { width: 26px; height: 26px; }
+.landing-brand .brand-mark .icon.lg { width: 20px; height: 20px; }
+.landing-title { font-size: 18px; font-weight: 600; }
+.landing-text { color: var(--muted); flex: 1; }
+.landing-go { color: var(--accent); font-weight: 500; }
+.landing-foot { color: var(--muted); font-size: 12px; letter-spacing: .06em; }

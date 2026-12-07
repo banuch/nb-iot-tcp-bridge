@@ -38,7 +38,8 @@ Operator and admin actions are written to the audit log, also when refused (wron
 role, bad input, unknown meter, a read already running); secrets and passwords as ***.
 GET /stats/summary, /stats/jobs, /stats/meters and /stats/events (viewer) count for the
 dashboard in the database; their answers are cached for 15 s.
-Interactive docs: /docs. The web page (hes/ui/) is served at /ui/;
+Interactive docs: /docs. The web pages (hes/ui/) are served at /ui/: the meter data dashboard
+(/ui/dashboard/) and the device configuration (/ui/config/), one sign-in for both;
 GET /me tells a token its name and role.
 Listens on 127.0.0.1 only by default: put a TLS proxy in front before opening it up.
 """
