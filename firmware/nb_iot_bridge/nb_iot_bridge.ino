@@ -26,10 +26,13 @@
 //    broker -> {"type":"CHALLENGE","nonce":"<hex>"}\n
 //    device -> {"type":"BRIDGE_HELLO","deviceId":"..","signature":"<hmac>",
 //               "boot":{"reason":"task_watchdog","uptime_s":40,"login":1,
-//                       "open_fails":0,"reattaches":0,"modem_restarts":0}}\n
+//                       "open_fails":0,"reattaches":0,"modem_restarts":0},
+//               "modem":{"imei":"86..","ip":"2405:..","iccid":"8991.."}}\n
 //              signature = HMAC-SHA256(secret, deviceId + "|" + nonce), hex
 //              boot: why the ESP32 last started, seconds since, logins since
 //              (1 = first after the restart) and recovery counts since boot
+//              modem: IMEI (AT+CGSN=1), IP (AT+CGPADDR=1, read again after
+//              every attach) and SIM ICCID (AT+QCCID); a value not read is ""
 //    broker -> {"status":"ok"}\n
 //  After that the socket is raw bytes: TCP -> meter, meter -> TCP
 //  (meter bytes sent after BRIDGE_SILENCE_MS of UART silence).
@@ -38,9 +41,12 @@
 //    arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M" -u -p COM22 firmware/nb_iot_bridge
 //    or: firmware\build.bat nb_iot_bridge COM22
 //
-//  USB serial (115200) shows a log. Credentials: NVS "amr_cfg"
-//  (device_id / shared_secret, same as the main firmware), else the
-//  defaults below.
+//  USB serial (115200) shows a log.
+//  Identity: the device ID is the modem's IMEI (read at every bring-up), so
+//  each board is registered on the server under its IMEI. NVS "amr_cfg"
+//  device_id overrides it (fallback for a board that must keep an old ID);
+//  BRIDGE_DEVICE_ID is used only while the IMEI cannot be read.
+//  Secret: NVS "amr_cfg" shared_secret, else BRIDGE_SHARED_SECRET.
 // =====================================================================
 
 #include <Arduino.h>
@@ -64,6 +70,10 @@
 #endif
 String DEVICE_ID     = BRIDGE_DEVICE_ID;
 String SHARED_SECRET = BRIDGE_SHARED_SECRET;
+bool   idFromNvs     = false;   // NVS device_id set: keep it, do not use the IMEI
+
+// Modem identity, sent in the HELLO ("modem")
+String modemImei, modemIp, modemIccid;
 
 // ---------------- Pins (ESP32-S3 AMR board) ---------------------------
 #define MODEM_TX_PIN 17
@@ -155,9 +165,10 @@ void loadCredentials() {
   if (p.begin("amr_cfg", true)) {
     String id = p.getString("device_id", ""), sec = p.getString("shared_secret", "");
     p.end();
-    if (id.length() && sec.length()) { DEVICE_ID = id; SHARED_SECRET = sec; LOG.println("Credentials from NVS"); return; }
+    if (id.length()) { DEVICE_ID = id; idFromNvs = true; LOG.println("Device ID from NVS (IMEI not used)"); }
+    if (sec.length()) { SHARED_SECRET = sec; LOG.println("Secret from NVS"); return; }
   }
-  LOG.println("[WARN] No NVS credentials - using sketch defaults");
+  LOG.println("[WARN] No NVS secret - using the sketch default");
 }
 
 // ---------------- Modem line I/O ------------------------------------
@@ -228,6 +239,56 @@ void nicPins(bool resetModem) {
   digitalWrite(PUSH_DATA, HIGH);  delay(200);
 }
 
+// Keep only the characters a value may have (also keeps the HELLO valid JSON).
+String keepChars(const String &v, const char *allowed, size_t maxLen) {
+  String o;
+  for (size_t i = 0; i < v.length() && o.length() < maxLen; i++)
+    if (strchr(allowed, v[i])) o += v[i];
+  return o;
+}
+
+// "+CGSN: 861234567890123" -> "861234567890123" (quotes removed).
+String afterColon(const String &l) {
+  int c = l.indexOf(':');
+  String v = c >= 0 ? l.substring(c + 1) : l;
+  v.trim();
+  v.replace("\"", "");
+  return v;
+}
+
+// IMEI and SIM ICCID: fixed for the modem / SIM, readable before registration.
+// The IMEI becomes the device ID unless NVS sets one.
+void readModemIds() {
+  String l;
+  if (at("AT+CGSN=1", 2000, &l, "+CGSN:")) {
+    String imei = keepChars(afterColon(l), "0123456789", 15);
+    if (imei.length() == 15) modemImei = imei;
+  }
+  if (at("AT+QCCID", 2000, &l, "+QCCID:"))
+    modemIccid = keepChars(afterColon(l), "0123456789ABCDEFabcdef", 22);
+  LOG.printf("[MDM] IMEI %s, ICCID %s\n", modemImei.length() ? modemImei.c_str() : "?",
+             modemIccid.length() ? modemIccid.c_str() : "?");
+  if (!idFromNvs && modemImei.length() && DEVICE_ID != modemImei) {
+    DEVICE_ID = modemImei;
+    LOG.printf("[MDM] device ID = IMEI %s\n", DEVICE_ID.c_str());
+  }
+}
+
+// +CGPADDR: 1,"2405:203:4b3c:6f::10" (or an IPv4 and an IPv6 address): the
+// first one. Read after every attach: the network can hand out a new address.
+void readModemIp() {
+  String l;
+  if (!at("AT+CGPADDR=1", 2000, &l, "+CGPADDR:")) { LOG.println("[MDM] no address"); return; }
+  String v = afterColon(l);                     // 1,2405:...[,10.x.x.x]
+  int c = v.indexOf(',');
+  v = c >= 0 ? v.substring(c + 1) : "";
+  c = v.indexOf(',');
+  if (c >= 0) v = v.substring(0, c);
+  String ip = keepChars(v, "0123456789abcdefABCDEF:.", 45);
+  if (ip != modemIp) LOG.printf("[MDM] address %s\n", ip.c_str());
+  modemIp = ip;
+}
+
 bool modemAlive() {
   for (int i = 0; i < 5; i++) if (at("AT", 600)) return true;
   return false;
@@ -247,6 +308,7 @@ bool modemUp() {
   }
   at("ATE0");
   at("AT+CFUN=1", 5000);
+  readModemIds();
   return attach();
 }
 
@@ -268,7 +330,7 @@ bool attach() {
   at("AT+CGATT=1", 10000);
   if (at("AT+CSQ", 1000, &l, "+CSQ:")) LOG.println("[MDM] " + l);
   if (at("AT+QENG=0", 2000, &l, "+QENG:")) LOG.println("[MDM] cell " + l);
-  if (at("AT+CGPADDR", 2000, &l, "+CGPADDR:")) LOG.println("[MDM] address " + l);
+  readModemIp();
   LOG.println("[MDM] registered + attached");
   pdpLost = false;
   return true;
@@ -384,9 +446,11 @@ bool authenticate() {
            "\"reattaches\":%lu,\"modem_restarts\":%lu}", bootReason, (unsigned long)(millis() / 1000),
            (unsigned long)(logins + 1), (unsigned long)openFailsTotal, (unsigned long)reattaches,
            (unsigned long)modemRestarts);
+  String modem = "{\"imei\":\"" + modemImei + "\",\"ip\":\"" + modemIp +
+                 "\",\"iccid\":\"" + modemIccid + "\"}";
   String hello = "{\"type\":\"BRIDGE_HELLO\",\"deviceId\":\"" + DEVICE_ID +
                  "\",\"signature\":\"" + hmacHex(SHARED_SECRET, DEVICE_ID + "|" + nonce) +
-                 "\",\"boot\":" + boot + "}\n";
+                 "\",\"boot\":" + boot + ",\"modem\":" + modem + "}\n";
   if (!tcpSend((const uint8_t *)hello.c_str(), hello.length())) return false;
 
   n = 0;
@@ -479,7 +543,7 @@ void setup() {
   LOG.println("\n##### NB-IoT DLMS transparent bridge #####");
   LOG.printf("[BOOT] reset reason: %s, watchdog %lu s\n", bootReason, WDT_TIMEOUT_MS / 1000);
   loadCredentials();
-  LOG.printf("Device %s -> [%s]:%d\n", DEVICE_ID.c_str(), BRIDGE_HOST, BRIDGE_PORT);
+  LOG.printf("Device %s -> [%s]:%d\n", idFromNvs ? DEVICE_ID.c_str() : "<IMEI>", BRIDGE_HOST, BRIDGE_PORT);
 }
 
 // After a failed connect: the next step of the recovery ladder.

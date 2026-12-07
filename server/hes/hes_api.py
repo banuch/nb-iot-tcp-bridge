@@ -73,7 +73,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 16
+API_SCHEMA_VERSION = 17
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -594,10 +594,11 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     m.password <> '' AS password_set, m.online, m.last_seen_at, m.read_status,
                     m.last_read_at, m.last_error_at, m.last_error,
                     CASE WHEN m.trace_until > now() THEN m.trace_until END AS trace_until,
-                    c.drift_s AS clock_drift_s, c.ts AS clock_checked_at"""
+                    c.drift_s AS clock_drift_s, c.ts AS clock_checked_at,
+                    bd.imei AS board_imei, bd.ip_addr AS board_ip, bd.iccid AS board_iccid"""
     METER_FROM = """FROM meters m LEFT JOIN LATERAL (
                       SELECT ts, drift_s FROM clock_checks cc WHERE cc.meter_id = m.meter_id ORDER BY ts DESC LIMIT 1
-                    ) c ON true"""
+                    ) c ON true LEFT JOIN devices bd ON bd.device_id = m.device_id"""
 
     # sort name -> (expression, cast, neutral value for NULL / empty, empty test or None)
     METER_SORTS = {
@@ -1846,6 +1847,7 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         enabled: Optional[bool] = None
 
     DEVICE_SELECT = """SELECT d.device_id, d.enabled, d.local_port, m.serial AS meter, d.notes,
+                              d.imei, d.ip_addr, d.iccid, d.modem_seen_at,
                               d.created_at, d.updated_at, d.device_id AS _k0
                        FROM devices d LEFT JOIN meters m USING (device_id)"""
 
@@ -1871,6 +1873,18 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         change(p, "set-device", device_id, masked(body),
                lambda c: hes_cli.update_device(c, device_id, body.secret, port, body.enabled, body.notes))
         out = one(DEVICE_SELECT + " WHERE d.device_id = %s", (device_id,), f"device {device_id}")
+        out["devices_file"] = write_devices_file()
+        return out
+
+    class DeviceRename(BaseModel):
+        new_id: str = Field(..., description="the board's new ID, normally its IMEI")
+
+    @app.post("/devices/{device_id}/rename")
+    def rename_device(device_id: str, body: DeviceRename, p: Principal = Depends(require("admin", "rename-device"))):
+        """The board gets a new ID (its IMEI, which the firmware logs in with); its meter moves with it."""
+        change(p, "rename-device", device_id, {"new_id": body.new_id},
+               lambda c: hes_cli.rename_device(c, device_id, body.new_id))
+        out = one(DEVICE_SELECT + " WHERE d.device_id = %s", (body.new_id,), f"device {body.new_id}")
         out["devices_file"] = write_devices_file()
         return out
 

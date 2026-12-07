@@ -1194,6 +1194,35 @@ def main():
               q(conn, "SELECT now() - last_seen_at < interval '1 minute' FROM meters WHERE serial = 'M1'")[0][0])
         conn.execute("UPDATE meters SET online = true WHERE serial IN ('M1', 'M2')")
 
+        # ---- boards: modem identity (IMEI, IP, ICCID) from the login
+        dev = lambda d: q(conn, "SELECT imei, ip_addr, iccid, modem_seen_at IS NOT NULL FROM devices "  # noqa: E731
+                                "WHERE device_id = %s", d)[0]
+        IMEI, IMEI2 = "861234567890123", "869999999999999"
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "DEV1", None)
+            check("modem: old firmware (no modem) leaves the device row alone", dev("DEV1") == (None, None, None, False))
+            svc.board_modem(sc, "DEV1", {"imei": IMEI, "ip": "2405:203::10", "iccid": "89910000000000000001"})
+        check("modem: the first login records IMEI, IP and ICCID without an event",
+              dev("DEV1") == (IMEI, "2405:203::10", "89910000000000000001", True)
+              and bev("M1", "ip_changed") == [] and bev("M1", "modem_changed") == [], dev("DEV1"))
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "DEV1", {"imei": IMEI, "ip": "2405:203::10", "iccid": "89910000000000000001"})
+            svc.board_modem(sc, "DEV1", {"imei": IMEI, "ip": "2405:203::22", "iccid": "89910000000000000001"})
+        ipc = bev("M1", "ip_changed")
+        check("modem: a new IP is one info event (same IP again: none)",
+              len(ipc) == 1 and ipc[0][0] == "info" and ipc[0][2]["old"] == "2405:203::10"
+              and ipc[0][2]["new"] == "2405:203::22" and dev("DEV1")[1] == "2405:203::22", ipc)
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "DEV1", {"imei": IMEI2, "ip": "bad ip!", "iccid": "89910000000000000002"})
+        mc, sc_ = bev("M1", "modem_changed"), bev("M1", "sim_changed")
+        check("modem: a new IMEI or ICCID is a warning; a bad value is ignored",
+              len(mc) == 1 and mc[0][0] == "warning" and IMEI2 in mc[0][1]
+              and len(sc_) == 1 and sc_[0][0] == "warning"
+              and dev("DEV1") == (IMEI2, "2405:203::22", "89910000000000000002", True), (mc, sc_, dev("DEV1")))
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "NO_SUCH_BOARD", {"imei": IMEI})
+        check("modem: an unknown board is ignored", True)
+
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
               code == 0 and "5.0" in out and "kWh" in out and "clock checked" in out

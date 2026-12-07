@@ -12,6 +12,8 @@ Commands:
                                              add a board; prints a generated secret
                                              if --secret is not given
   set-device ID [--secret S] [--local-port N|--no-local-port] [--enable|--disable] [--notes T]
+  rename-device ID NEW_ID                    give a board a new ID (its IMEI: the firmware
+                                             logs in with it); its meter moves with it
   add-model NAME --list obis_list.json [--manufacturer M] [--description D] [--replace]
                                              model + its OBIS objects (obis_list.json format)
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
@@ -376,6 +378,29 @@ def update_device(conn, device_id, secret=None, local_port=KEEP, enabled=None, n
         raise NotFound(f"no device {device_id}")
 
 
+def rename_device(conn, old_id, new_id):
+    """A board gets a new device ID (e.g. its IMEI, which the firmware now logs in with):
+    the row keeps its secret, legacy port, modem identity and notes, and its meter moves
+    with it. Re-export devices.json afterwards so the broker accepts the new ID."""
+    check_device_id(new_id)
+    if old_id == new_id:
+        raise UsageError("the new device ID is the same as the old one")
+    row = conn.execute("SELECT local_port FROM devices WHERE device_id = %s FOR UPDATE", (old_id,)).fetchone()
+    if row is None:
+        raise NotFound(f"no device {old_id}")
+    if conn.execute("SELECT 1 FROM devices WHERE device_id = %s", (new_id,)).fetchone():
+        raise Conflict(f"board {new_id} exists")
+    conn.execute("UPDATE devices SET local_port = NULL WHERE device_id = %s", (old_id,))   # port is UNIQUE
+    conn.execute("""INSERT INTO devices (device_id, secret, local_port, enabled, notes, created_at,
+                                         imei, ip_addr, iccid, modem_seen_at)
+                    SELECT %s, secret, %s, enabled, notes, created_at, imei, ip_addr, iccid, modem_seen_at
+                    FROM devices WHERE device_id = %s""", (new_id, row[0], old_id))
+    n = conn.execute("UPDATE meters SET device_id = %s, updated_at = now() WHERE device_id = %s",
+                     (new_id, old_id)).rowcount
+    conn.execute("DELETE FROM devices WHERE device_id = %s", (old_id,))
+    return n
+
+
 def export_devices(conn, path):
     """Write the broker's devices.json (enabled boards, atomic). Returns the count."""
     rows = conn.execute("SELECT device_id, secret, local_port FROM devices WHERE enabled ORDER BY device_id").fetchall()
@@ -394,6 +419,12 @@ def cmd_set_device(conn, a):
     update_device(conn, a.id, secret=a.secret, enabled=a.enabled, notes=a.notes,
                   local_port=None if a.no_local_port else (a.local_port if a.local_port is not None else KEEP))
     print(f"device {a.id} updated")
+
+
+def cmd_rename_device(conn, a):
+    n = rename_device(conn, a.id, a.new_id)
+    print(f"device {a.id} renamed to {a.new_id}" + (f" ({n} meter moved)" if n else ""))
+    print("now run export-devices (or let hes_api write devices.json) so the broker accepts it")
 
 
 def save_model(conn, name, items, manufacturer=None, description=None, replace=False):
@@ -498,10 +529,11 @@ def cmd_list(conn, a):
     if a.what == "tokens":
         list_tokens(conn)
     elif a.what == "devices":
-        rows = conn.execute("""SELECT d.device_id, d.enabled, d.local_port, m.serial, d.notes
+        rows = conn.execute("""SELECT d.device_id, d.enabled, d.local_port, m.serial, d.imei, d.ip_addr,
+                                      d.iccid, d.notes
                                FROM devices d LEFT JOIN meters m USING (device_id)
                                ORDER BY d.device_id""").fetchall()
-        table(rows, ["device", "enabled", "legacy_port", "meter", "notes"])
+        table(rows, ["device", "enabled", "legacy_port", "meter", "imei", "ip", "iccid", "notes"])
     elif a.what == "models":
         rows = conn.execute("""SELECT mm.model, mm.manufacturer,
                                       count(o.obis) FILTER (WHERE o.enabled), count(o.obis),
@@ -1578,7 +1610,7 @@ def cmd_audit(conn, a):
 
 # Commands that change something: an audit_log row in the same transaction, so a
 # change and its audit row are committed together. Value: the argument naming the target.
-AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "add-model": "name", "add-meter": "serial",
+AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "rename-device": "id","add-model": "name", "add-meter": "serial",
            "set-meter": "serial", "enqueue": "serial", "add-group": "name", "group-add": "name",
            "group-remove": "name", "add-schedule": "name", "set-schedule": "name", "delete-schedule": "name", "delete-group": "name",
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
@@ -1620,6 +1652,9 @@ def build_parser():
     g = s.add_mutually_exclusive_group()
     g.add_argument("--enable", dest="enabled", action="store_const", const=True)
     g.add_argument("--disable", dest="enabled", action="store_const", const=False)
+
+    s = sub.add_parser("rename-device"); s.set_defaults(fn=cmd_rename_device)
+    s.add_argument("id"); s.add_argument("new_id")
 
     s = sub.add_parser("add-model"); s.set_defaults(fn=cmd_add_model)
     s.add_argument("name"); s.add_argument("--list", required=True)

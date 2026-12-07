@@ -10,6 +10,9 @@
 //              board last started and its counters {reason, uptime_s, login,
 //              open_fails, reattaches, modem_restarts}; logged, in /devices
 //              and in device_online (login 1 = first login after a restart)
+//              ..."modem":{"imei","ip","iccid"} (optional): the board's modem
+//              identity; the device ID is normally the IMEI. Cleaned, logged,
+//              in /devices and in device_online
 //    broker -> {"status":"ok"}\n            (or {"status":"error",...} + close)
 //  then raw bytes both ways.
 //
@@ -124,6 +127,16 @@ function cleanBoot(b) {
   return out;
 }
 
+// The board's modem identity, cleaned: IMEI (15 digits), IP (IPv4 / IPv6 text),
+// SIM ICCID (up to 22 hex digits). A missing or bad value is dropped.
+const MODEM_FIELDS = { imei: /^[0-9]{15}$/, ip: /^[0-9a-fA-F:.]{2,45}$/, iccid: /^[0-9A-Fa-f]{10,22}$/ };
+function cleanModem(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+  const out = {};
+  for (const [k, re] of Object.entries(MODEM_FIELDS)) if (typeof m[k] === 'string' && re.test(m[k])) out[k] = m[k];
+  return Object.keys(out).length ? out : null;
+}
+
 function safeEqualHex(a, b) {
   const x = Buffer.from(a || '', 'hex'), y = Buffer.from(b || '', 'hex');
   return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
@@ -184,12 +197,18 @@ net.createServer((sock) => {
     link.peer = peer;
     link.since = link.lastSeen = new Date().toISOString();
     link.boot = cleanBoot(msg.boot);
+    link.modem = cleanModem(msg.modem);
     sock.write(JSON.stringify({ status: 'ok' }) + '\n');
-    const b = link.boot;
+    const b = link.boot, m = link.modem;
     log(`device ${id} online ${peer}` + (cfg.localPort ? ` -> legacy clients on ${CLIENT_HOST}:${cfg.localPort}` : '')
       + (b ? ` (boot: ${b.reason}, up ${b.uptime_s ?? '?'} s, login ${b.login ?? '?'}, open fails ${b.open_fails ?? '?'},`
-        + ` re-attaches ${b.reattaches ?? '?'}, modem restarts ${b.modem_restarts ?? '?'})` : ''));
-    emit('device_online', b ? { deviceId: id, peer, boot: b } : { deviceId: id, peer });
+        + ` re-attaches ${b.reattaches ?? '?'}, modem restarts ${b.modem_restarts ?? '?'})` : '')
+      + (m ? ` (modem: IMEI ${m.imei ?? '?'}, IP ${m.ip ?? '?'}, ICCID ${m.iccid ?? '?'})` : ''));
+    if (m && m.imei && m.imei !== id) log(`device ${id}: WARNING device ID is not its IMEI ${m.imei}`);
+    const ev = { deviceId: id, peer };
+    if (b) ev.boot = b;
+    if (m) ev.modem = m;
+    emit('device_online', ev);
     sock.removeListener('data', onHandshake);
     armIdle();
     sock.on('data', (d) => {
@@ -373,6 +392,7 @@ function deviceStatus(id) {
     deviceId: id, online: !!l.dev, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
     session: l.session ? { via: l.session.via, since: l.session.since } : null,
     boot: l.boot || null,
+    modem: l.modem || null,
   };
 }
 
