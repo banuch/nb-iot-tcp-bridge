@@ -212,13 +212,14 @@ function eventStream() {
   fs.writeFileSync(cfgPath, JSON.stringify({
     DEV1: { secret: 's3cret', localPort: NEW_CLI_PORT },
     DEV3: { secret: 'third-secret' },
+    DEV4: { secret: 'fourth-secret' },
   }));
   await sleep(1200);
   check('reload: removed device is disconnected', dev2.sock.destroyed || await waitClose(dev2.sock, 1000));
   check('reload: removed device -> router "unknown"', (await routerOpen('DEV2')).reason === 'unknown');
   const dev3 = await fakeDevice('DEV3', 'third-secret', UA,
     { reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2, open_fails: -1, extra: 'x' },
-    { imei: '861234567890123', ip: '2405:203:4b3c:6f::10', iccid: 'bad"iccid', extra: 'x' });
+    { imei: '861234567890123', ip: '2405:203:4B3C:6F::10', iccid: 'bad"iccid', extra: 'x' });
   const st3 = await new Promise((resolve) => http.get(`http://127.0.0.1:${STATUS_PORT}/devices`, (res) => {
     let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve(JSON.parse(b)));
   }));
@@ -227,6 +228,8 @@ function eventStream() {
   check('/devices: the modem identity of an online board',
     st3.find((d) => d.deviceId === 'DEV3').modem.imei === '861234567890123');
   check('reload: added device can log in', dev3.status === 'ok');
+  const dev4 = await fakeDevice('DEV4', 'fourth-secret', UA, null, { imei: '861234567890124', ip: '', iccid: '' });
+  dev4.sock.destroy();
   check('reload: legacy port moved (old closed, new open)', !(await portOpen(CLI_PORT)) && await portOpen(NEW_CLI_PORT));
 
   fs.writeFileSync(cfgPath, '{ broken json');
@@ -254,6 +257,9 @@ function eventStream() {
     !!bo && JSON.stringify(bo.boot) === JSON.stringify({ reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2 }));
   check('/events: device_online carries the cleaned modem identity (bad and unknown fields dropped)',
     !!bo && JSON.stringify(bo.modem) === JSON.stringify({ imei: '861234567890123', ip: '2405:203:4b3c:6f::10' }));
+  const b4 = ev.events.find((e) => e.type === 'device_online' && e.deviceId === 'DEV4');
+  check('/events: no IP from the modem -> the connection\'s source address',
+    !!b4 && b4.modem.imei === '861234567890124' && b4.modem.ip === '127.0.0.1' && b4.modem.ip_src === 'peer');
   check('/events: no modem identity from older firmware',
     ev.events.some((e) => e.type === 'device_online' && e.deviceId === 'DEV1' && !('modem' in e)));
   check('/events: no boot report from older firmware',
