@@ -483,3 +483,35 @@ a.button:hover { background: var(--panel-2); text-decoration: none; }
 .landing-text { color: var(--muted); flex: 1; }
 .landing-go { color: var(--accent); font-weight: 500; }
 .landing-foot { color: var(--muted); font-size: 12px; letter-spacing: .06em; }
+
+/* ---- meter data dashboard: meter cards, the "Now" tab, freshness */
+.span-12 { grid-column: span 12; }
+.fresh { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
+.kpi-unit { font-size: 14px; font-weight: 500; color: var(--muted); }
+.mcards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.mcard { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow); color: var(--text); transition: border-color .12s; }
+.mcard:hover { border-color: var(--accent); text-decoration: none; }
+.mcard:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mcard-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.mcard-serial { font-size: 15px; font-weight: 650; }
+.mcard-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcard-vals { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.mcard-vals > div { display: flex; flex-direction: column; }
+.mcard-label { font-size: 11.5px; color: var(--muted); }
+.mcard-num { font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.mcard-num .unit { font-size: 12px; font-weight: 500; color: var(--muted); }
+.mcard-foot { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.now-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 12px; }
+.phase-rows { display: flex; flex-direction: column; gap: 6px; }
+.phase-row { display: grid; grid-template-columns: 110px repeat(3, minmax(0, 1fr)); gap: 10px; align-items: center;
+  padding: 8px 10px; border-radius: 6px; background: var(--panel-2); border-left: 3px solid var(--line); font-variant-numeric: tabular-nums; }
+.phase-row.ph-r { border-left-color: var(--phase-r); } .phase-row.ph-y { border-left-color: var(--phase-y); } .phase-row.ph-b { border-left-color: var(--phase-b); }
+.phase-name { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+.all-vals { margin-top: 4px; } .all-vals > summary { cursor: pointer; color: var(--accent); font-weight: 500; margin-bottom: 10px; }
+@media (max-width: 640px) {
+  .mcards { grid-template-columns: 1fr; }
+  .phase-row { grid-template-columns: 1fr 1fr; }
+  .phase-row .phase-name { grid-column: span 2; }
+  .tabs { margin-left: -16px; margin-right: -16px; padding: 0 8px; }
+}

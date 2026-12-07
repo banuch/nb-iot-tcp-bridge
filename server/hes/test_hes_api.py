@@ -14,6 +14,8 @@ import os
 import sys
 import tempfile
 import uuid
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1057,6 +1059,70 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.get("/daily", headers=H(VIEW), params={"date": "2026-12-01", "missing": "false"})
     check("fleet daily: the day's snapshot", [(x["serial"], x["vals"]["1.0.1.8.0.255"]) for x in r.json()["items"]]
           == [("A1", 2364100)], r.text)
+
+    # ---------------------------------------------------------------- fleet energy (/stats/energy)
+    # B2's rows are laid out around today (IST); the check compares with the answer before them
+    with TestClient(hes_api.create_app(DB, tz="Asia/Kolkata", stats_cache_s=0)) as live:
+        def energy():
+            r = live.get("/stats/energy", headers=H(VIEW), params={"days": 10, "months": 3})
+            assert r.status_code == 200, r.text
+            return r.json()
+        ist = ZoneInfo("Asia/Kolkata")
+        today = datetime.now(ist).date()
+        midnight = lambda d: datetime(d.year, d.month, d.day, tzinfo=ist)  # noqa: E731
+        m_this = today.replace(day=1)
+        m_prev = (m_this - timedelta(days=1)).replace(day=1)
+        m_prev2 = (m_prev - timedelta(days=1)).replace(day=1)
+        e0 = energy()
+        b2 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'B2'")[0][0]
+        for back, wh in ((6, 4990000), (3, 5000000), (2, 5004000), (1, 5009000), (0, 5015000)):
+            conn.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
+                            VALUES (%s, %s, %s, %s, '{"1.0.1.8.0.255": "Wh"}')""",
+                         (midnight(today - timedelta(days=back)), b2, DAY, json.dumps({"1.0.1.8.0.255": wh})))
+        for mo, wh in ((m_prev2, 4000000), (m_prev, 4600000), (m_this, 4990000)):
+            conn.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units)
+                            VALUES (%s, %s, %s, %s, '{"1.0.1.8.0.255": "Wh"}')""",
+                         (midnight(mo), b2, BILL, json.dumps({"1.0.1.8.0.255": wh})))
+        conn.execute("""INSERT INTO billing_current (meter_id, profile_obis, ts, ts_net, vals, units)
+                        VALUES (%s, %s, now(), now(), '{"1.0.1.8.0.255": 5017500}', '{"1.0.1.8.0.255": "Wh"}')""", (b2, BILL))
+        conn.execute("""INSERT INTO readings (ts, meter_id, obis, value, unit) VALUES
+                          (now(), %s, '1.0.1.8.0.255', 5017.5, 'kWh'), (now(), %s, '1.0.1.7.0.255', 1500, 'W')""", (b2, b2))
+        e1 = energy()
+        diff = lambda a, b: round((b or 0) - (a or 0), 3)  # noqa: E731
+        dd = {x["date"]: diff(y["kwh"], x["kwh"]) for x, y in zip(e1["days"], e0["days"])}
+        dm = {x["date"]: x["meters"] - y["meters"] for x, y in zip(e1["days"], e0["days"])}
+        day = lambda back: (today - timedelta(days=back)).isoformat()  # noqa: E731
+        check("/stats/energy: 10 days before today, oldest first, every day listed",
+              [x["date"] for x in e1["days"]] == [day(b) for b in range(10, 0, -1)] and e1["unit"] == "kWh", e1["days"])
+        check("/stats/energy: a day's energy is the next snapshot minus its own; a gap of days counts nowhere",
+              dd[day(3)] == 4.0 and dd[day(2)] == 5.0 and dd[day(1)] == 6.0 and dd[day(6)] == 0 and dd[day(4)] == 0
+              and dm[day(3)] == dm[day(1)] == 1 and dm[day(6)] == 0, dd)
+        check("/stats/energy: today = last reading (kWh) minus today's midnight snapshot",
+              e1["today"]["date"] == today.isoformat() and diff(e0["today"]["kwh"], e1["today"]["kwh"]) == 2.5
+              and e1["today"]["meters"] - e0["today"]["meters"] == 1, e1["today"])
+        mm = {x["month"]: x for x in e1["months"]}
+        m0 = {x["month"]: x for x in e0["months"]}
+        check("/stats/energy: months named by the period they cover, the open one last",
+              [x["month"] for x in e1["months"]][-3:] == [m_prev2.strftime("%Y-%m"), m_prev.strftime("%Y-%m"),
+                                                          m_this.strftime("%Y-%m")]
+              and len(e1["months"]) == 4 and e1["months"][-1]["open"] is True, e1["months"])
+        check("/stats/energy: closed periods from billing dates, the open one from the running values",
+              diff(m0[m_prev2.strftime("%Y-%m")]["kwh"], mm[m_prev2.strftime("%Y-%m")]["kwh"]) == 600.0
+              and diff(m0[m_prev.strftime("%Y-%m")]["kwh"], mm[m_prev.strftime("%Y-%m")]["kwh"]) == 390.0
+              and diff(m0[m_this.strftime("%Y-%m")]["kwh"], mm[m_this.strftime("%Y-%m")]["kwh"]) == 27.5, e1["months"])
+        check("/stats/energy: power now, the sum of last hour's active power",
+              diff(e0["power_now"]["kw"], e1["power_now"]["kw"]) == 1.5
+              and e1["power_now"]["meters"] - e0["power_now"]["meters"] == 1, e1["power_now"])
+        check("/stats/energy: days / months out of range 422",
+              live.get("/stats/energy", headers=H(VIEW), params={"days": 93}).status_code == 422
+              and live.get("/stats/energy", headers=H(VIEW), params={"months": 0}).status_code == 422)
+    check("/stats/energy needs a token", client.get("/stats/energy").status_code == 401)
+    r = client.get("/meters", headers=H(VIEW), params={"q": "B2", "values": "true"})
+    mv = r.json()["items"][0]
+    check("/meters?values=true: last energy and power read, converted to kWh / kW",
+          mv["energy_kwh"] == 5017.5 and mv["power_kw"] == 1.5 and mv["values_at"], mv)
+    check("/meters without values: no value columns",
+          "energy_kwh" not in client.get("/meters", headers=H(VIEW), params={"q": "B2"}).json()["items"][0])
 
     conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
     r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "profile", "profiles": [BILL, BILL, DAY]})
