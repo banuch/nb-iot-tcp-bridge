@@ -819,4 +819,16 @@ END $$;
 ALTER TABLE meter_models ADD COLUMN IF NOT EXISTS tod_zones text NOT NULL DEFAULT 'selector'
   CHECK (tod_zones IN ('selector', 'position'));
 
-INSERT INTO schema_meta VALUES ('version', '16') ON CONFLICT (key) DO UPDATE SET value = '16';
+-- ---- v17: the board's modem identity ------------------------------------------
+-- The bridge firmware logs in with its modem's IMEI as the device ID and reports the
+-- IMEI, IP address and SIM ICCID in every login (broker device_online "modem").
+-- hes_service keeps the latest here: a new IP is an 'ip_changed' info event, a new IMEI
+-- ('modem_changed') or ICCID ('sim_changed') a warning on the board's meter. The login
+-- itself is never refused for it (the broker checks only the secret).
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS imei text CHECK (imei ~ '^[0-9]{15}$');
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ip_addr text;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS iccid text;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS modem_seen_at timestamptz;   -- last login that reported them
+CREATE INDEX IF NOT EXISTS devices_imei ON devices (imei);
+
+INSERT INTO schema_meta VALUES ('version', '17') ON CONFLICT (key) DO UPDATE SET value = '17';

@@ -66,6 +66,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import sys
@@ -164,7 +165,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -264,6 +265,7 @@ class Service:
         rh, rp = cfg.router.rsplit(":", 1)
         self.router = (rh, int(rp))
         self.online = set()
+        self.modems = {}            # deviceId -> modem identity, from /devices
         self.linked = set()          # meter_ids whose DLMS link a worker still holds
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -326,6 +328,7 @@ class Service:
             c.close()
         with self.lock:
             self.online = {d["deviceId"] for d in data if d.get("online")}
+            self.modems = {d["deviceId"]: d["modem"] for d in data if d.get("online") and d.get("modem")}
         return set(self.online)
 
     def follow_broker(self):
@@ -339,7 +342,10 @@ class Service:
                 online = self.fetch_devices()
                 log.info("broker: %d devices online", len(online))
                 self.sync_online(conn, online)
+                with self.lock:
+                    modems = dict(self.modems)
                 for dev in online:          # anything may have come online while we were away
+                    self.board_modem(conn, dev, modems.get(dev))
                     self.bump(conn, dev)
                 c, r = self.status_request("/events", timeout=None)
                 while not self.stop.is_set():
@@ -353,6 +359,7 @@ class Service:
                             self.online.add(dev)
                         self.set_online(conn, dev, True)
                         self.board_boot(conn, dev, ev.get("boot"))
+                        self.board_modem(conn, dev, ev.get("modem"))
                         self.bump(conn, dev)
                     elif ev.get("type") == "device_offline" and dev:
                         with self.lock:
@@ -447,6 +454,44 @@ class Service:
         for r in conn.execute("SELECT meter_id FROM meters WHERE device_id = %s", (device_id,)).fetchall():
             self.event(conn, r["meter_id"], "bridge_restart", "warning",
                        f"board {device_id}: {self.RESTART_ALARM[reason]}", data={"device_id": device_id, **boot})
+
+    # modem identity fields: device column, how a value must look, event kind, severity, text
+    MODEM_FIELDS = (("imei", re.compile(r"^[0-9]{15}$"), "modem_changed", "warning", "modem IMEI"),
+                    ("iccid", re.compile(r"^[0-9A-Fa-f]{10,22}$"), "sim_changed", "warning", "SIM ICCID"),
+                    ("ip_addr", re.compile(r"^[0-9a-fA-F:.]{2,45}$"), "ip_changed", "info", "IP address"))
+
+    def board_modem(self, conn, device_id, modem):
+        """A board's modem identity from its login (broker "modem": imei, ip, iccid): kept on
+        the device row. A value that differs from the one on record is an event on the
+        board's meter: a new IP is info, a new IMEI (modem / board swapped) or ICCID (SIM
+        swapped) a warning. The first value seen is only recorded."""
+        if not isinstance(modem, dict):
+            return
+        new = {"imei": modem.get("imei"), "iccid": modem.get("iccid"), "ip_addr": modem.get("ip")}
+        new = {k: v for k, v in new.items() if isinstance(v, str)}
+        new = {col: new[col] for col, rx, *_ in self.MODEM_FIELDS if col in new and rx.match(new[col])}
+        if not new:
+            return
+        old = conn.execute("SELECT imei, iccid, ip_addr FROM devices WHERE device_id = %s",
+                           (device_id,)).fetchone()
+        if old is None:
+            return
+        meters = [r["meter_id"] for r in
+                  conn.execute("SELECT meter_id FROM meters WHERE device_id = %s", (device_id,)).fetchall()]
+        for col, _, kind, severity, label in self.MODEM_FIELDS:
+            was, now = old[col], new.get(col)
+            if now is None or was is None or now == was:
+                continue
+            log.log(logging.WARNING if severity == "warning" else logging.INFO,
+                    "board %s: %s changed %s -> %s", device_id, label, was, now)
+            for meter_id in meters:
+                self.event(conn, meter_id, kind, severity, f"board {device_id}: {label} changed {was} -> {now}",
+                           data={"device_id": device_id, "field": col, "old": was, "new": now})
+        if "imei" in new and new["imei"] != device_id:
+            log.info("board %s: device ID is not its IMEI %s", device_id, new["imei"])
+        sets = ", ".join(f"{col} = %({col})s" for col in new)
+        conn.execute(f"UPDATE devices SET {sets}, modem_seen_at = now() WHERE device_id = %(d)s",
+                     {**new, "d": device_id})
 
     def check_offline(self, conn):
         """A board_offline warning for each meter whose board has been offline longer than

@@ -32,7 +32,7 @@ const results = [];
 const check = (name, ok) => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function fakeDevice(id, secret, meterReply, boot) {
+function fakeDevice(id, secret, meterReply, boot, modem) {
   return new Promise((resolve) => {
     const s = net.connect(DEV_PORT, '127.0.0.1');
     let buf = '', state = 'challenge';
@@ -47,7 +47,7 @@ function fakeDevice(id, secret, meterReply, boot) {
       const m = JSON.parse(line);
       if (state === 'challenge') {
         const sig = crypto.createHmac('sha256', secret).update(`${id}|${m.nonce}`).digest('hex');
-        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: id, signature: sig, ...(boot ? { boot } : {}) }) + '\n');
+        s.write(JSON.stringify({ type: 'BRIDGE_HELLO', deviceId: id, signature: sig, ...(boot ? { boot } : {}), ...(modem ? { modem } : {}) }) + '\n');
         state = 'hello';
       } else if (state === 'hello') {
         state = 'raw';
@@ -217,12 +217,15 @@ function eventStream() {
   check('reload: removed device is disconnected', dev2.sock.destroyed || await waitClose(dev2.sock, 1000));
   check('reload: removed device -> router "unknown"', (await routerOpen('DEV2')).reason === 'unknown');
   const dev3 = await fakeDevice('DEV3', 'third-secret', UA,
-    { reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2, open_fails: -1, extra: 'x' });
+    { reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2, open_fails: -1, extra: 'x' },
+    { imei: '861234567890123', ip: '2405:203:4b3c:6f::10', iccid: 'bad"iccid', extra: 'x' });
   const st3 = await new Promise((resolve) => http.get(`http://127.0.0.1:${STATUS_PORT}/devices`, (res) => {
     let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve(JSON.parse(b)));
   }));
   check('/devices: the boot report of an online board',
     st3.find((d) => d.deviceId === 'DEV3').boot.reason === 'task_watchdog');
+  check('/devices: the modem identity of an online board',
+    st3.find((d) => d.deviceId === 'DEV3').modem.imei === '861234567890123');
   check('reload: added device can log in', dev3.status === 'ok');
   check('reload: legacy port moved (old closed, new open)', !(await portOpen(CLI_PORT)) && await portOpen(NEW_CLI_PORT));
 
@@ -249,6 +252,10 @@ function eventStream() {
   const bo = ev.events.find((e) => e.type === 'device_online' && e.deviceId === 'DEV3');
   check('/events: device_online carries the cleaned boot report (bad and unknown fields dropped)',
     !!bo && JSON.stringify(bo.boot) === JSON.stringify({ reason: 'task_watchdog', uptime_s: 40, login: 1, reattaches: 2 }));
+  check('/events: device_online carries the cleaned modem identity (bad and unknown fields dropped)',
+    !!bo && JSON.stringify(bo.modem) === JSON.stringify({ imei: '861234567890123', ip: '2405:203:4b3c:6f::10' }));
+  check('/events: no modem identity from older firmware',
+    ev.events.some((e) => e.type === 'device_online' && e.deviceId === 'DEV1' && !('modem' in e)));
   check('/events: no boot report from older firmware',
     ev.events.some((e) => e.type === 'device_online' && e.deviceId === 'DEV1' && !('boot' in e)));
   check('/events: removed device reported offline with reason',

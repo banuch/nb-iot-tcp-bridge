@@ -171,6 +171,21 @@ else:
 
     code, out, _ = run("list", "devices")
     check("list devices shows boards and meter", code == 0 and "DEV9" in out and "9120944" in out and "(3 rows)" in out)
+    IMEI = "861234567890123"
+    with psycopg.connect(DB, autocommit=True) as c:
+        c.execute("UPDATE devices SET imei = %s, ip_addr = '2405:203::10' WHERE device_id = 'DEV2'", (IMEI,))
+    code, out, _ = run("rename-device", "DEV2", IMEI)
+    with psycopg.connect(DB, autocommit=True) as c:
+        moved = c.execute("""SELECT d.device_id, d.secret, d.local_port, d.imei, m.serial
+                             FROM devices d LEFT JOIN meters m USING (device_id)
+                             WHERE d.device_id IN ('DEV2', %s)""", (IMEI,)).fetchall()
+    check("rename-device: the board keeps its secret, port and modem identity; its meter moves",
+          code == 0 and moved == [(IMEI, "devtwo-secret", 4060, IMEI, "9120944")], (out, moved))
+    check("rename-device: to an existing board is refused", run("rename-device", IMEI, "DEV9")[0] != 0)
+    check("rename-device: an unknown board is refused", run("rename-device", "NOPE", "NOPE2")[0] != 0)
+    code, out, _ = run("list", "devices")
+    check("list devices shows IMEI and IP", code == 0 and IMEI in out and "2405:203::10" in out, out)
+    check("rename-device back", run("rename-device", IMEI, "DEV2")[0] == 0)
     code, out, _ = run("list", "objects", "--model", "AVON-3P")
     check("list objects", code == 0 and "1.0.99.1.0.255" in out and "(15 rows)" in out)
     code, out, _ = run("list", "models")

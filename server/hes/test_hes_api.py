@@ -132,7 +132,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 16", r.status_code == 200 and r.json() == {"ok": True, "schema": 16}, r.text)
+    check("health: no token needed, schema 17", r.status_code == 200 and r.json() == {"ok": True, "schema": 17}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -495,6 +495,22 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("disabled board leaves devices.json", r.status_code == 200 and "DEV3" not in devfile()
           and sorted(devfile()) == ["DEV1", "DEV2"], devfile())
     check("PATCH unknown board: 404", call("PATCH", "/devices/NOPE", ADMIN, {"enabled": True}).status_code == 404)
+    IMEI = "861234567890123"
+    conn.execute("UPDATE devices SET imei = %s, ip_addr = '2405:203::10', modem_seen_at = now() WHERE device_id = 'DEV1'",
+                 (IMEI,))
+    r = client.get("/meters/A1", headers=H(VIEW))
+    check("meter: its board's IMEI and IP", r.status_code == 200 and r.json()["board_imei"] == IMEI
+          and r.json()["board_ip"] == "2405:203::10", r.text)
+    check("board rename: operator 403", call("POST", "/devices/DEV1/rename", OPER, {"new_id": IMEI}).status_code == 403)
+    r = call("POST", "/devices/DEV1/rename", ADMIN, {"new_id": IMEI})
+    check("board rename to its IMEI: meter moves, devices.json follows",
+          r.status_code == 200 and r.json()["device_id"] == IMEI and r.json()["imei"] == IMEI
+          and r.json()["meter"] == "A1" and "DEV1" not in devfile() and devfile()[IMEI] == {"secret": "dev1-secret"}
+          and client.get("/meters/A1", headers=H(VIEW)).json()["device_id"] == IMEI, r.text)
+    codes = [call("POST", "/devices/" + a + "/rename", ADMIN, {"new_id": b}).status_code
+             for a, b in (("NOPE", "NOPE2"), (IMEI, "DEV2"), (IMEI, "bad id"))]
+    check("board rename: unknown 404, existing 409, bad id 400", codes == [404, 409, 400], codes)
+    check("board rename back", call("POST", "/devices/" + IMEI + "/rename", ADMIN, {"new_id": "DEV1"}).status_code == 200)
     check("devices.json is written owner-only (0600)", os.name == "nt" or (os.stat(DEVFILE).st_mode & 0o777) == 0o600)
     dump = json.dumps([list(map(str, x)) for x in q(conn, "SELECT * FROM audit_log")])
     check("no meter password or board secret in the audit log",

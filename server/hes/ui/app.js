@@ -1359,6 +1359,11 @@ async function viewMeter(serial, tab) {
       h('div', { class: 'fact' }, h('span', {}, 'Last read'), h('span', {}, statusBadge(m.read_status), ' ',
         h('span', { class: 'muted small' }, fmtTime(m.last_read_at)))),
       h('div', { class: 'fact' }, h('span', {}, 'Board'), h('span', { class: 'mono' }, m.device_id || '—')),
+      m.board_imei && m.board_imei !== m.device_id
+        ? h('div', { class: 'fact' }, h('span', {}, 'IMEI'), h('span', { class: 'mono' }, m.board_imei)) : null,
+      m.board_ip ? h('div', { class: 'fact', title: 'The board\'s modem address at its last login' },
+        h('span', {}, 'IP address'), h('span', { class: 'mono' }, m.board_ip)) : null,
+      m.board_iccid ? h('div', { class: 'fact' }, h('span', {}, 'SIM ICCID'), h('span', { class: 'mono' }, m.board_iccid)) : null,
       h('div', { class: 'fact' }, h('span', {}, 'State'), h('span', {}, enabledPill(m.enabled))),
       h('div', { class: 'fact', title: 'Meter clock minus network time at the last clock check. The HES never sets the meter clock.' },
         h('span', {}, 'Meter clock'), h('span', {}, driftBadge(m.clock_drift_s))),
@@ -3213,15 +3218,38 @@ async function viewDevices() {
         h('button', { type: 'button', onclick: () => editWrap.replaceChildren() }, 'Cancel')), ebox));
     editWrap.scrollIntoView({ behavior: 'smooth' });
   }
+  // The firmware logs in with the modem's IMEI: a board still under an old ID can take it.
+  async function useImei(d, btn) {
+    if (!await ask(`Rename board ${d.device_id} to its IMEI ${d.imei}?`,
+      'Its meter moves with it and devices.json is rewritten. Flash the IMEI firmware first: older firmware logs in with the old ID and is then refused.',
+      { ok: 'Rename' })) return;
+    run(btn, box, async () => {
+      const r = await api('POST', '/devices/' + enc(d.device_id) + '/rename', { new_id: d.imei });
+      route();
+      toast(`Board ${d.device_id} is now ${r.device_id}. devices.json: ${r.devices_file || 'not written (no --devices-file)'}`, 'ok');
+    });
+  }
+  const mono = v => v ? h('span', { class: 'mono' }, v) : h('span', { class: 'muted' }, '—');
   const list = table([
     ['Board', d => h('span', { class: 'mono' }, d.device_id)],
     ['Meter', d => d.meter ? h('a', { href: '#/meters/' + enc(d.meter), class: 'mono' }, d.meter) : h('span', { class: 'muted' }, '—')],
+    ['IMEI', d => d.imei && d.imei !== d.device_id ? h('span', {}, mono(d.imei), ' ', badge('not the ID', 'warn')) : mono(d.imei)],
+    ['IP address', d => mono(d.ip_addr)], ['SIM ICCID', d => mono(d.iccid)],
+    ['Modem seen', d => d.modem_seen_at ? fmtTime(d.modem_seen_at) : h('span', { class: 'muted' }, '—')],
     ['State', d => enabledPill(d.enabled)], ['Legacy port', d => d.local_port ?? '', 'num'], ['Notes', d => d.notes, 'wrap'],
     ['Changed', d => fmtTime(d.updated_at)],
-    ['', d => h('button', { type: 'button', class: 'sm', onclick: () => edit(d) }, 'Edit')],
+    ['', d => {
+      const btns = [h('button', { type: 'button', class: 'sm', onclick: () => edit(d) }, 'Edit')];
+      if (d.imei && d.imei !== d.device_id) {
+        const b = h('button', { type: 'button', class: 'sm', title: 'Rename the board to its IMEI' }, 'Use IMEI as ID');
+        b.onclick = () => useImei(d, b);
+        btns.push(' ', b);
+      }
+      return h('span', {}, btns);
+    }],
   ], data.items, 'No boards yet.');
 
-  const id = h('input', { required: true, placeholder: 'e.g. BOARD_002' });
+  const id = h('input', { required: true, placeholder: 'the board\'s IMEI, e.g. 861234567890123' });
   const secret = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'empty: generate one' });
   const port = h('input', { type: 'number', min: 1024, max: 65535 });
   const notes = h('input', {});
