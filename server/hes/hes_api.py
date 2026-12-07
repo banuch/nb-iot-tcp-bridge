@@ -584,6 +584,100 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             return {"from": cell(s_.astimezone(zone)), "to": cell(e_.astimezone(zone)), "items": items}
         return cached(("schedules", start, end), build)
 
+    # energy: active import 1.0.1.8.0.255 (cumulative), in kWh whatever unit the meter reports
+    KWH_OBIS = "1.0.1.8.0.255"
+
+    def to_kwh(vals, units):
+        return f"""(({vals}->>'{KWH_OBIS}')::float8 * CASE {units} WHEN 'kWh' THEN 1 WHEN 'MWh' THEN 1000
+                                                                 ELSE 0.001 END)"""
+
+    @app.get("/stats/energy")
+    def stats_energy(days: int = Query(30, ge=1, le=92, description="days before today"),
+                     months: int = Query(12, ge=1, le=36, description="months before this one"),
+                     _=Depends(viewer)):
+        """Fleet energy (active import, kWh). days: per day (meter time) the sum over meters of
+        the energy between two daily snapshots one day apart (meters: how many had both);
+        today: the latest reading minus today's midnight snapshot. months: per billing period
+        (named by the month it covers) the energy between two billing dates one month apart;
+        the open period from the meter's running billing values. power_now: the sum of the
+        last instant active power read in the last hour."""
+        def build():
+            with pool.connection() as conn:
+                as_of = conn.execute("SELECT now()").fetchone()[0]
+                today = as_of.astimezone(zone).date()
+                d0 = today - timedelta(days=days)
+                t0 = datetime(d0.year, d0.month, d0.day, tzinfo=zone)
+                t1 = datetime(today.year, today.month, today.day, tzinfo=zone) + timedelta(days=1)
+                p = {"tz": tz, "p": DAILY_PROFILE, "b": BILLING_PROFILE, "s": t0, "e": t1, "k": KWH_OBIS}
+                per_day = {r["day"]: r for r in dicts(conn, f"""
+                    WITH s AS (SELECT meter_id, (ts AT TIME ZONE %(tz)s)::date AS d,
+                                      {to_kwh('vals', f"units->>'{KWH_OBIS}'")} AS kwh
+                               FROM load_profile WHERE profile_obis = %(p)s AND ts >= %(s)s AND ts < %(e)s
+                                 AND vals ? %(k)s),
+                         x AS (SELECT lag(d) OVER w AS day, d - lag(d) OVER w AS gap, kwh - lag(kwh) OVER w AS used
+                               FROM s WINDOW w AS (PARTITION BY meter_id ORDER BY d))
+                    SELECT day, round(sum(used)::numeric, 3) AS kwh, count(*) AS meters
+                    FROM x WHERE gap = 1 AND used >= 0 GROUP BY day""", p)}
+                day_rows = []
+                for i in range(days):
+                    d = (d0 + timedelta(days=i)).isoformat()
+                    r = per_day.get(d)
+                    day_rows.append({"date": d, "kwh": r["kwh"] if r else None, "meters": r["meters"] if r else 0})
+                today_row = dicts(conn, f"""
+                    SELECT round(sum(r.kwh - s.kwh)::numeric, 3) AS kwh, count(*) AS meters, max(r.ts) AS read_at
+                    FROM (SELECT meter_id, {to_kwh('vals', f"units->>'{KWH_OBIS}'")} AS kwh FROM load_profile
+                          WHERE profile_obis = %(p)s AND ts >= %(t)s AND ts < %(e)s AND vals ? %(k)s
+                            AND ts = (SELECT min(ts) FROM load_profile l2 WHERE l2.meter_id = load_profile.meter_id
+                                        AND l2.profile_obis = %(p)s AND l2.ts >= %(t)s AND l2.ts < %(e)s)) s
+                    JOIN LATERAL (SELECT ts, value * CASE unit WHEN 'kWh' THEN 1 WHEN 'MWh' THEN 1000 ELSE 0.001 END AS kwh
+                                  FROM readings WHERE meter_id = s.meter_id AND obis = %(k)s AND ts >= %(t)s
+                                  ORDER BY ts DESC LIMIT 1) r ON true
+                    WHERE r.kwh >= s.kwh""", {**p, "t": t1 - timedelta(days=1)})[0]
+                m0 = today.replace(day=1)
+                for _i in range(months):
+                    m0 = (m0 - timedelta(days=1)).replace(day=1)
+                b0 = datetime(m0.year, m0.month, 1, tzinfo=zone)
+                per_month = {r["month"]: r for r in dicts(conn, f"""
+                    WITH s AS (SELECT meter_id, date_trunc('month', ts AT TIME ZONE %(tz)s)::date AS mo,
+                                      {to_kwh('vals', f"units->>'{KWH_OBIS}'")} AS kwh
+                               FROM load_profile WHERE profile_obis = %(b)s AND ts >= %(s)s AND vals ? %(k)s),
+                         x AS (SELECT lag(mo) OVER w AS m1, mo, kwh - lag(kwh) OVER w AS used
+                               FROM s WINDOW w AS (PARTITION BY meter_id ORDER BY mo))
+                    SELECT to_char(m1, 'YYYY-MM') AS month, round(sum(used)::numeric, 3) AS kwh, count(*) AS meters
+                    FROM x WHERE m1 + interval '1 month' = mo AND used >= 0 GROUP BY m1""", {**p, "s": b0})}
+                open_row = dicts(conn, f"""
+                    SELECT round(sum(c.kwh - l.kwh)::numeric, 3) AS kwh, count(*) AS meters, max(c.ts) AS read_at
+                    FROM (SELECT meter_id, ts, {to_kwh('vals', f"units->>'{KWH_OBIS}'")} AS kwh FROM billing_current
+                          WHERE profile_obis = %(b)s AND vals ? %(k)s) c
+                    JOIN LATERAL (SELECT {to_kwh('vals', f"units->>'{KWH_OBIS}'")} AS kwh FROM load_profile
+                                  WHERE meter_id = c.meter_id AND profile_obis = %(b)s AND ts <= c.ts AND vals ? %(k)s
+                                    AND date_trunc('month', ts AT TIME ZONE %(tz)s) = date_trunc('month', %(m)s::timestamp)
+                                  ORDER BY ts DESC LIMIT 1) l ON true
+                    WHERE c.kwh >= l.kwh""", {**p, "m": datetime(today.year, today.month, 1)})[0]
+                power = dicts(conn, """
+                    SELECT round(sum(r.value * CASE r.unit WHEN 'kW' THEN 1 WHEN 'MW' THEN 1000 ELSE 0.001 END)::numeric, 3)
+                             AS kw, count(*) AS meters
+                    FROM meters m JOIN LATERAL (SELECT value, unit FROM readings
+                                                WHERE meter_id = m.meter_id AND obis = '1.0.1.7.0.255'
+                                                  AND ts >= now() - interval '1 hour' ORDER BY ts DESC LIMIT 1) r ON true
+                    WHERE m.enabled""")[0]
+                reporting = conn.execute("""SELECT count(*) FILTER (WHERE enabled),
+                                                   count(*) FILTER (WHERE enabled AND last_read_at >= now() - interval '24 hours')
+                                            FROM meters""").fetchone()
+            month_rows = []
+            mo = m0
+            for _i in range(months):
+                k = mo.strftime("%Y-%m")
+                r = per_month.get(k)
+                month_rows.append({"month": k, "kwh": r["kwh"] if r else None, "meters": r["meters"] if r else 0})
+                mo = (mo + timedelta(days=32)).replace(day=1)
+            month_rows.append({"month": today.strftime("%Y-%m"), "kwh": open_row["kwh"], "meters": open_row["meters"],
+                               "open": True, "read_at": open_row["read_at"]})
+            return {"as_of": cell(as_of.astimezone(zone)), "unit": "kWh", "days": day_rows,
+                    "today": {"date": today.isoformat(), **today_row}, "months": month_rows,
+                    "power_now": power, "meters": {"enabled": reporting[0], "read_24h": reporting[1]}}
+        return cached(("energy", days, months), build)
+
     @app.get("/health")
     def health():
         with pool.connection() as conn:
@@ -630,6 +724,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                sort: str = Query("serial", pattern="^(" + "|".join(METER_SORTS) + ")$",
                                  description="sort column; empty values sort last, clock_drift_s by size"),
                dir: str = Query("asc", pattern="^(asc|desc)$"),
+               values: bool = Query(False, description="add the last energy (energy_kwh, active import) and "
+                                                       "active power (power_kw) read, and when (values_at)"),
                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         where, vals = [], []
         if q:
@@ -661,7 +757,18 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             keys.append((expr, cast))
         keys.append(("m.serial", "text"))
         kcols = ", ".join(f"{e} AS _k{i}" for i, (e, _c) in enumerate(keys))
-        return page(f"SELECT {METER_COLS}, {kcols} {METER_FROM}", where, vals, keys,
+        cols, frm = METER_COLS, METER_FROM
+        if values:
+            cols += """, round(ve.value::numeric * CASE ve.unit WHEN 'kWh' THEN 1 WHEN 'MWh' THEN 1000 ELSE 0.001 END, 3)
+                         AS energy_kwh,
+                       round(vp.value::numeric * CASE vp.unit WHEN 'kW' THEN 1 WHEN 'MW' THEN 1000 ELSE 0.001 END, 3)
+                         AS power_kw,
+                       greatest(ve.ts, vp.ts) AS values_at"""
+            frm += f""" LEFT JOIN LATERAL (SELECT ts, value, unit FROM readings WHERE meter_id = m.meter_id
+                                           AND obis = '{KWH_OBIS}' ORDER BY ts DESC LIMIT 1) ve ON true
+                        LEFT JOIN LATERAL (SELECT ts, value, unit FROM readings WHERE meter_id = m.meter_id
+                                           AND obis = '1.0.1.7.0.255' ORDER BY ts DESC LIMIT 1) vp ON true"""
+        return page(f"SELECT {cols}, {kcols} {frm}", where, vals, keys,
                     desc, format, limit, cursor, "meters")
 
     @app.get("/meters/{serial}")
