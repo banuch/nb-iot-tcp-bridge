@@ -71,13 +71,14 @@ async function viewOverview() {
   const updated = h('span', { class: 'muted small updated' });
   let data = null;
   async function load() {
-    const [en, sum] = await Promise.all([api('GET', '/stats/energy' + qs({ days: 30, months: 12 })), api('GET', '/stats/summary')]);
-    data = { en, sum };
+    const [en, sum, att] = await Promise.all([api('GET', '/stats/energy' + qs({ days: 30, months: 12 })),
+      api('GET', '/stats/summary'), api('GET', '/stats/attention' + qs({ limit: 50 }))]);
+    data = { en, sum, att };
     draw();
     updated.textContent = 'Updated ' + en.as_of.slice(11, 19);
   }
   function draw() {
-    const { en, sum } = data;
+    const { en, sum, att } = data;
     hideTip();
     const m = sum.meters, ev = sum.events;
     const days = en.days.slice(-Number(span));
@@ -127,7 +128,7 @@ async function viewOverview() {
         columnChart(monthItems, 'Energy', 'kWh'))
         : empty('No billing data yet.', 'It appears after billing profile reads.', 'chart'), null, 'span-12');
 
-    body.replaceChildren(kpis, h('div', { class: 'dash-grid' }, daysCard, freshCard, monthCard));
+    body.replaceChildren(kpis, h('div', { class: 'dash-grid' }, attentionCard(att), daysCard, freshCard, monthCard));
   }
   const first = () => load().catch(e => { if (e.status !== 401) body.replaceChildren(errorState(e.message, first)); });
   first();
@@ -135,6 +136,26 @@ async function viewOverview() {
   return h('div', {},
     pageHead('Energy overview', { sub: 'How much energy the meters measured, and how fresh their data is.', actions: [updated] }),
     body);
+}
+// meters that need a look, worst first: one row per meter, its issues as badges
+function attentionCard(att) {
+  const n = att.total;
+  const sub = n ? `${plural(n, 'enabled meter')} with an open alarm, a meter condition, a failed or old read, or an offline link`
+    : 'Every enabled meter was read in the last 24 hours, with no open alarm.';
+  const body = n ? table([
+    ['Meter', m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono' }, m.serial)],
+    ['Location', m => m.location || h('span', { class: 'muted' }, '—')],
+    ['Issues', m => h('span', { class: 'issues' }, m.issues.map(i => badge(i.text, i.severity)))],
+    ['Alarms', m => m.open_errors + m.open_warnings
+      ? h('a', { href: '#/events' + qs({ serial: m.serial }) }, String(m.open_errors + m.open_warnings)) : '0', 'num'],
+    ['Link', m => onlinePill(m.online)],
+    ['Last read', m => freshBadge(m.last_read_at)],
+    ['Last error', m => m.last_error ? h('span', { class: 'muted small clip', title: m.last_error }, m.last_error) : '', 'wrap'],
+  ], att.items, '', { rowClass: m => 'row-' + m.severity })
+    : h('div', { class: 'all-good' }, icon('check', 'sm'), 'Nothing needs attention.');
+  const foot = n > att.items.length ? h('div', { class: 'list-foot' }, `Showing the worst ${att.items.length} of ${n}.`) : null;
+  return card('Meters needing attention', sub, h('div', {}, body, foot),
+    n ? h('a', { class: 'button sm', href: '#/events' }, 'Alarm centre') : null, 'span-12');
 }
 function weekday(isoDate) { return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(isoDate + 'T12:00:00Z').getUTCDay()]; }
 function dayTrend(cur, prev) {

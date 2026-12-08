@@ -259,12 +259,13 @@ function primaryBtn(label, onclick, ic = 'plus') {
   return h('button', { type: 'button', class: 'primary', onclick }, icon(ic, 'sm'), label);
 }
 
-// columns: [header, value(row), td class]; a class of 'num' right-aligns
-function table(columns, rows, emptyText = 'Nothing here yet.') {
+// columns: [header, value(row), td class]; a class of 'num' right-aligns. rowClass(row): a class
+// for the row, e.g. 'row-bad' (a status edge)
+function table(columns, rows, emptyText = 'Nothing here yet.', { rowClass = null } = {}) {
   if (!rows.length) return empty(emptyText);
   return h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, columns.map(c => h('th', { class: c[2] === 'num' ? 'num' : null, scope: 'col' }, c[0])))),
-    h('tbody', {}, rows.map(r => h('tr', {}, columns.map(c => {
+    h('tbody', {}, rows.map(r => h('tr', { class: rowClass ? rowClass(r) : null }, columns.map(c => {
       const v = c[1](r);
       return h('td', { class: c[2] || null }, v instanceof Node ? v : fmtVal(v));
     }))))));
