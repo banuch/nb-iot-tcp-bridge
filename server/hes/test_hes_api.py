@@ -592,6 +592,17 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
                           (now(), %s, 'clock_drift', 'warning')""", (s1, s1, s1, s1))
         conn.execute("INSERT INTO clock_checks (ts, meter_id, meter_time, drift_s) VALUES (now(), %s, now(), -23961)", (s1,))
         after = stats("/stats/summary")
+        att = stats("/stats/attention")
+        att1 = next((x for x in att["items"] if x["serial"] == "S1"), None)
+        check("attention: S1 listed with its open alarms (any age) and never read",
+              att1 is not None and att1["severity"] == "bad" and (att1["open_errors"], att1["open_warnings"]) == (3, 1)
+              and {i["kind"] for i in att1["issues"]} >= {"alarm", "never_read"}, att1)
+        sev = [x["severity"] for x in att["items"]]
+        check("attention: worst first, total counts every meter listed",
+              sev == sorted(sev) and att["total"] >= len(att["items"]) > 0, sev)
+        check("attention: limit", len(stats("/stats/attention", limit=1)["items"]) == 1)
+        check("attention: only enabled meters", not ({x["serial"] for x in att["items"]}
+              & {r[0] for r in q(conn, "SELECT serial FROM meters WHERE NOT enabled")}))
         d = lambda grp, key: after[grp][key] - before[grp][key]  # noqa: E731
         check("summary: reads today and the same stretch of yesterday",
               (d("reads", "done_today"), d("reads", "failed_today"), d("reads", "done_prev"), d("reads", "failed_prev"))

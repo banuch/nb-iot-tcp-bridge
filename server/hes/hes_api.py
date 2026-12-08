@@ -1076,6 +1076,61 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         return {"open": [{n: cell(v) for n, v in zip(names, r) if n != "meter_id"} for r in rows],
                 "events": summary[0], "last_at": cell(summary[1]), "read_at": cell(summary[2])}
 
+    @app.get("/stats/attention")
+    def stats_attention(limit: int = Query(50, ge=1, le=500), _=Depends(viewer)):
+        """Enabled meters that need a look, worst first: open (not acknowledged) error / warning
+        events, conditions the meter logged as occurred and not restored (tamper, supply),
+        link offline, last read failed / partial, never read or not read in 24 h.
+        Each item has issues: [{kind, text, severity: bad | warn}]; total counts all such meters."""
+        def build():
+            with pool.connection() as conn:
+                as_of = conn.execute("SELECT now()").fetchone()[0]
+                rows = dicts(conn, f"""
+                    WITH ev AS (SELECT e.meter_id, count(*) FILTER (WHERE e.severity = 'error') AS open_errors,
+                                       count(*) FILTER (WHERE e.severity = 'warning') AS open_warnings
+                                FROM meter_events e WHERE {OPEN_EVENT} AND e.meter_id IS NOT NULL GROUP BY e.meter_id),
+                         cond AS (SELECT o.meter_id, array_agg(o.name ORDER BY o.ts DESC) AS conditions,
+                                         bool_or(o.severity = 'error') AS cond_error
+                                  FROM ({OPEN_SQL.format(where="true")}) o GROUP BY o.meter_id)
+                    SELECT m.serial, m.location, m.online, m.read_status, m.last_read_at, m.last_error,
+                           coalesce(ev.open_errors, 0) AS open_errors, coalesce(ev.open_warnings, 0) AS open_warnings,
+                           coalesce(cond.conditions, '{{}}') AS conditions, coalesce(cond.cond_error, false) AS cond_error,
+                           coalesce(m.last_read_at < now() - interval '24 hours', false) AS stale
+                    FROM meters m LEFT JOIN ev USING (meter_id) LEFT JOIN cond USING (meter_id)
+                    WHERE m.enabled AND (ev.meter_id IS NOT NULL OR cond.meter_id IS NOT NULL OR m.online = false
+                                         OR m.read_status IN ('error', 'partial', 'never')
+                                         OR m.last_read_at < now() - interval '24 hours')""")
+            items = []
+            for r in rows:
+                issues = []
+                if r["open_errors"]:
+                    issues.append({"kind": "alarm", "severity": "bad",
+                                   "text": f"{r['open_errors']} open error{'s' if r['open_errors'] > 1 else ''}"})
+                if r["open_warnings"]:
+                    issues.append({"kind": "alarm", "severity": "warn",
+                                   "text": f"{r['open_warnings']} open warning{'s' if r['open_warnings'] > 1 else ''}"})
+                for name in r["conditions"]:
+                    issues.append({"kind": "condition", "severity": "bad" if r["cond_error"] else "warn", "text": name})
+                if r["online"] is False:
+                    issues.append({"kind": "offline", "severity": "bad", "text": "link offline"})
+                if r["read_status"] == "never":
+                    issues.append({"kind": "never_read", "severity": "warn", "text": "never read"})
+                elif r["read_status"] == "error":
+                    issues.append({"kind": "read_failed", "severity": "bad", "text": "last read failed"})
+                elif r["read_status"] == "partial":
+                    issues.append({"kind": "read_partial", "severity": "warn", "text": "last read partial"})
+                if r["stale"]:
+                    issues.append({"kind": "stale", "severity": "warn", "text": "not read in 24 h"})
+                if not issues:
+                    continue
+                bad = sum(i["severity"] == "bad" for i in issues)
+                items.append(((-bad, -len(issues), r["serial"]),
+                              {**{k: v for k, v in r.items() if k not in ("cond_error", "stale")},
+                               "severity": "bad" if bad else "warn", "issues": issues}))
+            items = [x for _k, x in sorted(items, key=lambda t: t[0])]
+            return {"as_of": cell(as_of.astimezone(zone)), "total": len(items), "items": items[:limit]}
+        return cached(("attention", limit), build)
+
     @app.get("/meters/{serial}/logs/outages")
     def meter_outages(serial: str, start: Optional[datetime] = LogFrom, end: Optional[datetime] = LogTo,
                       _=Depends(viewer)):
