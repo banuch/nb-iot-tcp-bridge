@@ -529,6 +529,8 @@ function logChan(key) {
   if (a === 1 && d === 7 && ph[c]) return ph[c];
   return chanName(key);
 }
+// a meter event row by the alarm of its code: error red, warning amber
+const logRowClass = x => x.severity === 'error' ? 'row-bad' : x.severity === 'warning' ? 'row-warn' : null;
 const LOG_COLUMNS = [
   ['Meter time', x => fmtTime(x.ts)], ['Event', logEvent, 'wrap'], ['Category', x => catLabel(x.category)],
   ['Code', x => h('span', { class: 'mono' }, x.code), 'num'],
@@ -561,7 +563,8 @@ async function meterLog(ctx) {
   const lg = select([['', 'All logs'], ...LOG_OBIS], '');
   const listWrap = h('div');
   const params = () => ({ category: cat.value, log: lg.value });
-  const refresh = () => listWrap.replaceChildren(pagedList(path, params(), LOG_COLUMNS, 'No meter events match.'));
+  const refresh = () => listWrap.replaceChildren(pagedList(path, params(), LOG_COLUMNS, 'No meter events match.',
+    { rowClass: logRowClass }));
   [cat, lg].forEach(el => el.addEventListener('change', refresh));
   refresh();
   const exp = csvBtn(b => downloadCsv(b, path, params(), `meter-log-${serial}.csv`));
@@ -616,38 +619,52 @@ async function viewMeterLog() {
     history.replaceState(null, '', '#/meter-log' + qs({ ...params(), from: '', range: range === '7d' ? '' : range }));
     list.replaceChildren(pagedList('/logs', params(), [
       LOG_COLUMNS[0], ['Meter', x => h('a', { href: '#/meters/' + enc(x.serial) + '/log', class: 'mono' }, x.serial)],
-      ...LOG_COLUMNS.slice(1)], 'No meter events match.'));
+      ...LOG_COLUMNS.slice(1)], 'No meter events match.', { rowClass: logRowClass }));
     loadSummary().catch(e => summary.replaceChildren(errorState(e.message, refresh)));
   }
   [cat, sev, group, serial, code].forEach(el => el.addEventListener('change', refresh));
+  const bar = filterBar([['Category', cat], ['Alarm', sev], ['Code', code], ['Group', group], ['Meter', serial]], { onReset: refresh });
   refresh();
   live(loadSummary);
   return h('div', {},
     pageHead('Meter event log', { sub: 'What the meters recorded themselves (IS 15959 event logs): voltage and current conditions, ' +
       'power failures, tamper, configuration changes. Read every 6 hours; times are the meters\' clocks.',
     actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/logs', params(), 'meter-log.csv'))] }),
-    summary,
-    h('div', { class: 'panel toolbar' }, field('Category', cat), field('Alarm', sev), field('Code', code), field('Group', group),
-      field('Meter', serial)),
-    list);
+    summary, bar, list);
 }
 
 // --- fleet pages: one row per meter for a month (billing) or a day (daily)
-function fleetPage({ title, sub, path, obis, keyParam, keyInput, columns, file }) {
+function fleetPage({ title, sub, path, obis, keyParam, keyInput, columns, file, usedLabel }) {
   return async function () {
     const [groups, models] = await Promise.all([api('GET', '/groups?limit=10000'), api('GET', '/models?limit=10000')]);
     const rq = k => routeQuery.get(k) || '';
+    const keyDefault = keyInput.value;   // this month / today
     if (rq(keyParam)) keyInput.value = rq(keyParam);
     const group = select([['', 'All groups'], ...groups.items.map(g => g.name)], rq('group'));
     const model = select([['', 'All models'], ...models.items.map(x => x.model)], rq('model'));
     const status = select([['', 'All meters'], ['false', 'With data'], ['true', 'Missing']], rq('missing'));
     const params = () => ({ [keyParam]: keyInput.value, group: group.value, model: model.value, missing: status.value });
     const listWrap = h('div');
+    const totals = h('div', { class: 'totals' });
     const box = msgBox();
+    // totals of the loaded rows: meters with data / missing, and the energy used
+    function onRows(rows, more) {
+      const withData = rows.filter(x => !x.missing), used = rows.filter(x => x.used_kwh !== null && x.used_kwh !== undefined);
+      const sum = used.reduce((a, x) => a + x.used_kwh, 0);
+      const item = (label, value, cls = '') => h('span', { class: 'total ' + cls }, h('span', { class: 'muted' }, label), h('b', {}, value));
+      totals.replaceChildren(...[
+        item(more ? 'Meters shown' : 'Meters', fmtNum(rows.length) + (more ? '+' : '')),
+        item('With data', fmtNum(withData.length), 'ok'),
+        item('Missing', fmtNum(rows.length - withData.length), rows.length - withData.length ? 'warn' : ''),
+        item(usedLabel + ' (total)', used.length ? nf2.format(sum) + ' kWh' : '—'),
+        used.length ? item('Average per meter', nf2.format(sum / used.length) + ' kWh') : null,
+        more ? h('span', { class: 'muted small' }, 'Totals of the meters loaded so far: load more for all.') : null].filter(Boolean));
+    }
     function refresh() {
       history.replaceState(null, '', location.hash.split('?')[0] + qs(params()));
-      listWrap.replaceChildren(keyInput.value ? pagedList(path, params(), columns, 'No meters match these filters.')
-        : empty('Pick a ' + keyParam + '.'));
+      totals.replaceChildren();
+      listWrap.replaceChildren(keyInput.value ? pagedList(path, params(), columns, 'No meters match these filters.',
+        { onRows, rowClass: x => x.missing ? 'row-warn' : null }) : empty('Pick a ' + keyParam + '.'));
     }
     [keyInput, group, model, status].forEach(el => el.addEventListener('change', refresh));
     let readMissing = null;
@@ -670,9 +687,9 @@ function fleetPage({ title, sub, path, obis, keyParam, keyInput, columns, file }
     refresh();
     return h('div', {},
       pageHead(title, { sub, actions: [readMissing, exp] }),
-      h('div', { class: 'panel toolbar' }, field(keyParam === 'month' ? 'Billing month' : 'Day', keyInput),
-        field('Group', group), field('Model', model), field('Data', status)),
-      box, listWrap);
+      filterBar([[keyParam === 'month' ? 'Billing month' : 'Day', keyInput, keyDefault], ['Group', group], ['Model', model],
+        ['Data', status]], { onReset: refresh }),
+      box, totals, listWrap);
   };
 }
 const fleetCols = (extra) => [
@@ -682,17 +699,28 @@ const fleetCols = (extra) => [
   ...extra.cols,
   ['Clock', x => x.time_src && x.time_src !== 'session' ? badge(x.time_src, TIME_SRC[x.time_src]?.[1] || '') : ''],
 ];
+// energy between the row and the previous (billing) or next (daily) row of the meter, from the API
+const usedCell = x => x.used_kwh === null || x.used_kwh === undefined ? h('span', { class: 'muted' }, '—')
+  : h('span', { title: 'Between ' + fmtTime(x.used_from_ts) + ' and ' + fmtTime(x.ts) }, nf2.format(x.used_kwh));
+// a maximum demand register with the time it happened under it (the meter's 2000-01-01: none yet)
+function mdWithTime(row, key) {
+  const v = fmtReg(row, key);
+  if (!v) return '';
+  const t = row.vals?.[key + ':5'];
+  return h('span', {}, v, t && !/^(19|20)00-/.test(t) ? h('span', { class: 'reg-time' }, fmtTime(t)) : null);
+}
 function thisMonth() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
 function today() { const d = new Date(); return `${thisMonth()}-${String(d.getDate()).padStart(2, '0')}`; }
 function viewBilling() {
   return fleetPage({
     title: 'Billing data', path: '/billing', obis: BILLING_OBIS, keyParam: 'month', file: 'billing',
     sub: 'Each meter\'s billing row of the month: the period closed on that month\'s billing date (meter time).',
-    keyInput: h('input', { type: 'month', value: thisMonth(), required: true }),
+    keyInput: h('input', { type: 'month', value: thisMonth(), required: true }), usedLabel: 'kWh used in the period',
     columns: fleetCols({ tab: 'billing', when: 'Billing date', cols: [
       ['Period', x => x.missing ? '' : periodLabel(x.ts)],
+      ['kWh used', usedCell, 'num'],
       ['kWh import', x => fmtReg(x, '1.0.1.8.0.255'), 'num'], ['kVAh import', x => fmtReg(x, '1.0.9.8.0.255'), 'num'],
-      ['MD kW', x => fmtReg(x, '1.0.1.6.0.255'), 'num'], ['MD kVA', x => fmtReg(x, '1.0.9.6.0.255'), 'num'],
+      ['MD kW', x => mdWithTime(x, '1.0.1.6.0.255'), 'num'], ['MD kVA', x => mdWithTime(x, '1.0.9.6.0.255'), 'num'],
       ['Avg PF', x => fmtReg(x, '1.0.13.0.0.255'), 'num']] }),
   })();
 }
@@ -700,8 +728,9 @@ function viewDaily() {
   return fleetPage({
     title: 'Daily load profile', path: '/daily', obis: DAILY_OBIS, keyParam: 'date', file: 'daily',
     sub: 'Each meter\'s daily snapshot (midnight, meter time) of the day.',
-    keyInput: h('input', { type: 'date', value: today(), required: true }),
+    keyInput: h('input', { type: 'date', value: today(), required: true }), usedLabel: 'kWh used that day',
     columns: fleetCols({ tab: 'daily', when: 'Snapshot', cols: [
+      ['kWh used that day', usedCell, 'num'],
       ['kWh import', x => fmtReg(x, '1.0.1.8.0.255'), 'num'], ['kVAh import', x => fmtReg(x, '1.0.9.8.0.255'), 'num']] }),
   })();
 }
@@ -718,9 +747,8 @@ function meterEvents(ctx) {
   const refresh = () => list.replaceChildren(eventTable(params, EVENT_COLUMNS).node);
   [sev, status, kind, from, to].forEach(el => el.addEventListener('change', refresh));
   refresh();
-  return h('div', {}, h('div', { class: 'panel toolbar' }, field('Severity', sev), field('Status', status), field('Kind', kind),
-    field('From', from), field('To', to),
-    h('div', { class: 'toolbar-end' }, csvBtn(b => downloadCsv(b, '/events', params(), `events-${ctx.serial}.csv`)))), list);
+  return h('div', {}, filterBar([['Status', status, 'all'], ['Severity', sev], ['Kind', kind], ['From', from], ['To', to]],
+    { end: [csvBtn(b => downloadCsv(b, '/events', params(), `events-${ctx.serial}.csv`))], onReset: refresh }), list);
 }
 
 // ---- alarm centre (HES events)
@@ -803,9 +831,9 @@ async function viewEvents() {
   return h('div', {},
     pageHead('Alarm centre', { sub: 'Events the HES service recorded: failed reads, link errors, clock drift and jumps, billing periods, link changes.',
       actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/events', params(), 'events.csv'))] }),
-    summary,
-    h('div', { class: 'panel toolbar' }, field('Status', status), field('Severity', sev), field('Kind', kind), kinds, field('Group', group),
-      field('Meter', serial), h('div', { class: 'toolbar-end' }, rangeNote, ackAll)),
+    summary, kinds,
+    filterBar([['Status', status, 'open'], ['Severity', sev], ['Kind', kind], ['Group', group], ['Meter', serial]],
+      { end: [rangeNote, ackAll], onReset: refresh }),
     list,
     h('p', { class: 'muted small' }, 'Errors and warnings stay open until an operator acknowledges them (who, when and the note are kept). ',
       'A meter_alarm is a tamper or supply event newly read from the meter\'s own ',

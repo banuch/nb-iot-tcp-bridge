@@ -162,8 +162,8 @@ table { border-collapse: separate; border-spacing: 0; width: 100%; }
 th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
 td { font-variant-numeric: tabular-nums; }
 th {
-  position: sticky; top: 0; z-index: 1; font-weight: 600; color: var(--muted); font-size: 11px;
-  text-transform: uppercase; letter-spacing: .04em; background: var(--panel-2);
+  position: sticky; top: 0; z-index: 1; font-weight: 600; color: var(--muted); font-size: 11.5px;
+  background: var(--panel-2);  /* no upper case: units stay kWh, kVAh */
 }
 td.wrap { white-space: normal; min-width: 180px; }
 td.details { white-space: normal; min-width: 260px; max-width: 520px; overflow-wrap: anywhere; }
@@ -518,7 +518,6 @@ a.button.sm { padding: 3px 9px; font-size: 12.5px; }
 
 /* ---- dashboard meter table */
 a.strong { font-weight: 600; }
-.units th { text-transform: none; letter-spacing: 0; font-size: 11.5px; }
 .ryb { display: inline-flex; gap: 6px; justify-content: flex-end; }
 .ryb > span { min-width: 3.2em; text-align: right; }
 .ryb > span::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 4px; vertical-align: middle; background: var(--viz-none); }
@@ -537,3 +536,13 @@ a.strong { font-weight: 600; }
 .zone-name { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
 .zone-share { display: flex; height: 10px; border-radius: 4px; overflow: hidden; gap: 2px; margin: 2px 0 10px; }
 .zone-share > span { display: block; min-width: 2px; }
+
+/* ---- data pages: totals strip, acknowledged rows */
+.totals { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 22px; margin: 0 0 10px; padding: 8px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); font-size: 12.5px; }
+.totals:empty { display: none; }
+.total { display: inline-flex; align-items: baseline; gap: 6px; }
+.total b { font-size: 15px; font-variant-numeric: tabular-nums; }
+.total.ok b { color: var(--ok); } .total.warn b { color: var(--warn); }
+tr.row-acked > td { color: var(--muted); }
+.filter-bar .toolbar-end { align-items: center; }
