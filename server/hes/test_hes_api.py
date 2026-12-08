@@ -1202,6 +1202,13 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("open conditions: CT open and the ongoing power failure, voltage restored",
           sorted(x["code"] for x in op["open"]) == [57, 101] and op["events"] == 7
           and next(x for x in op["open"] if x["code"] == 57)["severity"] == "warning", op)
+    ma = client.get("/meters/A1", headers=H(VIEW)).json()
+    open_ev = q(conn, """SELECT count(*) FILTER (WHERE severity = 'error'), count(*) FILTER (WHERE severity = 'warning')
+                         FROM meter_events WHERE meter_id = (SELECT meter_id FROM meters WHERE serial = 'A1')
+                           AND acked_at IS NULL""")[0]
+    check("meter detail: open conditions and open alarm counts",
+          sorted(x["code"] for x in ma["open_conditions"]) == [57, 101] and all(x["name"] for x in ma["open_conditions"])
+          and (ma["open_alarms"]["errors"], ma["open_alarms"]["warnings"]) == tuple(open_ev), (ma["open_conditions"], ma["open_alarms"]))
     ou = client.get("/meters/A1/logs/outages", headers=H(VIEW)).json()
     check("outages: failure paired with restoration, minutes; ongoing one open",
           ou["count"] == 2 and ou["items"][0]["ongoing"] and ou["items"][0]["end"] is None

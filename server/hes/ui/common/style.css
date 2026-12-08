@@ -523,3 +523,17 @@ a.strong { font-weight: 600; }
 .ryb > span { min-width: 3.2em; text-align: right; }
 .ryb > span::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 4px; vertical-align: middle; background: var(--viz-none); }
 .ryb > .ph-r::before { background: var(--phase-r); } .ryb > .ph-y::before { background: var(--phase-y); } .ryb > .ph-b::before { background: var(--phase-b); }
+
+/* ---- meter page: alarm strip, registers, maximum demand, TOD zones */
+.alert-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0 0 12px; padding: 7px 12px;
+  border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; }
+.alert-strip.ok { color: var(--ok); }
+.alert-strip.warn { border-color: color-mix(in srgb, var(--warn-dot) 45%, transparent); background: color-mix(in srgb, var(--warn-dot) 8%, var(--panel)); }
+.alert-strip.bad { border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: color-mix(in srgb, var(--danger) 6%, var(--panel)); }
+.alert-strip.warn > .icon { color: var(--warn); } .alert-strip.bad > .icon { color: var(--danger); }
+.alert-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.alert-group > b { font-weight: 600; margin-right: 2px; }
+.reg-time { display: block; font-size: 11px; color: var(--muted); }
+.zone-name { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+.zone-share { display: flex; height: 10px; border-radius: 4px; overflow: hidden; gap: 2px; margin: 2px 0 10px; }
+.zone-share > span { display: block; min-width: 2px; }
