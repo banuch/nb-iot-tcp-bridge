@@ -906,13 +906,40 @@ function eventTable(params, columns, { emptyText = 'No events match.', onChange 
   const wrap = h('div');
   function load() {
     selected.clear(); rows = [];
-    list = pagedList('/events', params(), cols, emptyText, { onRows: (r, more) => { rows = r; bar(); if (onRows) onRows(r, more); } });
+    list = pagedList('/events', params(), cols, emptyText, { onRows: (r, more) => { rows = r; bar(); if (onRows) onRows(r, more); },
+      rowClass: eventRowClass });
     wrap.replaceChildren(list);
     bar();
   }
   function done() { load(); if (onChange) onChange(); }
   load();
   return { node: h('div', {}, op ? selBar : null, wrap), reload: load, done };
+}
+
+// an event row: open errors red, open warnings amber, acknowledged ones muted
+function eventRowClass(e) {
+  if (!e.open) return e.severity === 'error' || e.severity === 'warning' ? 'row-acked' : null;
+  return e.severity === 'error' ? 'row-bad' : e.severity === 'warning' ? 'row-warn' : null;
+}
+
+// The filter bar of a list page: the fields, then (right) extra items and a Reset button that
+// shows only while a filter differs from its default. fields: [[label, element, default], ...]
+// (default '' when left out); onReset() after the fields are back to their defaults.
+function filterBar(fields, { end = [], onReset = null } = {}) {
+  const els = fields.map(f => f[1]);
+  const isSet = () => fields.some(([, el, def = '']) => el.value !== def);
+  const reset = h('button', { type: 'button', class: 'link', title: 'Back to the default filters', onclick: () => {
+    fields.forEach(([, el, def = '']) => { el.value = def; });
+    sync();
+    if (onReset) onReset();
+  } }, icon('refresh', 'sm'), 'Reset filters');
+  const sync = () => { reset.hidden = !isSet(); };
+  els.forEach(el => { el.addEventListener('change', sync); el.addEventListener('input', sync); });
+  sync();
+  const bar = h('div', { class: 'panel toolbar filter-bar' }, fields.map(([label, el]) => label ? field(label, el) : el),
+    h('div', { class: 'toolbar-end' }, ...end.filter(Boolean), reset));
+  bar.sync = sync;
+  return bar;
 }
 
 // open alarms (HES events, not acknowledged) and conditions the meter logged as occurred and

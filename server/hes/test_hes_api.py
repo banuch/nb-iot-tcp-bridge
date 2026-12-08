@@ -1059,8 +1059,11 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.get("/billing", headers=H(VIEW), params={"month": "2026-12", "missing": "false", "format": "csv"})
     lines = r.text.splitlines()
     check("fleet billing csv: one column per register, values flattened",
-          lines[0] == "serial,model,location,ts,ts_net,time_src,missing,1.0.1.6.0.255:5,1.0.1.8.0.255"
-          and lines[1].startswith("A1,") and lines[1].endswith(",1200") and len(lines) == 2, r.text)
+          lines[0] == "serial,model,location,ts,ts_net,time_src,missing,1.0.1.6.0.255:5,1.0.1.8.0.255,used_kwh,used_from_ts"
+          and lines[1].startswith("A1,") and ",1200,0.2," in lines[1] and len(lines) == 2, r.text)
+    check("fleet billing: used_kwh = the period since the previous billing date (Wh -> kWh), none without one",
+          rows["A1"]["used_kwh"] == 0.2 and rows["A1"]["used_from_ts"].startswith("2026-11-01")
+          and rows["B2"]["used_kwh"] is None, rows["A1"])
     paged, _n = all_pages(client, "/billing", VIEW, month="2026-12", limit=1)
     check("fleet billing: paging by 1 gives every meter once",
           [x["serial"] for x in paged] == sorted({x["serial"] for x in paged}) and len(paged) == len(rows), paged)
@@ -1070,6 +1073,10 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     r = client.get("/daily", headers=H(VIEW), params={"date": "2026-12-01", "missing": "false"})
     check("fleet daily: the day's snapshot", [(x["serial"], x["vals"]["1.0.1.8.0.255"]) for x in r.json()["items"]]
           == [("A1", 2364100)], r.text)
+    check("fleet daily: used_kwh = the day, to the next snapshot",
+          [(x["used_kwh"], x["used_from_ts"][:10]) for x in r.json()["items"]] == [(0.1, "2026-12-02")], r.text)
+    r = client.get("/daily", headers=H(VIEW), params={"date": "2026-12-02", "missing": "false"})
+    check("fleet daily: no next snapshot -> used_kwh null", [x["used_kwh"] for x in r.json()["items"]] == [None], r.text)
 
     # ---------------------------------------------------------------- fleet energy (/stats/energy)
     # B2's rows are laid out around today (IST); the check compares with the answer before them

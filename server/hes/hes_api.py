@@ -979,9 +979,12 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         """Daily load profile (midnight energy snapshots), newest first."""
         return load_profile(serial, start, end, DAILY_PROFILE, time, format, limit, cursor)
 
-    def fleet_profile(obis, start, end, latest, group, model, q, missing, format, limit, cursor, filename):
+    def fleet_profile(obis, start, end, latest, group, model, q, missing, format, limit, cursor, filename, used="prev"):
         """One row per meter (serial order) with its profile row in [start, end) meter time
-        (the latest or the first one), or none (missing). CSV: one column per channel."""
+        (the latest or the first one), or none (missing). CSV: one column per channel.
+        used_kwh: active import energy between the row and the meter's previous row of the
+        profile (used='prev': the period the billing row closes) or its next row (used='next':
+        the day that starts at a daily snapshot); null without both."""
         where, vals = [], []
         if q:
             where.append("m.serial LIKE %s"); vals.append(q.replace("\\", "\\\\").replace("%", "\\%")
@@ -1001,13 +1004,23 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     """SELECT DISTINCT k FROM load_profile, jsonb_object_keys(vals) k
                        WHERE profile_obis = %s AND ts >= %s AND ts < %s ORDER BY k LIMIT 300""", lvals).fetchall()]
             cols = ", ".join(f"l.vals->>'{c}' AS \"{c}\"" for c in chans if re.fullmatch(r"[0-9.:]+", c)) or "l.vals"
+        nb = "<" if used == "prev" else ">"
+        kwh_l = to_kwh("l.vals", "l.units->>'%s'" % KWH_OBIS)
+        kwh_p = to_kwh("p.vals", "p.units->>'%s'" % KWH_OBIS)
+        used_sql = (f"round(({kwh_l} - {kwh_p})::numeric, 3)" if used == "prev"
+                    else f"round(({kwh_p} - {kwh_l})::numeric, 3)")
         return page(f"""SELECT m.serial, m.model, m.location, l.ts, coalesce(l.ts_net, l.ts) AS ts_net, l.time_src,
-                               l.ts IS NULL AS missing, {cols}, m.serial AS _k0
+                               l.ts IS NULL AS missing, {cols}, {used_sql} AS used_kwh, p.ts AS used_from_ts,
+                               m.serial AS _k0
                         FROM meters m LEFT JOIN LATERAL (
                           SELECT ts, ts_net, time_src, vals, units FROM load_profile
                           WHERE meter_id = m.meter_id AND profile_obis = %s AND ts >= %s AND ts < %s
-                          ORDER BY ts {'DESC' if latest else 'ASC'} LIMIT 1) l ON true""",
-                    where, lvals + vals, [("m.serial", "text")], False, format, limit, cursor, filename)
+                          ORDER BY ts {'DESC' if latest else 'ASC'} LIMIT 1) l ON true
+                        LEFT JOIN LATERAL (
+                          SELECT ts, vals, units FROM load_profile
+                          WHERE meter_id = m.meter_id AND profile_obis = %s AND ts {nb} l.ts AND vals ? %s
+                          ORDER BY ts {'DESC' if used == 'prev' else 'ASC'} LIMIT 1) p ON true""",
+                    where, lvals + [obis, KWH_OBIS] + vals, [("m.serial", "text")], False, format, limit, cursor, filename)
 
     def month_range(month):
         try:
@@ -1026,7 +1039,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                 missing: Optional[bool] = Query(None, description="true: only meters without a billing row; false: only with"),
                 profile: Optional[str] = Query(None, pattern=r"^\d{1,3}(\.\d{1,3}){5}$"),
                 format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
-        """Each meter's billing row of a month (the latest billing date in it), or missing."""
+        """Each meter's billing row of a month (the latest billing date in it), or missing;
+        used_kwh: the energy of the period it closes (since the previous billing date)."""
         a, b = month_range(month)
         return fleet_profile(profile or BILLING_PROFILE, a, b, True, group, model, q, missing,
                              format, limit, cursor, f"billing-{month}")
@@ -1037,10 +1051,11 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
               q: Optional[str] = Query(None, description="serial starts with this"),
               missing: Optional[bool] = None,
               format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
-        """Each meter's daily snapshot of a day (the first one, normally midnight), or missing."""
+        """Each meter's daily snapshot of a day (the first one, normally midnight), or missing;
+        used_kwh: the energy of that day (to the next snapshot)."""
         a = datetime(date_.year, date_.month, date_.day, tzinfo=zone)
         return fleet_profile(DAILY_PROFILE, a, a + timedelta(days=1), False, group, model, q, missing,
-                             format, limit, cursor, f"daily-{date_.isoformat()}")
+                             format, limit, cursor, f"daily-{date_.isoformat()}", used="next")
 
     LOG_CATEGORIES = ("voltage", "current", "power", "transaction", "other", "non_rollover", "control")
     LOG_SELECT = """SELECT l.ts, coalesce(l.ts_net, l.ts) AS ts_net, l.time_src, m.serial, l.log_obis, l.code,
