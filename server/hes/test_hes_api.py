@@ -1134,6 +1134,32 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           mv["energy_kwh"] == 5017.5 and mv["power_kw"] == 1.5 and mv["values_at"], mv)
     check("/meters without values: no value columns",
           "energy_kwh" not in client.get("/meters", headers=H(VIEW), params={"q": "B2"}).json()["items"][0])
+    b2 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'B2'")[0][0]
+    for obis, v, unit in [("1.0.9.8.0.255", 6200000, "VAh"), ("1.0.1.6.0.255", 2400, "W"), ("1.0.13.7.0.255", 0.97, None),
+                          ("1.0.32.7.0.255", 231.5, "V"), ("1.0.52.7.0.255", 229.0, "V"), ("1.0.71.7.0.255", 3.25, "A")]:
+        conn.execute("INSERT INTO readings (ts, meter_id, obis, value, unit) VALUES (now(), %s, %s, %s, %s)", (b2, obis, v, unit))
+    mv = client.get("/meters", headers=H(VIEW), params={"q": "B2", "values": "true"}).json()["items"][0]
+    check("/meters?values=true: kVAh, MD kW, PF, phase voltage / current, open alarm count",
+          (mv["kvah"], mv["md_kw"], mv["pf"], mv["v_r"], mv["v_y"], mv["v_b"], mv["i_b"]) == (6200.0, 2.4, 0.97, 231.5, 229.0, None, 3.25)
+          and isinstance(mv["open_alarms"], int), mv)
+    by_e = all_pages(client, "/meters", VIEW, sort="energy_kwh", dir="desc", limit=1)[0]
+    ev = [x["energy_kwh"] for x in by_e]
+    known = [x for x in ev if x is not None]
+    check("/meters sort=energy_kwh desc: biggest first, no value last, pages by cursor",
+          known == sorted(known, reverse=True) and ev == known + [None] * (len(ev) - len(known))
+          and len(by_e) == len(all_pages(client, "/meters", VIEW)[0]) and "energy_kwh" in by_e[0], ev)
+    by_a = all_pages(client, "/meters", VIEW, sort="open_alarms", dir="desc", limit=2)[0]
+    check("/meters sort=open_alarms desc", [x["open_alarms"] for x in by_a] == sorted((x["open_alarms"] for x in by_a), reverse=True))
+    with_a = {x["serial"] for x in all_pages(client, "/meters", VIEW, alarms="true", values="true")[0]}
+    no_a = {x["serial"] for x in all_pages(client, "/meters", VIEW, alarms="false")[0]}
+    check("/meters alarms=true / false split the meters by open alarms",
+          with_a and not (with_a & no_a) and len(with_a | no_a) == len(all_pages(client, "/meters", VIEW)[0])
+          and all(x["open_alarms"] > 0 for x in by_a if x["serial"] in with_a), (with_a, no_a))
+    st = {x["serial"]: x for x in all_pages(client, "/meters", VIEW, stale="true")[0]}
+    check("/meters stale=true: never read or not read in 24 h", all(
+        x["last_read_at"] is None
+        or datetime.fromisoformat(x["last_read_at"]).timestamp() < datetime.now().timestamp() - 86400
+        for x in st.values()) and not (set(st) & {x["serial"] for x in all_pages(client, "/meters", VIEW, stale="false")[0]}), st)
 
     conn.execute("UPDATE jobs SET status = 'done' WHERE status IN ('queued', 'running')")
     r = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "profile", "profiles": [BILL, BILL, DAY]})

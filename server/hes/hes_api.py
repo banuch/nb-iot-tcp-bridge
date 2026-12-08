@@ -704,6 +704,23 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         "last_seen_at": ("m.last_seen_at", "timestamptz", "'epoch'::timestamptz", "m.last_seen_at IS NULL"),
         "clock_drift_s": ("abs(c.drift_s)", "float8", "0", "c.drift_s IS NULL"),
     }
+    # values=true: column -> (OBIS, value in kilo units: kWh, kVAh, kW). The order fixes the join aliases v0, v1, ...
+    METER_VALUES = {
+        "energy_kwh": (KWH_OBIS, True), "kvah": ("1.0.9.8.0.255", True), "power_kw": ("1.0.1.7.0.255", True),
+        "md_kw": ("1.0.1.6.0.255", True), "pf": ("1.0.13.7.0.255", False),
+        "v_r": ("1.0.32.7.0.255", False), "v_y": ("1.0.52.7.0.255", False), "v_b": ("1.0.72.7.0.255", False),
+        "i_r": ("1.0.31.7.0.255", False), "i_y": ("1.0.51.7.0.255", False), "i_b": ("1.0.71.7.0.255", False),
+    }
+    def meter_value(name):
+        """SQL of a METER_VALUES column from its join v<i> (kilo values scaled from the unit's prefix)."""
+        i = list(METER_VALUES).index(name)
+        kilo = METER_VALUES[name][1]
+        return (f"v{i}.value * CASE WHEN v{i}.unit LIKE 'k%%' THEN 1 WHEN v{i}.unit LIKE 'M%%' THEN 1000 ELSE 0.001 END"
+                if kilo else f"v{i}.value")
+    VALUE_SORTS = {n: (meter_value(n), "float8", "0", f"v{list(METER_VALUES).index(n)}.value IS NULL")
+                   for n in ("energy_kwh", "kvah", "power_kw", "md_kw")}
+    VALUE_SORTS["open_alarms"] = ("coalesce(oa.n, 0)", "bigint", None, None)
+    METER_SORTS.update(VALUE_SORTS)
 
     @app.get("/meters/locations")
     def meter_locations(_=Depends(viewer)):
@@ -718,14 +735,17 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                group: Optional[str] = None, model: Optional[str] = None,
                read_status: Optional[str] = Query(None, pattern="^(never|ok|partial|error)$"),
                online: Optional[bool] = None,
+               alarms: Optional[bool] = Query(None, description="true: with open error / warning events; false: none"),
+               stale: Optional[bool] = Query(None, description="true: never read or not read in 24 h; false: read in 24 h"),
                q: Optional[str] = Query(None, description="serial starts with this"),
                drift_over: Optional[float] = Query(None, ge=0, description="last clock check off by more than this many seconds"),
                location: Optional[str] = Query(None, description="location contains this (any case)"),
                sort: str = Query("serial", pattern="^(" + "|".join(METER_SORTS) + ")$",
                                  description="sort column; empty values sort last, clock_drift_s by size"),
                dir: str = Query("asc", pattern="^(asc|desc)$"),
-               values: bool = Query(False, description="add the last energy (energy_kwh, active import) and "
-                                                       "active power (power_kw) read, and when (values_at)"),
+               values: bool = Query(False, description="add the last values read: " + ", ".join(METER_VALUES)
+                                                       + "; when (values_at, the newest) and open_alarms "
+                                                         "(open error / warning events)"),
                format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(viewer)):
         where, vals = [], []
         if q:
@@ -747,6 +767,11 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             where.append("m.read_status = %s"); vals.append(read_status)
         if online is not None:
             where.append("m.online = %s"); vals.append(online)
+        if alarms is not None:
+            where.append(("" if alarms else "NOT ") + f"""EXISTS (SELECT 1 FROM meter_events e
+                                                        WHERE e.meter_id = m.meter_id AND {OPEN_EVENT})""")
+        if stale is not None:
+            where.append(("" if stale else "NOT ") + "(m.last_read_at IS NULL OR m.last_read_at < now() - interval '24 hours')")
         expr, cast, neutral, is_empty = METER_SORTS[sort]
         desc = dir == "desc"
         keys = []
@@ -758,16 +783,15 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         keys.append(("m.serial", "text"))
         kcols = ", ".join(f"{e} AS _k{i}" for i, (e, _c) in enumerate(keys))
         cols, frm = METER_COLS, METER_FROM
-        if values:
-            cols += """, round(ve.value::numeric * CASE ve.unit WHEN 'kWh' THEN 1 WHEN 'MWh' THEN 1000 ELSE 0.001 END, 3)
-                         AS energy_kwh,
-                       round(vp.value::numeric * CASE vp.unit WHEN 'kW' THEN 1 WHEN 'MW' THEN 1000 ELSE 0.001 END, 3)
-                         AS power_kw,
-                       greatest(ve.ts, vp.ts) AS values_at"""
-            frm += f""" LEFT JOIN LATERAL (SELECT ts, value, unit FROM readings WHERE meter_id = m.meter_id
-                                           AND obis = '{KWH_OBIS}' ORDER BY ts DESC LIMIT 1) ve ON true
-                        LEFT JOIN LATERAL (SELECT ts, value, unit FROM readings WHERE meter_id = m.meter_id
-                                           AND obis = '1.0.1.7.0.255' ORDER BY ts DESC LIMIT 1) vp ON true"""
+        if values or sort in VALUE_SORTS:  # a value sort needs the value columns
+            sel, joins = [], []
+            for i, (name, (obis, _kilo)) in enumerate(METER_VALUES.items()):
+                sel.append(f"round(({meter_value(name)})::numeric, 3) AS {name}")
+                joins.append(f"""LEFT JOIN LATERAL (SELECT ts, value, unit FROM readings WHERE meter_id = m.meter_id
+                                   AND obis = '{obis}' ORDER BY ts DESC LIMIT 1) v{i} ON true""")
+            cols += ", " + ", ".join(sel) + ", greatest(" + ", ".join(f"v{i}.ts" for i in range(len(METER_VALUES)))                 + ") AS values_at, coalesce(oa.n, 0) AS open_alarms"
+            frm += " " + " ".join(joins) + f""" LEFT JOIN LATERAL (SELECT count(*) AS n FROM meter_events e
+                                                  WHERE e.meter_id = m.meter_id AND {OPEN_EVENT}) oa ON true"""
         return page(f"SELECT {cols}, {kcols} {frm}", where, vals, keys,
                     desc, format, limit, cursor, "meters")
 
