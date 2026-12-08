@@ -287,13 +287,13 @@ function datalist(id, values) { return h('datalist', { id }, values.map(v => h('
 
 // A list that loads page by page (API cursor). onRows(rows) after each page; the element has
 // redraw() (render the loaded rows again) and morePages() (true once a second page is shown).
-function pagedList(path, params, columns, emptyText, { onRows = null } = {}) {
+function pagedList(path, params, columns, emptyText, { onRows = null, rowClass = null } = {}) {
   const wrap = h('div', {}, skeleton());
   const more = h('button', { type: 'button', hidden: true }, 'Load more');
   const count = h('span');
   const box = msgBox();
   let rows = [], next = null, pages = 0;
-  const draw = () => wrap.replaceChildren(table(columns, rows, emptyText));
+  const draw = () => wrap.replaceChildren(table(columns, rows, emptyText, { rowClass }));
   async function load() {
     const data = await api('GET', path + qs({ ...params, limit: 200, cursor: next }));
     rows = rows.concat(data.items);

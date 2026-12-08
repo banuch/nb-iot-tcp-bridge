@@ -165,44 +165,82 @@ function dayTrend(cur, prev) {
   return h('span', { class: 'trend' }, (pct > 0 ? '▲ ' : '▼ ') + Math.abs(pct) + ' % vs the day before');
 }
 
-// ------------------------------------------------------------------ meters: cards (or a table)
+// ------------------------------------------------------------------ meters: a table (or cards)
+const METER_SORT_KEYS = ['serial', 'location', 'energy_kwh', 'kvah', 'power_kw', 'md_kw', 'open_alarms', 'last_read_at'];
 async function viewMeterList() {
-  // filters: from the link (#/meters?online=false) or else as left on the last visit
+  // filters and sort: from the link (#/meters?online=false) or else as left on the last visit
   const saved = routeQuery.toString() ? routeQuery : new URLSearchParams(pref('dash_meter_filter', ''));
   const search = h('input', { type: 'search', placeholder: 'Serial starts with…', value: saved.get('q') || '',
     'aria-label': 'Search serial' });
   const online = select([['', 'Any link state'], ['true', 'Online'], ['false', 'Offline']], saved.get('online') || '');
-  let mode = pref('dash_meter_view', 'cards');
-  const params = () => ({ q: search.value.trim(), online: online.value });
+  const alarms = select([['', 'Any'], ['true', 'With open alarms'], ['false', 'No open alarms']], saved.get('alarms') || '');
+  const stale = select([['', 'Any'], ['false', 'Read in 24 h'], ['true', 'Not read in 24 h']], saved.get('stale') || '');
+  const st = { sort: METER_SORT_KEYS.includes(saved.get('sort')) ? saved.get('sort') : 'serial',
+    dir: saved.get('dir') === 'desc' ? 'desc' : 'asc' };
+  let mode = pref('dash_meter_view', 'table');
+  const params = () => ({ q: search.value.trim(), online: online.value, alarms: alarms.value, stale: stale.value,
+    sort: st.sort === 'serial' ? '' : st.sort, dir: st.dir === 'asc' ? '' : st.dir });
   const wrap = h('div');
   const modeSeg = h('div', { class: 'seg sm', role: 'group', 'aria-label': 'Show as' });
-  const drawSeg = () => modeSeg.replaceChildren(...[['cards', 'Cards'], ['table', 'Table']].map(([k, label]) =>
+  const drawSeg = () => modeSeg.replaceChildren(...[['table', 'Table'], ['cards', 'Cards']].map(([k, label]) =>
     h('button', { type: 'button', 'aria-pressed': String(k === mode),
       onclick: () => { mode = k; setPref('dash_meter_view', k); drawSeg(); refresh(); } }, label)));
   drawSeg();
+  const sortHead = (label, key, firstDir = 'desc', title = null) => {
+    const on = st.sort === key;
+    return h('button', { type: 'button', class: 'th-sort' + (on ? ' on' : ''),
+      title: (title ? title + '. ' : '') + (on ? `Sorted ${st.dir === 'asc' ? 'ascending' : 'descending'}: click to reverse`
+        : 'Sort by ' + label),
+      onclick: () => {
+        if (on) st.dir = st.dir === 'asc' ? 'desc' : 'asc';
+        else { st.sort = key; st.dir = firstDir; }
+        refresh();
+      } }, label, h('span', { class: 'arrow', 'aria-hidden': 'true' }, on ? (st.dir === 'asc' ? '↑' : '↓') : '↕'));
+  };
+  const n2 = v => (v === null || v === undefined) ? '—' : nfk2.format(v);
+  const n1 = v => (v === null || v === undefined) ? '—' : nfk.format(v);
+  const three = (a, b, c) => [a, b, c].every(v => v === null || v === undefined) ? h('span', { class: 'muted' }, '—')
+    : h('span', { class: 'ryb' }, [a, b, c].map((v, i) => h('span', { class: ['ph-r', 'ph-y', 'ph-b'][i] }, n1(v))));
+  const columns = () => [
+    [sortHead('Meter', 'serial', 'asc'), m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono strong' }, m.serial)],
+    [sortHead('Location', 'location', 'asc'), m => m.location ? h('span', { class: 'clip', title: m.location }, m.location)
+      : h('span', { class: 'muted' }, '—')],
+    [sortHead('kWh', 'energy_kwh', 'desc', 'Active energy import'), m => n1(m.energy_kwh), 'num'],
+    [sortHead('kVAh', 'kvah', 'desc', 'Apparent energy import'), m => n1(m.kvah), 'num'],
+    [sortHead('kW', 'power_kw', 'desc', 'Active power, last read'), m => n2(m.power_kw), 'num'],
+    [sortHead('MD kW', 'md_kw', 'desc', 'Maximum demand this billing month'), m => n2(m.md_kw), 'num'],
+    [h('span', { title: 'Power factor, last read' }, 'PF'), m => n2(m.pf), 'num'],
+    [h('span', { title: 'Phase voltage R / Y / B' }, 'V  R / Y / B'), m => three(m.v_r, m.v_y, m.v_b), 'num'],
+    [h('span', { title: 'Phase current R / Y / B' }, 'A  R / Y / B'), m => three(m.i_r, m.i_y, m.i_b), 'num'],
+    [sortHead('Alarms', 'open_alarms', 'desc', 'Open (not acknowledged) error and warning events'), m => m.open_alarms
+      ? h('a', { href: '#/events' + qs({ serial: m.serial }), class: 'warn-text' }, String(m.open_alarms)) : '0', 'num'],
+    ['Link', m => onlinePill(m.online)],
+    [sortHead('Last read', 'last_read_at', 'desc'), m => freshBadge(m.last_read_at)],
+  ];
+  const rowClass = m => (m.online === false || m.read_status === 'error') ? 'row-bad'
+    : (m.open_alarms || m.read_status === 'partial' || !m.last_read_at
+      || Date.now() - Date.parse(m.last_read_at) > 86400000) ? 'row-warn' : null;
   function refresh() {
     const p = params();
     history.replaceState(null, '', '#/meters' + qs(p));
     setPref('dash_meter_filter', qs(p).replace(/^\?/, ''));
-    wrap.replaceChildren(mode === 'table' ? pagedList('/meters', { ...p, values: true }, [
-      ['Meter', m => h('a', { href: '#/meters/' + enc(m.serial), class: 'mono' }, m.serial)],
-      ['Location', m => m.location || h('span', { class: 'muted' }, '—')],
-      ['Energy (kWh)', m => m.energy_kwh === null ? '—' : nfk.format(m.energy_kwh), 'num'],
-      ['Power (kW)', m => m.power_kw === null ? '—' : nfk2.format(m.power_kw), 'num'],
-      ['Link', m => onlinePill(m.online)],
-      ['Data', m => freshBadge(m.last_read_at)],
-    ], 'No meters match.') : meterCards(p));
+    wrap.replaceChildren(mode === 'table' ? h('div', { class: 'units' }, pagedList('/meters', { ...p, values: true }, columns(),
+      'No meters match.', { rowClass })) : meterCards(p));
   }
   let t = null;
   search.addEventListener('input', () => { clearTimeout(t); t = setTimeout(refresh, 300); });
   cleanups.push(() => clearTimeout(t));
-  online.addEventListener('change', refresh);
+  [online, alarms, stale].forEach(x => x.addEventListener('change', refresh));
+  const reset = h('button', { type: 'button', class: 'link', onclick: () => {
+    search.value = ''; online.value = ''; alarms.value = ''; stale.value = ''; st.sort = 'serial'; st.dir = 'asc'; refresh();
+  } }, 'Reset');
   refresh();
   return h('div', {},
-    pageHead('Meters', { sub: 'Open a meter to see what it measured: values now, energy per day, billing, load profile and alarms.' }),
+    pageHead('Meters', { sub: 'Last values read from each meter. Click a column title to sort; open a meter for its details.' }),
     h('div', { class: 'panel toolbar' },
       h('label', { class: 'field search-field' }, 'Search', h('span', { class: 'input-icon' }, icon('search', 'sm'), search)),
-      field('Link', online), h('div', { class: 'field' }, 'Show as', modeSeg)),
+      field('Link', online), field('Alarms', alarms), field('Data', stale),
+      h('div', { class: 'field' }, 'Show as', modeSeg), h('div', { class: 'toolbar-end' }, reset)),
     wrap);
 }
 
