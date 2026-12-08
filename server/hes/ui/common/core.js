@@ -365,7 +365,7 @@ function applyTheme() {
   const t = pref('theme', null);
   if (t) document.documentElement.setAttribute('data-theme', t);
   else document.documentElement.removeAttribute('data-theme');
-  const dark = t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  const dark = t === 'dark';   // light unless the user picked dark (office desktops)
   $('theme').replaceChildren(icon(dark ? 'sun' : 'moon'));
   $('theme').title = dark ? 'Switch to light theme' : 'Switch to dark theme';
   return dark;
@@ -395,12 +395,8 @@ function setupShell() {
   $('user-icon').replaceChildren(icon('user', 'sm'));
   $('signout').replaceChildren(icon('logout'));
   applyTheme();
-  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   $('theme').addEventListener('click', () => {
-    const dark = document.documentElement.getAttribute('data-theme')
-      ? document.documentElement.getAttribute('data-theme') === 'dark'
-      : matchMedia('(prefers-color-scheme: dark)').matches;
-    setPref('theme', dark ? 'light' : 'dark');
+    setPref('theme', document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
     applyTheme();
   });
   const app = $('app');
