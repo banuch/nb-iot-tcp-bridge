@@ -915,6 +915,24 @@ function eventTable(params, columns, { emptyText = 'No events match.', onChange 
   return { node: h('div', {}, op ? selBar : null, wrap), reload: load, done };
 }
 
+// open alarms (HES events, not acknowledged) and conditions the meter logged as occurred and
+// not restored (tamper, supply), above the meter's tabs. goTab(id): a click handler or null.
+function alertStrip(m, goTab) {
+  const al = m.open_alarms || { errors: 0, warnings: 0 }, conds = m.open_conditions || [];
+  if (!al.errors && !al.warnings && !conds.length) {
+    return h('div', { class: 'alert-strip ok' }, icon('check', 'sm'), 'No open alarms and no open meter conditions.');
+  }
+  const link = (id, text) => { const f = goTab(id); return f ? h('button', { type: 'button', class: 'link', onclick: f }, text) : text; };
+  const parts = [];
+  if (al.errors) parts.push(badge(`${al.errors} open error${al.errors === 1 ? '' : 's'}`, 'bad'));
+  if (al.warnings) parts.push(badge(`${al.warnings} open warning${al.warnings === 1 ? '' : 's'}`, 'warn'));
+  const condBadges = conds.map(c => h('span', { title: `${c.category} · code ${c.code} · since ${fmtTime(c.ts)} (meter time)` },
+    badge(`${c.name} since ${fmtTime(c.ts)}`, c.severity === 'error' ? 'bad' : 'warn')));
+  return h('div', { class: 'alert-strip ' + (al.errors || conds.some(c => c.severity === 'error') ? 'bad' : 'warn') },
+    icon('alert', 'sm'),
+    parts.length ? h('span', { class: 'alert-group' }, h('b', {}, 'Alarms'), ...parts, link('events', 'See alarms')) : null,
+    conds.length ? h('span', { class: 'alert-group' }, h('b', {}, 'Meter conditions'), ...condBadges, link('log', 'See meter events')) : null);
+}
 async function viewMeter(serial, tab) {
   const m = await api('GET', '/meters/' + enc(serial));
   await loadNames(m.model);
@@ -994,7 +1012,7 @@ async function viewMeter(serial, tab) {
   return h('div', {},
     pageHead('Meter ' + serial, { back: ['#/meters', navItem('meters') ? navItem('meters').label : 'Meters'],
       actions: [APP.meterActions ? APP.meterActions(ctx) : null, readCtl] }),
-    ident, bar, body);
+    ident, alertStrip(m, id => tabs.some(t => t[0] === id) ? () => showTab(id) : null), bar, body);
 }
 // ------------------------------------------------------------------ operations and diagnostics
 const isoAgo = ms => new Date(Date.now() - ms).toISOString();

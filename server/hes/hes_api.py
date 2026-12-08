@@ -817,6 +817,12 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
             mid, model = meter_row(conn, serial)
             out["nameplate"] = nameplate_out(conn, mid, model)
             out["tariff"] = tariff_out(conn, mid)
+            out["open_alarms"] = dicts(conn, f"""
+                SELECT count(*) FILTER (WHERE e.severity = 'error') AS errors,
+                       count(*) FILTER (WHERE e.severity = 'warning') AS warnings
+                FROM meter_events e WHERE e.meter_id = %s AND {OPEN_EVENT}""", (mid,))[0]
+            out["open_conditions"] = dicts(conn, "SELECT o.ts, o.ts_net, o.code, o.name, o.category, o.severity FROM ("
+                                           + OPEN_SQL.format(where="l.meter_id = %s") + ") o ORDER BY o.ts DESC", (mid,))
         return out
 
     def nameplate_out(conn, mid, model):

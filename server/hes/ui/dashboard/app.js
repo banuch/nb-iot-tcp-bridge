@@ -323,6 +323,11 @@ async function meterNow(ctx) {
       full: `${weekday(x.prev.ts.slice(0, 10))} ${x.prev.ts.slice(0, 10)}`, v: x.v })), 'Energy', dl[0].unit)
       : empty('No daily energy yet.', 'Needs two midnight snapshots one day apart (a daily profile read).', 'calendar'));
   }).catch(e => { if (e.status !== 401) recent.replaceChildren(errorState(e.message)); });
+  const regs = h('div', {}, skeleton());
+  Promise.all([api('GET', `/meters/${enc(ctx.serial)}/billing/current`),
+    api('GET', `/meters/${enc(ctx.serial)}/billing` + qs({ limit: 1 }))]).then(([cur, hist]) => {
+    regs.replaceChildren(registerPanels(ctx, by, cur.current, hist.items[0] || null));
+  }).catch(e => { if (e.status !== 401) regs.replaceChildren(errorState(e.message)); });
   const allVals = h('details', { class: 'all-vals' }, h('summary', {}, 'All stored values of this meter'));
   allVals.addEventListener('toggle', () => { if (allVals.open && allVals.childElementCount === 1) allVals.append(meterInstant(ctx)); });
 
@@ -331,10 +336,90 @@ async function meterNow(ctx) {
       h('span', { class: 'muted small' }, newest ? ' (' + fmtTime(newest) + ', network time)' : '')),
     tiles.length ? h('div', { class: 'kpis' }, tiles) : null,
     phaseTbl,
+    regs,
     h('section', { class: 'panel' }, h('div', { class: 'card-head' },
       h('div', {}, h('h2', {}, 'Energy per day'), h('div', { class: 'muted small' }, 'Last two weeks, kWh import')),
       h('button', { type: 'button', class: 'sm', onclick: () => ctx.show('daily') }, 'All days')), recent),
     allVals);
+}
+
+// --- meter tab "now": energy registers, maximum demand and TOD zones. by: the latest reading of
+// each OBIS; cur: the open billing period's running values (null before a billing read); last:
+// the newest closed billing period (null: none). "This month" = now minus the last billing date.
+const REGISTERS = [['1.0.1.8.0.255', 'Active energy import'], ['1.0.9.8.0.255', 'Apparent energy import'],
+  ['1.0.5.8.0.255', 'Reactive energy, lag (Q1)'], ['1.0.8.8.0.255', 'Reactive energy, lead (Q4)']];
+const MD_REGS = [['1.0.1.6.0.255', 'Active (kW)'], ['1.0.9.6.0.255', 'Apparent (kVA)']];
+const mdTime = t => (t && !/^(19|20)00-/.test(t)) ? t : null;  // the meter's 2000-01-01: no demand yet
+function registerPanels(ctx, by, cur, last) {
+  const fmt = (v, u) => v === null || v === undefined ? '—' : nf2.format(v) + (u ? ' ' + u : '');
+  const regOf = (row, k) => row && typeof row.vals?.[k] === 'number' ? dispVal(row.vals[k], row.units?.[k]) : null;
+  const nowOf = k => {
+    const r = by.get(k);
+    if (r && typeof r.value === 'number') return [...dispVal(r.value, r.unit), r.ts];
+    const c = regOf(cur, k);
+    return c ? [...c, cur.received_at] : null;
+  };
+  const since = (a, b) => a && b && a[1] === b[1] && a[0] >= b[0] ? [a[0] - b[0], a[1]] : null;
+  const lastLabel = last ? `${periodLabel(last.ts)}, billing date ${fmtTime(last.ts)}` : 'no closed billing period stored';
+
+  const regTable = table([
+    ['Register', r => h('span', { title: r[0] }, r[1])],
+    ['Now', r => { const x = nowOf(r[0]); return x ? fmt(x[0], x[1]) : '—'; }, 'num'],
+    ['This month', r => { const x = since(nowOf(r[0]), regOf(last, r[0])); return x ? fmt(x[0], x[1]) : '—'; }, 'num'],
+    ['At last billing date', r => { const x = regOf(last, r[0]); return x ? fmt(x[0], x[1]) : '—'; }, 'num'],
+  ], REGISTERS.filter(r => nowOf(r[0]) || regOf(last, r[0])), 'No energy register read yet.');
+
+  const mdCell = (row, k, fallback) => {
+    const x = regOf(row, k) || fallback;
+    if (!x) return '—';
+    const t = mdTime(row?.vals?.[k + ':5']);
+    return h('span', {}, fmt(x[0], x[1]), h('span', { class: 'reg-time' }, t ? 'at ' + fmtTime(t) : row ? 'no demand yet' : ''));
+  };
+  const mdTable = table([
+    ['Demand', r => r[1]],
+    ['This month', r => { const x = by.get(r[0]); return mdCell(cur, r[0], x && typeof x.value === 'number' ? dispVal(x.value, x.unit) : null); }, 'num'],
+    ['Last month', r => mdCell(last, r[0], null), 'num'],
+  ], MD_REGS, '');
+
+  const left = h('section', { class: 'panel' }, h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'Energy registers'),
+    h('div', { class: 'muted small' }, 'Cumulative registers; this month = now minus the last billing date'))), regTable);
+  const right = h('section', { class: 'panel' }, h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'Maximum demand'),
+    h('div', { class: 'muted small' }, 'Highest demand of the billing month and when it happened (meter time)'))), mdTable);
+
+  // TOD zones: zone n = 1.0.1.8.n.255 (kWh), 1.0.9.8.n (kVAh), 1.0.1.6.n (MD kW)
+  const hours = ctx.m.tariff?.zone_hours || {};
+  const zones = [1, 2, 3, 4, 5, 6, 7, 8].map(z => {
+    const k = `1.0.1.8.${z}.255`, kv = `1.0.9.8.${z}.255`, md = `1.0.1.6.${z}.255`;
+    const e = since(regOf(cur, k), regOf(last, k)), a = since(regOf(cur, kv), regOf(last, kv));
+    return { z, hours: hours[z] || null, kwh: e, kvah: a, md: regOf(cur, md), mdAt: mdTime(cur?.vals?.[md + ':5']), total: regOf(cur, k) };
+  }).filter(x => x.total && (x.hours || x.total[0] > 0));
+  let tod;
+  if (!cur) {
+    tod = empty('No billing read yet.', 'Energy per tariff zone appears after a billing profile read.', 'chart');
+  } else if (!zones.length) {
+    tod = empty('This meter reports no tariff zone registers.', '', 'chart');
+  } else {
+    const sum = zones.reduce((s, x) => s + (x.kwh ? x.kwh[0] : 0), 0);
+    tod = h('div', {},
+      sum > 0 ? h('div', { class: 'zone-share', 'aria-hidden': 'true' }, zones.filter(x => x.kwh && x.kwh[0] > 0).map(x =>
+        h('span', { class: 'zone-seg zone-' + x.z, title: `Zone ${x.z}: ${Math.round(100 * x.kwh[0] / sum)} %`,
+          'data-grow': x.kwh[0] }))) : null,
+      table([
+        ['Zone', x => h('span', { class: 'zone-name' }, h('span', { class: 'sw zone-' + x.z }), 'Zone ' + x.z)],
+        ['Hours', x => x.hours || h('span', { class: 'muted' }, '—')],
+        ['kWh this month', x => x.kwh ? nf2.format(x.kwh[0]) : '—', 'num'],
+        ['Share', x => x.kwh && sum > 0 ? Math.round(100 * x.kwh[0] / sum) + ' %' : '—', 'num'],
+        ['kVAh this month', x => x.kvah ? nf2.format(x.kvah[0]) : '—', 'num'],
+        ['MD kW', x => x.md ? h('span', {}, fmt(x.md[0], ''), h('span', { class: 'reg-time' }, x.mdAt ? 'at ' + fmtTime(x.mdAt) : 'no demand yet')) : '—', 'num'],
+        ['Register now', x => fmt(x.total[0], x.total[1]), 'num'],
+      ], zones, ''));
+  }
+  const todPanel = h('section', { class: 'panel' }, h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, 'Energy per tariff zone (TOD), this month'),
+    h('div', { class: 'muted small' }, cur ? `As of the last billing read ${fmtTime(cur.received_at)} · since ${lastLabel}` : ''))), tod);
+  const out = h('div', {}, h('div', { class: 'grid-2' }, left, right), todPanel);
+  // segment widths: flex-grow from the zone's energy (no inline style attribute: the page CSP blocks it)
+  out.querySelectorAll('.zone-share > span').forEach(sp => { sp.style.flexGrow = sp.dataset.grow; });
+  return out;
 }
 
 // --- meter tab: name plate, tariff and clock (read-only)
