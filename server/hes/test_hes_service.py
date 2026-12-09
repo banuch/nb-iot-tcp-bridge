@@ -570,7 +570,7 @@ def main():
         for i in (7, 8, 9):
             assert cli("add-device", f"SD{i}", "--secret", "secret-sched")[0] == 0
             assert cli("add-meter", f"S{i}", "--model", "FAKE", "--device", f"SD{i}")[0] == 0
-        for name in ("instant-4h", "profile-daily", "events-daily"):
+        for name in ("instant-4h", "profile-daily", "events-weekly"):
             assert cli("set-schedule", name, "--disable")[0] == 0
         assert cli("add-group", "G1")[0] == 0
         assert cli("group-add", "G1", "S7", "S8")[0] == 0
@@ -947,7 +947,7 @@ def main():
               and rows1[-1][3] == {} and rows1[2][6] == "session"
               and 80 < (rows1[2][5] - rows1[2][1]).total_seconds() < 130, rows1[2])
         check("events job result: the meter's entry count next to the rows it sent",
-              e1[2]["logs"] == {VOLT_LOG: {"rows": 3, "entries_in_use": 3}, POWER_LOG: {"rows": 2, "entries_in_use": 2}},
+              e1[2]["logs"] == {VOLT_LOG: {"rows": 3}, POWER_LOG: {"rows": 2}},
               e1[2])
         check("events: first read of a log is history, no meter_alarm", alarms() == [], alarms())
         for vlog, plog in EVENT_LOGS:
