@@ -1,0 +1,32 @@
+# NB-IoT bridge broker (bridge_broker.js): boards dial in on :5000, the HES service and
+# DLMS tools reach meters through the router port 4100, status on 127.0.0.1:4101.
+# Install: see README "Running the broker under systemd". Paths are the banuch checkout;
+# check the node path with `command -v node`.
+[Unit]
+Description=NB-IoT bridge broker (bridge_broker.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/nb-iot-tcp-bridge/server
+ExecStart=/usr/bin/node bridge_broker.js devices.json
+# devices.json is reloaded when it changes; SIGHUP reloads it at once
+ExecReload=/bin/kill -HUP $MAINPID
+# No per-frame hex log (it grows by GB a day with many boards). For a debug session:
+# systemctl edit bridge-broker -> [Service] Environment=LOG_FRAMES=1, then restart.
+# Per-meter frames are better taken with `hes_cli.py trace SERIAL`.
+Environment=LOG_FRAMES=0
+# One socket per board plus one per DLMS session: the default soft limit of 1024 open
+# files would refuse boards past about a thousand
+LimitNOFILE=200000
+Restart=always
+RestartSec=2
+# Logs go to the journal (journalctl -u bridge-broker); a reconnect storm is rate limited
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=5000
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
