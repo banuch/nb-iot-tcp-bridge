@@ -267,7 +267,7 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     job = r.json().get("job_id")
     check("operator queues an instant read: 202 with job id", r.status_code == 202 and job, r.text)
     jr = q(conn, "SELECT source, requested_by, status, priority FROM jobs WHERE job_id = %s", job)
-    check("job: source api, requested_by token name, priority 1", jr == [("api", "ops", "queued", 1)], jr)
+    check("job: source api, requested_by token name, priority 10 (interactive)", jr == [("api", "ops", "queued", 10)], jr)
     r2 = client.post("/meters/A1/jobs", headers=H(OPER), json={"kind": "instant"})
     check("queued again: same job moved to now, no duplicate", r2.status_code == 202 and r2.json()["job_id"] == job
           and q(conn, "SELECT count(*) FROM jobs WHERE meter_id = %s AND kind = 'instant'", a1)[0][0] == 1, r2.text)
@@ -760,6 +760,8 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("bulk read: queued per meter, duplicates once, unknown listed",
           r.status_code == 202 and [x["serial"] for x in b["queued"]] == ["Q10", "Q11"] and b["unknown"] == ["NOPE"]
           and b["running"] == [], r.text)
+    pr = q(conn, "SELECT priority FROM jobs WHERE job_id = ANY(%s) ORDER BY job_id", [x["job_id"] for x in b["queued"]])
+    check("bulk read: priority 5 (bulk)", pr == [(5,), (5,)], pr)
     conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = %s", (b["queued"][0]["job_id"],))
     r = client.post("/jobs/bulk", headers=H(OPER), json={"serials": ["Q10", "Q11"], "kind": "clock"})
     check("bulk read: running read skipped, queued one moved to now",

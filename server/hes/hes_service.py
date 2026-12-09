@@ -274,6 +274,7 @@ class Service:
         self.online = set()
         self.modems = {}            # deviceId -> modem identity, from /devices
         self.linked = set()          # meter_ids whose DLMS link a worker still holds
+        self.offline_at = {}         # deviceId -> time.monotonic() of its last device_offline event
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -367,10 +368,12 @@ class Service:
                         self.set_online(conn, dev, True)
                         self.board_boot(conn, dev, ev.get("boot"))
                         self.board_modem(conn, dev, ev.get("modem"))
-                        self.bump(conn, dev)
+                        if self.back_from_outage(dev):
+                            self.bump(conn, dev)
                     elif ev.get("type") == "device_offline" and dev:
                         with self.lock:
                             self.online.discard(dev)
+                            self.offline_at[dev] = time.monotonic()
                         self.set_online(conn, dev, False)
             except Exception as e:
                 if self.stop.is_set():
@@ -390,10 +393,23 @@ class Service:
                 if c is not None:
                     c.close()
 
+    def back_from_outage(self, device_id, now=None):
+        """A device_online event that ends an outage: the board was offline at least
+        --bump-after-offline minutes, or this service did not see it go (just started).
+        Boards also relink every few minutes when idle: those events move no jobs, so
+        backoffs and busy retries keep their times."""
+        with self.lock:
+            went = self.offline_at.pop(device_id, None)
+        if went is None:
+            return True
+        now = time.monotonic() if now is None else now
+        return now - went >= getattr(self.cfg, "bump_after_offline", 10) * 60
+
     def bump(self, conn, device_id):
-        """Device online: its waiting jobs run now and first."""
-        n = conn.execute("""UPDATE jobs SET priority = 1, due_at = least(due_at, now())
-                            WHERE status = 'queued'
+        """Device back online: its waiting jobs run now. Their priority stays: the claim
+        orders by it, so on-demand reads still go before scheduled ones."""
+        n = conn.execute("""UPDATE jobs SET due_at = now()
+                            WHERE status = 'queued' AND due_at > now()
                               AND meter_id IN (SELECT meter_id FROM meters WHERE device_id = %s)""",
                          (device_id,)).rowcount
         if n:
@@ -661,7 +677,7 @@ class Service:
             return
         self.read_failed(conn, m, "link_error", "warning", error, jobs[0]["job_id"] if len(jobs) == 1 else None)
         failed = conn.execute(
-            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s, priority = 0,
+            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s,
                  status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
                  finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
                  due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
@@ -1900,6 +1916,9 @@ def build_parser():
     p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
     p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
     p.add_argument("--poll", type=float, default=2, help="seconds an idle worker waits before looking again (2)")
+    p.add_argument("--bump-after-offline", type=float, default=10,
+                   help="minutes a board must have been offline for its waiting jobs to run as it comes back"
+                        " (10); shorter gaps are idle relinks")
     p.add_argument("--clock-jump", type=float, default=60,
                    help="seconds the meter clock offset may change between two checks before a "
                         "clock_jump event and the rows in between are marked uncertain (60, 0 = off)")

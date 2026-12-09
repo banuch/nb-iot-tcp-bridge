@@ -530,8 +530,15 @@ def main():
         while time.monotonic() < end and not all(v[0] == "done" for v in jobs_of(conn, "M3").values()):
             time.sleep(0.3)
         j3 = jobs_of(conn, "M3")
-        check("device online event: M3 jobs moved up and done",
-              all(v[0] == "done" and v[3] == 1 for v in j3.values()), j3)
+        check("device online event: M3 jobs run now, their priority kept",
+              all(v[0] == "done" and v[3] == 0 for v in j3.values()), j3)
+        t0 = time.monotonic()
+        with svc.lock:
+            svc.offline_at["DEVX"] = t0 - 60
+            svc.offline_at["DEVY"] = t0 - 601
+        check("bump: an idle relink (1 min offline) moves no jobs, 10 min offline does, unknown does",
+              (svc.back_from_outage("DEVX", t0), svc.back_from_outage("DEVY", t0), svc.back_from_outage("DEVZ", t0))
+              == (False, True, True) and "DEVX" not in svc.offline_at, svc.offline_at)
         st = q(conn, "SELECT online, read_status, last_seen_at IS NOT NULL FROM meters WHERE serial = 'M3'")[0]
         check("M3 status: online, read ok, seen", st == (True, "ok", True), st)
         dev3.close()
