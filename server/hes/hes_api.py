@@ -5,8 +5,13 @@ change the configuration (meters, groups, schedules, models, boards).
   python hes/hes_api.py [--db URL] [--host 127.0.0.1] [--port 8010] [--tz Asia/Kolkata]
                         [--devices-file ../devices.json]
 
-Every request except GET /health needs a token from `hes_cli.py add-token`:
-  Authorization: Bearer hes_...
+Every request except GET /health and POST /login needs a bearer token:
+  Authorization: Bearer hes_...    an API token from `hes_cli.py add-token` (scripts)
+  Authorization: Bearer hesu_...   a sign-in: POST /login with a user name and password
+                                   (people; users from `hes_cli.py add-user` or /users)
+A sign-in ends after 12 h, after 8 h without a request, or with POST /logout. Five wrong
+passwords in a row lock the account for 15 minutes. A user whose password was set by an
+admin must choose a new one (POST /me/password) before anything else.
 
 Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs,
                 groups, schedules, models and each meter's object list
@@ -16,7 +21,7 @@ Roles: viewer   reads meters, readings, load profile, clock checks, events, jobs
                 and schedules; acknowledges alarms (POST /events/ack)
        admin    also changes meter models and their objects, the display names of
                 OBIS codes (PUT / DELETE /names/{obis}), lists, adds and changes
-                boards (/devices), and reads the audit log (GET /audit)
+                boards (/devices), manages users (/users), and reads the audit log (GET /audit)
 
 Changes take the same checks as hes_cli.py (the same functions do the work). Answers:
 400 bad input, 404 no such meter / group / schedule / model / board, 409 the name
@@ -40,7 +45,7 @@ GET /stats/summary, /stats/jobs, /stats/meters and /stats/events (viewer) count 
 dashboard in the database; their answers are cached for 15 s.
 Interactive docs: /docs. The web pages (hes/ui/) are served at /ui/: the meter data dashboard
 (/ui/dashboard/) and the device configuration (/ui/config/), one sign-in for both;
-GET /me tells a token its name and role.
+GET /me tells who is signed in (name, role).
 Listens on 127.0.0.1 only by default: put a TLS proxy in front before opening it up.
 """
 import argparse
@@ -74,7 +79,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 18
+API_SCHEMA_VERSION = 19
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -108,9 +113,15 @@ log = logging.getLogger("hes_api")
 
 @dataclass
 class Principal:
-    token_id: int
-    name: str
+    token_id: Optional[int]          # API token; None for a signed-in user
+    name: str                        # token name or user name (the audit log's actor)
     role: str
+    kind: str = "token"              # "token" or "user"
+    user_id: Optional[int] = None
+    session_id: Optional[int] = None
+    display_name: Optional[str] = None
+    must_change: bool = False
+    expires_at: Optional[datetime] = None
 
 
 # ---------------------------------------------------------------- value conversion
@@ -198,6 +209,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     def authenticate(cred):
         if cred is None or cred.scheme.lower() != "bearer" or not cred.credentials:
             raise HTTPException(401, "missing bearer token", headers={"WWW-Authenticate": "Bearer"})
+        if cred.credentials.startswith(hes_cli.SESSION_PREFIX):
+            return session_principal(cred.credentials)
         with pool.connection() as conn:
             row = conn.execute(
                 """SELECT token_id, name, role, revoked_at IS NOT NULL,
@@ -209,11 +222,36 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                             AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')""", (row[0],))
         return Principal(row[0], row[1], row[2])
 
+    def session_principal(token):
+        """A sign-in token (POST /login): open, not past its end, used within the idle
+        time, and its user not disabled."""
+        with pool.connection() as conn:
+            row = conn.execute(
+                """SELECT s.session_id, s.last_seen_at < now() - interval '1 minute', s.expires_at,
+                          u.user_id, u.username, u.role, u.display_name, u.must_change_password
+                   FROM user_sessions s JOIN users u USING (user_id)
+                   WHERE s.token_hash = %s AND s.revoked_at IS NULL AND s.expires_at > now()
+                     AND s.last_seen_at > now() - %s * interval '1 hour' AND u.disabled_at IS NULL""",
+                (hes_cli.hash_token(token), hes_cli.SESSION_IDLE_HOURS)).fetchone()
+            if not row:
+                raise HTTPException(401, "signed out (session ended, expired or idle too long)",
+                                    headers={"WWW-Authenticate": "Bearer"})
+            if row[1]:
+                conn.execute("UPDATE user_sessions SET last_seen_at = now() WHERE session_id = %s", (row[0],))
+        return Principal(None, row[4], row[5], "user", row[3], row[0], row[6], row[7], row[2])
+
+    def signed_in(cred: Optional[HTTPAuthorizationCredentials] = Depends(bearer)):
+        """Dependency: any valid token or session, also one that must change its password."""
+        return authenticate(cred)
+
     def require(role, action=None):
         """Dependency: a valid token with at least `role`. With `action`, a refusal for
-        the role is written to the audit log."""
+        the role is written to the audit log. A user who must change their password
+        gets 403 until they have."""
         def dep(request: Request, cred: Optional[HTTPAuthorizationCredentials] = Depends(bearer)):
             p = authenticate(cred)
+            if p.must_change:
+                raise HTTPException(403, "change your password first (POST /me/password)")
             if RANK[p.role] < RANK[role]:
                 if action:
                     target = next(iter(request.path_params.values()), None)
@@ -308,9 +346,68 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         return RedirectResponse("/ui/")
 
     @app.get("/me")
-    def me(p: Principal = Depends(viewer)):
-        """The token's name and role (the web page signs in with it)."""
-        return {"name": p.name, "role": p.role}
+    def me(p: Principal = Depends(signed_in)):
+        """Who is signed in: name, role, kind (user or token); for a user also the display
+        name, whether a new password must be chosen first and when the session ends."""
+        return {"name": p.name, "role": p.role, "kind": p.kind, "display_name": p.display_name,
+                "must_change_password": p.must_change, "expires_at": cell(p.expires_at)}
+
+    # ------------------------------------------------------------ sign in / out (users)
+    def client_ip(request):
+        host = request.client.host if request.client else None
+        # behind the nginx proxy on this machine: it sets X-Real-IP to the caller's address
+        if host in ("127.0.0.1", "::1") and request.headers.get("x-real-ip"):
+            return request.headers["x-real-ip"][:64]
+        return host
+
+    class LoginRequest(BaseModel):
+        username: str = Field(..., max_length=200)
+        password: str = Field(..., max_length=1024)
+
+    @app.post("/login")
+    def login(body: LoginRequest, request: Request):
+        """Sign in with a user name and password. Answers {token, expires_at, name, role,
+        display_name, must_change_password}: send the token as `Authorization: Bearer`.
+        The session ends after 12 h, or 8 h without a request. 401 wrong name or
+        password (also for a disabled account); 429 locked after 5 wrong passwords in a
+        row (15 min, or until an admin unlocks it). Every attempt is in the audit log."""
+        ip = client_ip(request)
+        typed = body.username.strip().lower()[:64] or "?"
+        try:
+            with pool.connection() as conn:
+                r = hes_cli.login_user(conn, body.username, body.password, ip, request.headers.get("user-agent"))
+        except hes_cli.LoginRefused as e:
+            write_audit(typed, "login", typed, {"ip": ip, "reason": e.reason}, False)
+            raise HTTPException(429 if e.reason == "locked" else 401, str(e)) from None
+        write_audit(r["username"], "login", r["username"], {"ip": ip}, True)
+        return {"token": r["token"], "expires_at": cell(r["expires_at"]), "name": r["username"], "role": r["role"],
+                "display_name": r["display_name"], "must_change_password": r["must_change_password"]}
+
+    @app.post("/logout")
+    def logout(p: Principal = Depends(signed_in)):
+        """End this sign-in (the token stops working at once)."""
+        if p.kind != "user":
+            raise HTTPException(400, "an API token is revoked with hes_cli.py revoke-token")
+        with pool.connection() as conn:
+            conn.execute("UPDATE user_sessions SET revoked_at = now() WHERE session_id = %s AND revoked_at IS NULL",
+                         (p.session_id,))
+            hes_cli.audit(conn, p.name, "api", "logout", p.name, None)
+        return {"ok": True}
+
+    class PasswordChange(BaseModel):
+        current_password: str = Field(..., max_length=1024)
+        new_password: str = Field(..., max_length=1024)
+
+    @app.post("/me/password")
+    def change_password(body: PasswordChange, p: Principal = Depends(signed_in)):
+        """A signed-in user changes their own password (at least 10 characters, not the
+        user name, not the current one). Their other sessions end; this one stays."""
+        if p.kind != "user":
+            raise HTTPException(400, "only a signed-in user has a password")
+        n = change(p, "change-password", p.name, {},
+                   lambda c: hes_cli.change_own_password(c, p.user_id, body.current_password, body.new_password,
+                                                         p.session_id))
+        return {"ok": True, "other_sessions_ended": n}
 
     @app.get("/service")
     def service(_=Depends(viewer)):
@@ -2118,6 +2215,89 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         out = one(DEVICE_SELECT + " WHERE d.device_id = %s", (body.new_id,), f"device {body.new_id}")
         out["devices_file"] = write_devices_file()
         return out
+
+    # users (admin) --------------------------------------------------
+    USER_SELECT = f"""SELECT u.username, u.display_name, u.role, u.disabled_at IS NULL AS enabled, u.disabled_at,
+                              CASE WHEN u.locked_until > now() THEN u.locked_until END AS locked_until,
+                              u.failed_logins, u.must_change_password, u.created_by, u.created_at, u.updated_at,
+                              u.password_changed_at, u.last_login_at,
+                              (SELECT count(*) FROM user_sessions s WHERE s.user_id = u.user_id
+                                 AND s.revoked_at IS NULL AND s.expires_at > now()
+                                 AND s.last_seen_at > now() - interval '{hes_cli.SESSION_IDLE_HOURS} hours') AS sessions,
+                              u.username AS _k0
+                       FROM users u"""
+
+    class UserFields(BaseModel):
+        role: Optional[Literal["viewer", "operator", "admin"]] = None
+        display_name: Optional[str] = Field(None, description="the person's name; PATCH null or empty clears it")
+
+    class UserCreate(UserFields):
+        username: str = Field(..., description="1-64 of a-z 0-9 _ . - (stored in lower case)")
+        role: Literal["viewer", "operator", "admin"]
+        password: str = Field(..., max_length=1024,
+                              description="first password, at least 10 characters: the user must change it at sign-in")
+
+    class UserUpdate(UserFields):
+        enabled: Optional[bool] = Field(None, description="false: cannot sign in, sessions end")
+        unlock: Optional[bool] = Field(None, description="true: clear a lock after too many wrong passwords")
+        password: Optional[str] = Field(None, max_length=1024,
+                                        description="reset: the user must change it at the next sign-in; sessions end")
+
+    def user_out(username):
+        return one(USER_SELECT + " WHERE u.username = %s", (username,), f"user {username}")
+
+    @app.get("/users")
+    def users(format: str = Fmt, limit: Optional[int] = Limit, cursor: Optional[str] = Cursor, _=Depends(admin)):
+        """People who sign in with a password (passwords are never returned), by user name."""
+        return page(USER_SELECT, [], [], [("u.username", "text")], False, format, limit, cursor, "users")
+
+    @app.post("/users", status_code=201)
+    def add_user(body: UserCreate, p: Principal = Depends(require("admin", "add-user"))):
+        name = body.username.strip().lower()
+        change(p, "add-user", name, masked(body),
+               lambda c: hes_cli.add_user(c, body.username, body.role, body.password, body.display_name, p.name,
+                                          must_change=True))
+        return user_out(name)
+
+    @app.patch("/users/{username}")
+    def update_user(username: str, body: UserUpdate, p: Principal = Depends(require("admin", "set-user"))):
+        """Change a user's role or name, disable / enable, unlock, or reset the password.
+        The last enabled admin keeps the role; an admin cannot disable their own account."""
+        name = username.strip().lower()
+        f = body.model_fields_set
+        n = change(p, "set-user", name, masked(body),
+                   lambda c: hes_cli.update_user(
+                       c, name, role=body.role,
+                       display_name=(body.display_name or "") if "display_name" in f else hes_cli.KEEP,
+                       enabled=body.enabled, password=body.password,
+                       must_change=True if body.password is not None else None,
+                       unlock=bool(body.unlock), actor_user_id=p.user_id))
+        return dict(user_out(name), sessions_ended=n)
+
+    @app.post("/users/{username}/logout")
+    def sign_out_user(username: str, p: Principal = Depends(require("admin", "revoke-sessions"))):
+        """Sign the user out everywhere."""
+        name = username.strip().lower()
+        n = change(p, "revoke-sessions", name, {},
+                   lambda c: hes_cli.revoke_sessions(c, hes_cli.user_row(c, name)[0]))
+        return {"username": name, "sessions_ended": n}
+
+    @app.get("/users/{username}/sessions")
+    def user_sessions(username: str, limit: int = Query(50, ge=1, le=1000), _=Depends(admin)):
+        """The user's sign-ins, newest first: when, from where, and whether still open."""
+        with pool.connection() as conn:
+            try:
+                uid = hes_cli.user_row(conn, username)[0]
+            except hes_cli.UsageError as e:
+                raise HTTPException(404 if isinstance(e, hes_cli.NotFound) else 400, str(e)) from None
+            cur = conn.execute(
+                f"""SELECT created_at, last_seen_at, expires_at, revoked_at, ip, user_agent,
+                           CASE WHEN revoked_at IS NOT NULL THEN 'ended'
+                                WHEN expires_at <= now() OR last_seen_at <= now() - interval
+                                     '{hes_cli.SESSION_IDLE_HOURS} hours' THEN 'expired' ELSE 'open' END AS state
+                    FROM user_sessions WHERE user_id = %s ORDER BY created_at DESC LIMIT %s""", (uid, limit))
+            names = [d.name for d in cur.description]
+            return {"items": [{n: cell(v) for n, v in zip(names, r)} for r in cur.fetchall()]}
 
     # ------------------------------------------------------------ admin
     @app.get("/audit")

@@ -19,7 +19,7 @@ Commands:
   add-meter SERIAL --model NAME [--device ID] [--client 32] [--server 1]
             [--auth low] [--password Hello] [--location T]
   set-meter SERIAL [--device ID|--no-device] [--password P] [--enable|--disable] ...
-  list devices|models|meters|objects|jobs|groups|schedules|tokens [--model NAME] [--meter SERIAL] [--status S]
+  list devices|models|meters|objects|jobs|groups|schedules|tokens|users [--model NAME] [--meter SERIAL] [--status S]
   enqueue SERIAL instant|profile|clock|objects|events|nameplate|tariff [--from T --to T] [--profile OBIS]
                                              read a meter now (the HES service runs it);
                                              objects: its association object list;
@@ -88,6 +88,18 @@ Commands:
                                              its hash is stored
   revoke-token NAME                          the token stops working at once
   list tokens                                name, role, created, expires, last used, state
+  add-user NAME --role viewer|operator|admin [--display-name T] [--must-change] [--password-stdin]
+                                             a person who signs in to the web page with a
+                                             user name and password (typed twice, never on
+                                             the command line; at least 10 characters).
+                                             The first admin is made this way
+  set-user NAME [--role R] [--display-name T] [--enable|--disable] [--unlock]
+                                             a new role or --disable ends the user's sessions;
+                                             --unlock clears a lock after 5 wrong passwords
+  set-password NAME [--must-change] [--password-stdin]
+                                             a new password; the user's sessions end
+  revoke-sessions NAME                       sign the user out everywhere
+  list users                                 user, role, state, last sign-in, open sessions
   audit [--actor A] [--action X] [--target T] [--limit 50]
                                              who changed what (CLI and API), newest first
 
@@ -98,8 +110,10 @@ The broker stays database-free: it reads devices.json and reloads it when the
 file changes, so the DB can be down without dropping meters.
 """
 import argparse
+import base64
 import getpass
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -311,6 +325,217 @@ def new_token():
 
 def hash_token(token):
     return hashlib.sha256(token.encode()).digest()
+
+
+# ---------------- users and passwords --------------------------------------------
+# People sign in with a user name and password (hes_api POST /login). The password is
+# stored as a salted scrypt hash (Python's hashlib, no extra package).
+USERNAME_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+SESSION_PREFIX = "hesu_"            # sign-in tokens; API tokens start with "hes_"
+PASSWORD_MIN, PASSWORD_MAX = 10, 256
+DISPLAY_NAME_MAX = 100
+LOGIN_TRIES, LOCK_MINUTES = 5, 15   # wrong passwords in a row -> locked for LOCK_MINUTES
+SESSION_HOURS, SESSION_IDLE_HOURS = 12, 8
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 15, 8, 1     # 32 MiB, about 0.1 s a check
+
+
+def _b64(b):
+    return base64.b64encode(b).decode()
+
+
+def scrypt_mem(n, r):
+    return 128 * n * r * 2 + (1 << 20)
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32,
+                        maxmem=scrypt_mem(SCRYPT_N, SCRYPT_R))
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${_b64(salt)}${_b64(dk)}"
+
+
+def verify_password(password, stored):
+    try:
+        kind, n, r, p, salt, dk = stored.split("$")
+        if kind != "scrypt":
+            return False
+        want = base64.b64decode(dk)
+        got = hashlib.scrypt(password.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p),
+                             dklen=len(want), maxmem=scrypt_mem(int(n), int(r)))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(got, want)
+
+
+# compared against when the user name is unknown: a wrong name takes as long as a wrong password
+DUMMY_HASH = hash_password(secrets.token_hex(16))
+
+
+def norm_username(name):
+    name = (name or "").strip().lower()
+    if not USERNAME_RE.match(name):
+        raise UsageError(f"bad user name {name!r}: 1-64 of a-z 0-9 _ . -")
+    return name
+
+
+def check_password(username, password):
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN:
+        raise UsageError(f"password: at least {PASSWORD_MIN} characters")
+    if len(password) > PASSWORD_MAX:
+        raise UsageError(f"password: at most {PASSWORD_MAX} characters")
+    if password.strip().lower() == username.lower():
+        raise UsageError("password: must not be the user name")
+
+
+def check_user_display_name(text):
+    if text is None:
+        return None
+    if len(text) > DISPLAY_NAME_MAX:
+        raise UsageError(f"display name: at most {DISPLAY_NAME_MAX} characters")
+    return text.strip() or None
+
+
+def user_row(conn, username):
+    row = conn.execute("SELECT user_id, role, disabled_at IS NOT NULL FROM users WHERE username = %s",
+                       (norm_username(username),)).fetchone()
+    if not row:
+        raise NotFound(f"no user {username}")
+    return row
+
+
+def active_admins(conn, except_user_id=None):
+    return conn.execute("""SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL
+                           AND user_id IS DISTINCT FROM %s""", (except_user_id,)).fetchone()[0]
+
+
+def add_user(conn, username, role, password, display_name=None, created_by=None, must_change=False):
+    """A new person who can sign in. Returns user_id."""
+    username = norm_username(username)
+    if role not in ROLES:
+        raise UsageError(f"role must be one of {', '.join(ROLES)}")
+    check_password(username, password)
+    display_name = check_user_display_name(display_name)
+    if conn.execute("SELECT 1 FROM users WHERE username = %s", (username,)).fetchone():
+        raise Conflict(f"user {username} exists")
+    if conn.execute("SELECT 1 FROM api_tokens WHERE name = %s", (username,)).fetchone():
+        raise Conflict(f"an API token is named {username}: pick another user name")
+    return conn.execute("""INSERT INTO users (username, display_name, role, password_hash, must_change_password, created_by)
+                           VALUES (%s, %s, %s, %s, %s, %s) RETURNING user_id""",
+                        (username, display_name, role, hash_password(password), must_change, created_by)).fetchone()[0]
+
+
+def revoke_sessions(conn, user_id, keep_session_id=None):
+    """End the user's open sessions (except keep_session_id). Returns how many."""
+    return conn.execute("""UPDATE user_sessions SET revoked_at = now()
+                           WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now()
+                             AND session_id IS DISTINCT FROM %s""", (user_id, keep_session_id)).rowcount
+
+
+def update_user(conn, username, role=None, display_name=KEEP, enabled=None, password=None,
+                must_change=None, unlock=False, actor_user_id=None):
+    """Change a user. A new password, a new role or disabling ends the user's sessions.
+    The last enabled admin cannot lose the role or be disabled; actor_user_id (the admin
+    making the change in the API) cannot disable themself. Returns sessions ended."""
+    user_id, old_role, disabled = user_row(conn, username)
+    username = norm_username(username)
+    sets, vals = [], []
+    if role is not None:
+        if role not in ROLES:
+            raise UsageError(f"role must be one of {', '.join(ROLES)}")
+        if role != old_role:
+            sets.append("role = %s"); vals.append(role)
+    if display_name is not KEEP:
+        sets.append("display_name = %s"); vals.append(check_user_display_name(display_name))
+    if enabled is not None and enabled == disabled:          # a change
+        if not enabled and actor_user_id == user_id:
+            raise UsageError("you cannot disable your own account")
+        sets.append("disabled_at = " + ("NULL" if enabled else "now()"))
+    if password is not None:
+        check_password(username, password)
+        sets += ["password_hash = %s", "password_changed_at = now()", "failed_logins = 0", "locked_until = NULL"]
+        vals.append(hash_password(password))
+    if must_change is not None:
+        sets.append("must_change_password = %s"); vals.append(must_change)
+    if unlock:
+        sets += ["failed_logins = 0", "locked_until = NULL"]
+    if not sets:
+        raise UsageError("nothing to change")
+    losing_admin = old_role == "admin" and not disabled and ((role is not None and role != "admin")
+                                                             or enabled is False)
+    if losing_admin and active_admins(conn, user_id) == 0:
+        raise UsageError(f"{username} is the last enabled admin: add or enable another admin first")
+    conn.execute(f"UPDATE users SET {', '.join(sets)}, updated_at = now() WHERE user_id = %s", (*vals, user_id))
+    if password is not None or (role is not None and role != old_role) or enabled is False:
+        return revoke_sessions(conn, user_id)
+    return 0
+
+
+class LoginRefused(Exception):
+    """reason: 'bad' (wrong name or password, or disabled) or 'locked'."""
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def login_user(conn, username, password, ip=None, user_agent=None):
+    """Check a user name and password; on success open a session. Returns
+    {token, session_id, user_id, username, role, display_name, must_change_password, expires_at}.
+    Raises LoginRefused. Wrong passwords are counted (and lock) whether or not the
+    caller commits: each statement here runs on its own in an autocommit connection."""
+    generic = "wrong user name or password"
+    try:
+        username = norm_username(username)
+    except UsageError:
+        verify_password(password or "", DUMMY_HASH)
+        raise LoginRefused("bad", generic) from None
+    row = conn.execute("""SELECT user_id, password_hash, role, display_name, must_change_password,
+                                 disabled_at IS NOT NULL, ceil(extract(epoch FROM locked_until - now()) / 60)
+                          FROM users WHERE username = %s""", (username,)).fetchone()
+    if not row:
+        verify_password(password or "", DUMMY_HASH)
+        raise LoginRefused("bad", generic)
+    user_id, phash, role, display_name, must_change, disabled, locked_min = row
+    if locked_min is not None and locked_min > 0:
+        raise LoginRefused("locked", f"too many wrong passwords: try again in {int(locked_min)} min "
+                                     "(or ask an admin to unlock the account)")
+    if not verify_password(password or "", phash):
+        locked = conn.execute(
+            """UPDATE users SET failed_logins = CASE WHEN failed_logins + 1 >= %s THEN 0 ELSE failed_logins + 1 END,
+                                locked_until = CASE WHEN failed_logins + 1 >= %s
+                                                    THEN now() + %s * interval '1 minute' END
+               WHERE user_id = %s RETURNING locked_until IS NOT NULL""",
+            (LOGIN_TRIES, LOGIN_TRIES, LOCK_MINUTES, user_id)).fetchone()[0]
+        if locked and not disabled:
+            raise LoginRefused("locked", f"too many wrong passwords: the account is locked for {LOCK_MINUTES} min")
+        raise LoginRefused("bad", generic)
+    if disabled:
+        raise LoginRefused("bad", generic)
+    token = SESSION_PREFIX + secrets.token_urlsafe(32)
+    conn.execute("UPDATE users SET failed_logins = 0, locked_until = NULL, last_login_at = now() WHERE user_id = %s",
+                 (user_id,))
+    # ended sessions are kept a while (who signed in from where), then removed
+    conn.execute("DELETE FROM user_sessions WHERE expires_at < now() - interval '30 days'")
+    sid, expires = conn.execute(
+        """INSERT INTO user_sessions (user_id, token_hash, expires_at, ip, user_agent)
+           VALUES (%s, %s, now() + %s * interval '1 hour', %s, %s) RETURNING session_id, expires_at""",
+        (user_id, hash_token(token), SESSION_HOURS, ip, (user_agent or "")[:300] or None)).fetchone()
+    return {"token": token, "session_id": sid, "user_id": user_id, "username": username, "role": role,
+            "display_name": display_name, "must_change_password": must_change, "expires_at": expires}
+
+
+def change_own_password(conn, user_id, current, new, keep_session_id=None):
+    """A signed-in user changes their password: the current one is checked, the new one
+    must differ. Other sessions of the user end. Returns sessions ended."""
+    username, phash = conn.execute("SELECT username, password_hash FROM users WHERE user_id = %s",
+                                   (user_id,)).fetchone()
+    if not verify_password(current or "", phash):
+        raise UsageError("the current password is wrong")
+    check_password(username, new)
+    if verify_password(new, phash):
+        raise UsageError("the new password must differ from the current one")
+    conn.execute("""UPDATE users SET password_hash = %s, password_changed_at = now(), must_change_password = false,
+                                     updated_at = now() WHERE user_id = %s""", (hash_password(new), user_id))
+    return revoke_sessions(conn, user_id, keep_session_id)
 
 
 def table(rows, headers):
@@ -528,6 +753,8 @@ def cmd_set_meter(conn, a):
 def cmd_list(conn, a):
     if a.what == "tokens":
         list_tokens(conn)
+    elif a.what == "users":
+        list_users(conn)
     elif a.what == "devices":
         rows = conn.execute("""SELECT d.device_id, d.enabled, d.local_port, m.serial, d.imei, d.ip_addr,
                                       d.iccid, d.notes
@@ -1569,6 +1796,8 @@ def cmd_add_token(conn, a):
     check_name(a.name, "token")
     if conn.execute("SELECT 1 FROM api_tokens WHERE name = %s", (a.name,)).fetchone():
         raise Conflict(f"token {a.name} exists (revoke it and add one with another name)")
+    if conn.execute("SELECT 1 FROM users WHERE username = %s", (a.name.lower(),)).fetchone():
+        raise Conflict(f"a user is named {a.name}: pick another token name")
     expires = parse_duration(a.expires) if a.expires else None
     token = new_token()
     conn.execute("""INSERT INTO api_tokens (name, role, token_hash, created_by, expires_at)
@@ -1595,6 +1824,56 @@ def list_tokens(conn):
     table(rows, ["token", "role", "created_by", "created", "expires", "last_used", "state"])
 
 
+def read_password(a, prompt="Password"):
+    """--password-stdin: one line from standard input; else typed twice (not echoed)."""
+    if a.password_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    pw = getpass.getpass(f"{prompt}: ")
+    if getpass.getpass(f"{prompt} again: ") != pw:
+        raise UsageError("the two passwords differ")
+    return pw
+
+
+def cmd_add_user(conn, a):
+    pw = read_password(a)
+    add_user(conn, a.username, a.role, pw, a.display_name, os_user(), a.must_change)
+    print(f"user {norm_username(a.username)} ({a.role}) added"
+          + (": must choose a new password at the first sign-in" if a.must_change else ""))
+
+
+def cmd_set_user(conn, a):
+    n = update_user(conn, a.username, role=a.role,
+                    display_name=KEEP if a.display_name is None else a.display_name,
+                    enabled=None if a.state is None else a.state == "enabled", unlock=a.unlock)
+    print(f"user {norm_username(a.username)} updated" + (f", {n} session(s) ended" if n else ""))
+
+
+def cmd_set_password(conn, a):
+    pw = read_password(a, "New password")
+    n = update_user(conn, a.username, password=pw, must_change=a.must_change)
+    print(f"password of {norm_username(a.username)} set" + (f", {n} session(s) ended" if n else "")
+          + (": must choose a new one at the next sign-in" if a.must_change else ""))
+
+
+def cmd_revoke_sessions(conn, a):
+    user_id = user_row(conn, a.username)[0]
+    print(f"{revoke_sessions(conn, user_id)} session(s) of {norm_username(a.username)} ended")
+
+
+def list_users(conn):
+    rows = conn.execute(
+        """SELECT u.username, u.role, u.display_name,
+                  CASE WHEN u.disabled_at IS NOT NULL THEN 'disabled'
+                       WHEN u.locked_until > now() THEN 'locked'
+                       WHEN u.must_change_password THEN 'must change password' ELSE 'active' END,
+                  to_char(u.last_login_at, 'YYYY-MM-DD HH24:MI'),
+                  (SELECT count(*) FROM user_sessions s WHERE s.user_id = u.user_id AND s.revoked_at IS NULL
+                     AND s.expires_at > now() AND s.last_seen_at > now() - %s * interval '1 hour'),
+                  u.created_by, to_char(u.created_at, 'YYYY-MM-DD HH24:MI')
+           FROM users u ORDER BY u.username""", (SESSION_IDLE_HOURS,)).fetchall()
+    table(rows, ["user", "role", "name", "state", "last_login", "sessions", "created_by", "created"])
+
+
 def cmd_audit(conn, a):
     where, vals = [], []
     for col, val in (("actor", a.actor), ("action", a.action), ("target", a.target)):
@@ -1616,7 +1895,9 @@ AUDITED = {"init-db": None, "add-device": "id", "set-device": "id", "rename-devi
            "trace": "serial", "import-devices": "file", "export-devices": "out", "add-token": "name",
            "revoke-token": "name", "learn-model": "name", "set-object": "model",
            "set-model": "name", "forget-layout": "serial", "ack": "serial", "set-name": "obis",
-           "unset-name": "obis"}
+           "unset-name": "obis",
+           "add-user": "username", "set-user": "username", "set-password": "username",
+           "revoke-sessions": "username"}
 SECRET_ARGS = {"secret", "password"}
 
 
@@ -1677,7 +1958,7 @@ def build_parser():
 
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
     s.add_argument("what", choices=["devices", "models", "meters", "objects", "jobs", "groups", "schedules",
-                                      "tokens"])
+                                      "tokens", "users"])
     s.add_argument("--model")
     s.add_argument("--meter", help="jobs: meter serial"); s.add_argument("--status", help="jobs: status")
     s.add_argument("--limit", type=int, default=50, help="jobs: rows (default 50)")
@@ -1826,6 +2107,26 @@ def build_parser():
     s.add_argument("--expires", help="lifetime, e.g. 90d (default: no expiry)")
     s = sub.add_parser("revoke-token"); s.set_defaults(fn=cmd_revoke_token)
     s.add_argument("name")
+
+    s = sub.add_parser("add-user"); s.set_defaults(fn=cmd_add_user)
+    s.add_argument("username"); s.add_argument("--role", choices=ROLES, required=True)
+    s.add_argument("--display-name", help="the person's name, shown in the page header")
+    s.add_argument("--must-change", action="store_true", help="must choose a new password at the first sign-in")
+    s.add_argument("--password-stdin", action="store_true", help="read the password from standard input (one line)")
+    s = sub.add_parser("set-user"); s.set_defaults(fn=cmd_set_user)
+    s.add_argument("username"); s.add_argument("--role", choices=ROLES)
+    s.add_argument("--display-name", help="empty: none")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--enable", dest="state", action="store_const", const="enabled")
+    g.add_argument("--disable", dest="state", action="store_const", const="disabled",
+                   help="cannot sign in any more (sessions end); the account and its audit trail stay")
+    s.add_argument("--unlock", action="store_true", help="clear a lock after too many wrong passwords")
+    s = sub.add_parser("set-password"); s.set_defaults(fn=cmd_set_password)
+    s.add_argument("username")
+    s.add_argument("--must-change", action="store_true", help="must choose a new password at the next sign-in")
+    s.add_argument("--password-stdin", action="store_true", help="read the password from standard input (one line)")
+    s = sub.add_parser("revoke-sessions"); s.set_defaults(fn=cmd_revoke_sessions)
+    s.add_argument("username")
 
     s = sub.add_parser("audit"); s.set_defaults(fn=cmd_audit)
     s.add_argument("--actor"); s.add_argument("--action", help="command / API action, e.g. enqueue")

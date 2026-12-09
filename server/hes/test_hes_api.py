@@ -56,7 +56,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_log_state", "meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_log_state", "meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "user_sessions", "users", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -134,7 +134,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 18", r.status_code == 200 and r.json() == {"ok": True, "schema": 18}, r.text)
+    check("health: no token needed, schema 19", r.status_code == 200 and r.json() == {"ok": True, "schema": 19}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -519,7 +519,9 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           not any(x in dump for x in ("pw-c3-secret", "my-own-secret-3", "rotated-secret-3", gen)))
     # ---------------------------------------------------------------- /me, group delete, the web page
     r = client.get("/me", headers=H(VIEW))
-    check("/me: token name and role", r.status_code == 200 and r.json() == {"name": "grafana", "role": "viewer"}, r.text)
+    check("/me: token name and role", r.status_code == 200 and r.json() == {
+        "name": "grafana", "role": "viewer", "kind": "token", "display_name": None, "must_change_password": False,
+        "expires_at": None}, r.text)
     check("/me without a token: 401", client.get("/me").status_code == 401)
     call("POST", "/schedules", OPER, {"name": "east-s", "kind": "clock", "every": "1d", "group": "east"})
     r = call("DELETE", "/groups/east", OPER)
@@ -1400,6 +1402,152 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("names changes and refusals audited",
           ("set-name", "1.0.1.8.0.255", True) in ar and ("unset-name", "1.0.1.8.0.255", True) in ar
           and ("set-name", "1.0.1.8.0.255", False) in ar and ar.count(("set-name", "1.0.1.8.0.255", True)) == 2, ar)
+
+    # ---------------------------------------------------------------- users: sign in with a password
+    def add_user_cli(name, role, password, *extra):
+        old = sys.stdin
+        sys.stdin = io.StringIO(password + "\n")
+        try:
+            return cli("add-user", name, "--role", role, "--password-stdin", *extra)
+        finally:
+            sys.stdin = old
+
+    def login(name, password):
+        return client.post("/login", json={"username": name, "password": password})
+
+    add_user_cli("chief", "admin", "chief-password-1", "--display-name", "Chief Admin")
+    add_user_cli("viv", "viewer", "viewer-password-1")
+    r = login("chief", "wrong-password")
+    check("login: wrong password 401, plain message", r.status_code == 401
+          and r.json()["detail"] == "wrong user name or password", r.text)
+    check("login: unknown user, the same answer", login("nobody", "x" * 12).json() == r.json())
+    r = login("Chief", "chief-password-1")
+    lj = r.json()
+    CHIEF = lj.get("token", "")
+    check("login: a hesu_ session token, name, role, display name, end time",
+          r.status_code == 200 and CHIEF.startswith("hesu_") and lj["name"] == "chief" and lj["role"] == "admin"
+          and lj["display_name"] == "Chief Admin" and lj["must_change_password"] is False
+          and lj["expires_at"].endswith("+05:30"), r.text)
+    r = client.get("/me", headers=H(CHIEF))
+    check("/me for a user: kind user, display name", r.json()["kind"] == "user" and r.json()["name"] == "chief"
+          and r.json()["display_name"] == "Chief Admin", r.text)
+    check("a session works like a token: admin reads meters and the audit log",
+          client.get("/meters", headers=H(CHIEF)).status_code == 200
+          and client.get("/audit", headers=H(CHIEF)).status_code == 200)
+    VIV = login("viv", "viewer-password-1").json()["token"]
+    check("viewer session: reads, but no admin pages, no reads queued",
+          client.get("/meters", headers=H(VIV)).status_code == 200
+          and client.get("/users", headers=H(VIV)).status_code == 403
+          and call("POST", "/meters/A1/jobs", VIV, {"kind": "instant"}).status_code == 403)
+    ar = [x for x in audit_rows(conn, "enqueue") if x[0] == "viv"]
+    check("a refused user action is audited with the user name", ar and ar[-1][4] is False, ar)
+
+    # admin creates a user: must choose a new password first
+    r = call("POST", "/users", CHIEF, {"username": "Olga", "role": "operator", "password": "first-pass-123",
+                                       "display_name": "Olga O"})
+    check("POST /users: created, lower case, must change password, no hash returned",
+          r.status_code == 201 and r.json()["username"] == "olga" and r.json()["must_change_password"] is True
+          and "password_hash" not in r.text and "first-pass-123" not in r.text, r.text)
+    check("POST /users: duplicate 409, short password 400, bad role 422, viewer 403",
+          call("POST", "/users", CHIEF, {"username": "olga", "role": "viewer", "password": "x" * 12}).status_code == 409
+          and call("POST", "/users", CHIEF, {"username": "pat", "role": "viewer", "password": "short"}).status_code == 400
+          and call("POST", "/users", CHIEF, {"username": "pat", "role": "root", "password": "x" * 12}).status_code == 422
+          and call("POST", "/users", VIV, {"username": "pat", "role": "viewer", "password": "x" * 12}).status_code == 403)
+    check("POST /users: a token's name is refused", call("POST", "/users", CHIEF,
+          {"username": "grafana", "role": "viewer", "password": "x" * 12}).status_code == 409)
+    OLGA = login("olga", "first-pass-123").json()
+    check("login: must_change_password flagged", OLGA["must_change_password"] is True, OLGA)
+    OLGA = OLGA["token"]
+    r = client.get("/meters", headers=H(OLGA))
+    check("must change password: everything else 403 until changed", r.status_code == 403
+          and "change your password" in r.json()["detail"]
+          and client.get("/me", headers=H(OLGA)).json()["must_change_password"] is True, r.text)
+    pw = lambda cur, new: call("POST", "/me/password", OLGA, {"current_password": cur, "new_password": new})  # noqa: E731
+    check("change password: wrong current 400, same 400, too short 400, the user name 400",
+          pw("nope-nope-nope", "second-pass-456").status_code == 400
+          and pw("first-pass-123", "first-pass-123").status_code == 400
+          and pw("first-pass-123", "short").status_code == 400
+          and pw("first-pass-123", "OLGA").status_code == 400)
+    r = pw("first-pass-123", "second-pass-456")
+    check("change password: ok, this session keeps working", r.status_code == 200
+          and client.get("/meters", headers=H(OLGA)).status_code == 200
+          and client.get("/me", headers=H(OLGA)).json()["must_change_password"] is False, r.text)
+    check("change password with an API token: 400",
+          call("POST", "/me/password", VIEW, {"current_password": "a", "new_password": "b" * 12}).status_code == 400)
+
+    # lockout
+    codes = [login("viv", "wrong-password").status_code for _ in range(5)]
+    r = login("viv", "viewer-password-1")
+    check("5 wrong passwords lock the account: 429, also for the right one",
+          codes == [401, 401, 401, 401, 429] and r.status_code == 429 and "try again in" in r.json()["detail"], (codes, r.text))
+    users = {u["username"]: u for u in client.get("/users", headers=H(CHIEF)).json()["items"]}
+    check("GET /users: locked shown, sessions counted, no hashes",
+          users["viv"]["locked_until"] is not None and users["chief"]["sessions"] == 1
+          and all("password_hash" not in u for u in users.values()) and list(users) == ["chief", "olga", "viv"], users)
+    r = call("PATCH", "/users/viv", CHIEF, {"unlock": True})
+    check("PATCH unlock: the right password works again", r.status_code == 200 and r.json()["locked_until"] is None
+          and login("viv", "viewer-password-1").status_code == 200, r.text)
+    check("old viewer session still open after unlock", client.get("/meters", headers=H(VIV)).status_code == 200)
+
+    # role change, reset, disable end sessions
+    r = call("PATCH", "/users/viv", CHIEF, {"role": "operator", "display_name": "Viv V"})
+    check("PATCH role: the user's sessions end", r.status_code == 200 and r.json()["role"] == "operator"
+          and r.json()["sessions_ended"] == 2 and client.get("/meters", headers=H(VIV)).status_code == 401, r.text)
+    r = call("PATCH", "/users/viv", CHIEF, {"password": "reset-pass-789"})
+    check("PATCH password (reset): must change at next sign-in",
+          r.status_code == 200 and r.json()["must_change_password"] is True
+          and login("viv", "viewer-password-1").status_code == 401
+          and login("viv", "reset-pass-789").json()["must_change_password"] is True, r.text)
+    r = call("PATCH", "/users/viv", CHIEF, {"enabled": False})
+    check("PATCH enabled false: disabled, cannot sign in (same 401 as a wrong password)",
+          r.status_code == 200 and r.json()["enabled"] is False and r.json()["sessions_ended"] == 1
+          and login("viv", "reset-pass-789").json()["detail"] == "wrong user name or password", r.text)
+    check("an admin cannot disable themself; the last admin keeps the role",
+          call("PATCH", "/users/chief", CHIEF, {"enabled": False}).status_code == 400
+          and call("PATCH", "/users/chief", CHIEF, {"role": "viewer"}).status_code == 400)
+    check("PATCH: unknown user 404, nothing to change 400, operator 403",
+          call("PATCH", "/users/nobody", CHIEF, {"role": "viewer"}).status_code == 404
+          and call("PATCH", "/users/viv", CHIEF, {}).status_code == 400
+          and call("PATCH", "/users/viv", OLGA, {"enabled": True}).status_code == 403)
+    call("PATCH", "/users/viv", CHIEF, {"enabled": True})
+    s = client.get("/users/viv/sessions", headers=H(CHIEF)).json()["items"]
+    check("GET /users/{name}/sessions: newest first, ended ones marked",
+          len(s) == 3 and all(x["state"] == "ended" for x in s) and s[0]["ip"] == "testclient", s)
+    o2 = login("olga", "second-pass-456").json()["token"]
+    r = client.post("/users/olga/logout", headers=H(CHIEF))
+    check("POST /users/{name}/logout: signed out everywhere", r.status_code == 200 and r.json()["sessions_ended"] == 2
+          and client.get("/me", headers=H(o2)).status_code == 401 and client.get("/me", headers=H(OLGA)).status_code == 401,
+          r.text)
+
+    # sign out, expiry, idle time
+    t = login("olga", "second-pass-456").json()["token"]
+    check("POST /logout: the token stops working", client.post("/logout", headers=H(t)).status_code == 200
+          and client.get("/me", headers=H(t)).status_code == 401)
+    check("POST /logout with an API token: 400", client.post("/logout", headers=H(VIEW)).status_code == 400)
+    t = login("olga", "second-pass-456").json()["token"]
+    conn.execute("UPDATE user_sessions SET last_seen_at = now() - interval '9 hours' WHERE token_hash = %s",
+                 (hes_cli.hash_token(t),))
+    check("idle 8 h: signed out", client.get("/me", headers=H(t)).status_code == 401)
+    t = login("olga", "second-pass-456").json()["token"]
+    conn.execute("UPDATE user_sessions SET expires_at = now() - interval '1 second' WHERE token_hash = %s",
+                 (hes_cli.hash_token(t),))
+    check("past its end (12 h): signed out", client.get("/me", headers=H(t)).status_code == 401)
+    check("a made-up session token: 401", client.get("/me", headers=H("hesu_nope")).status_code == 401)
+
+    ar = audit_rows(conn)
+    logins = [(x[0], x[4], (x[5] or {}).get("reason")) for x in ar if x[2] == "login"]
+    check("logins audited: ok and refused with the reason",
+          ("chief", True, None) in logins and ("chief", False, "bad") in logins and ("viv", False, "locked") in logins
+          and ("nobody", False, "bad") in logins, logins)
+    acts = {x[2] for x in ar if x[0] in ("chief", "olga")}
+    check("user changes, password change and sign-out audited",
+          {"add-user", "set-user", "revoke-sessions", "change-password", "logout"} <= acts, acts)
+    text = json.dumps([x[5] for x in ar])
+    check("no password in the audit log",
+          not any(p in text for p in ("chief-password-1", "first-pass-123", "second-pass-456", "reset-pass-789",
+                                      "wrong-password", "viewer-password-1")) and '"password": "***"' in text)
+    check("no password or session token stored as text",
+          not q(conn, """SELECT 1 FROM users WHERE password_hash LIKE '%%pass%%' OR password_hash NOT LIKE 'scrypt$%%'"""))
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
