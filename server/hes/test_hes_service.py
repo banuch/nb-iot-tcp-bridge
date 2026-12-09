@@ -1088,6 +1088,12 @@ def main():
         check("event check: a visit with an events job already reads every log, no extra job",
               len(ecjobs()) == 2 and state7()[POWER_LOG][2] == 102
               and ijob7()[2]["event_check"]["changed"] == [POWER_LOG], (ecjobs()[-1:], state7()[POWER_LOG]))
+        mid7 = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M7'")[0][0]
+        service().store_event_check(conn, {"meter_id": mid7}, {"_event_seen": {"0.0.99.98.5.255": None},
+                                                                "_event_changed": []})
+        check("event check: an empty log (no time) gets a bookmark without times",
+              state7().get("0.0.99.98.5.255", ())[:4] == (None, None, None, None), state7().get("0.0.99.98.5.255"))
+        conn.execute("DELETE FROM meter_log_state WHERE log_obis = '0.0.99.98.5.255'")
         cli("enqueue", "M7", "instant")
         service("--once", "--no-event-check").run_once()
         check("--no-event-check: instant jobs skip the check", "event_check" not in ijob7()[2], ijob7()[2])

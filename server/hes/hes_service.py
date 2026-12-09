@@ -1571,7 +1571,8 @@ class Service:
             for obis, ts in result["_event_seen"].items():
                 cur.execute(
                     """INSERT INTO meter_log_state (meter_id, log_obis, reg_ts, last_ts, last_code, seen_ts, checked_at)
-                       SELECT %(mid)s, %(log)s, CASE WHEN %(new)s THEN NULL ELSE %(ts)s END, l.ts, l.code, %(ts)s, now()
+                       SELECT %(mid)s, %(log)s, CASE WHEN %(new)s THEN NULL ELSE %(ts)s::timestamptz END, l.ts, l.code,
+                              %(ts)s::timestamptz, now()
                        FROM (SELECT 1) one LEFT JOIN LATERAL
                             (SELECT ts, code FROM meter_log WHERE meter_id = %(mid)s AND log_obis = %(log)s
                              ORDER BY ts DESC, received_at DESC LIMIT 1) l ON true
