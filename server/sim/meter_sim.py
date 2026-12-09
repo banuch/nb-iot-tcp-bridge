@@ -181,15 +181,15 @@ def row_time(cell):
 
 class LastEventRegister(GXDLMSExtendedRegister):
     """IS 15959 0.0.96.11.x: the code register of an event log. Its capture time
-    (attribute 5) is the time of the log's newest (last) entry, all zeros while the log is
-    empty, as on the AVON meter. log: the event log profile, set after both exist."""
+    (attribute 5) is the time of the log's newest (last) entry; 2000-01-01 00:00:00 while
+    the log is empty, as on the AVON meter. log: the event log profile, set after both exist."""
 
     log = None
 
     @property
     def captureTime(self):
         rows = self.log.buffer if self.log is not None else []
-        return rows[-1][0] if rows else bytes(12)
+        return rows[-1][0] if rows else GXDateTime(datetime(2000, 1, 1))
 
     @captureTime.setter
     def captureTime(self, value):
