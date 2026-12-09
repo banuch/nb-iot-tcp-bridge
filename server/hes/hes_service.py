@@ -33,10 +33,16 @@ its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the regist
 (instant_profile_failed event). Profile column lists and register scalers are
 cached per meter in the database (meter_profile_columns, meter_scalers) and read
 again after --layout-max-age-days, after an objects job or hes_cli.py forget-layout.
-Event logs: an 'events' job (default schedule events-6h) reads the model's IS 15959
+Event logs: an 'events' job (default schedule events-daily) reads the model's IS 15959
 event logs (0.0.99.98.x, read group 'events') whole into meter_log, skipping rows
 already stored; a new event whose code has an alarm severity (event_codes) raises a
 meter_alarm event, except on the first read of a log (its history).
+Event check: each instant job also reads the time of each log's newest entry (capture
+time, attribute 5, of the log's code register 0.0.96.11.x). A log whose time differs from
+its bookmark (meter_log_state) gets an 'events' job for that log only, source
+'event_check', run in the same visit; the bookmark moves when its rows are stored.
+--no-event-check turns it off. (Entry reads are not used: the AVON meter's entry count
+is wrong and a read past its real last entry streams without end.)
 Objects: an 'objects' job (hes_cli.py enqueue SERIAL objects) reads the association
 object list into meter_objects (all classes); objects that differ from the meter's
 model raise a model_mismatch event. hes_cli.py learn-model builds a model from it.
@@ -165,7 +171,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -181,6 +187,7 @@ SCALER_PROFILES = {"1.0.99.1.0.255": "1.0.94.91.4.255",      # block load
                    "1.0.98.1.0.255": "1.0.94.91.6.255",      # billing
                    **{f"0.0.99.98.{i}.255": "1.0.94.91.7.255" for i in range(7)}}   # event logs
 EVENT_CODE = "0.0.96.11."                                    # event code column of an event log
+EVENT_LOG = "0.0.99.98."                                     # IS 15959 event logs
 ALARM_MAX = 20            # more new alarm events in one read: one summary event instead
 
 
@@ -641,7 +648,7 @@ class Service:
         jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
         with self.lock:
             self.linked.add(mid)         # until the link is closed, see worker()
-        return {"meter": meter, "jobs": jobs, "objects": objects}
+        return {"meter": meter, "jobs": jobs, "objects": objects, "worker": worker_id}
 
     def finish(self, conn, job, status, result=None, error=None):
         conn.execute("""UPDATE jobs SET status = %s, finished_at = now(), locked_by = NULL,
@@ -756,6 +763,8 @@ class Service:
                 t = time.monotonic()
                 if job["kind"] == "instant":
                     result = self.read_instant_any(conn, w, m, objects)
+                    if getattr(self.cfg, "event_check", True):
+                        result.update(self.read_event_times(conn, w, m, objects))
                 elif job["kind"] == "profile":
                     result = self.read_profile(w, m, objects, job["params"] or {})
                 elif job["kind"] == "clock":
@@ -786,6 +795,12 @@ class Service:
                                    f"{job['kind']}: {len(errors)} object(s) failed", job["job_id"], errors)
                 summary.append(self.describe(job["kind"], result))
                 jobs.pop(0)
+                if result.get("_event_changed"):
+                    more = self.event_check_job(conn, m, visit.get("worker") or self.host, jobs,
+                                                result["_event_changed"])
+                    if more:
+                        jobs.append(more)
+                        jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
         except LinkError as e:
             log.warning("%s link lost after %.1f s: %s", tag, time.monotonic() - t0, e)
             self.link_failed(conn, m, jobs, str(e))
@@ -860,7 +875,9 @@ class Service:
     def describe(kind, r):
         if kind == "instant":
             via = f" via {r['via']}" if r.get("via") else ""
-            return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}"
+            ec = r.get("event_check")
+            chk = (f", event check {len(ec['changed'])}/{ec['logs']} changed" if ec else "")
+            return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}{chk}"
         if kind == "profile":
             return (f"profile {r['rows']} new row(s)" + (", current billing values" if r.get("current") else "")
                     + (f", {len(r['errors'])} failed" if r["errors"] else ""))
@@ -1499,6 +1516,79 @@ class Service:
                 errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
         return {"events": len(rows), "logs": detail, "errors": errors, "_log": rows, "_logs": logs}
 
+    def read_event_times(self, conn, w, m, objects):
+        """Event check: the capture time of each enabled event log's code register
+        (0.0.96.11.x, attribute 5) = the time of the log's newest entry. Compared with the
+        bookmark (meter_log_state.reg_ts; none yet: the newest stored row): logs that
+        differ go to _event_changed. Errors here do not make the instant job partial."""
+        logs = [o["obis"] for o in objects if o["read_group"] == "events" and o["obis"].startswith(EVENT_LOG)]
+        if not logs:
+            return {}
+        mid = m["meter_id"]
+        state = {r["log_obis"]: r["reg_ts"] for r in conn.execute(
+            "SELECT log_obis, reg_ts FROM meter_log_state WHERE meter_id = %s", (mid,))}
+        stored = {r["log_obis"]: r["ts"] for r in conn.execute(
+            "SELECT log_obis, max(ts) AS ts FROM meter_log WHERE meter_id = %s GROUP BY log_obis", (mid,))}
+        seen, changed, errors = {}, [], {}
+        for obis in logs:
+            reg = Entry(EVENT_CODE + obis.split(".")[4] + ".255", ObjectType.EXTENDED_REGISTER)
+            try:
+                v = self.retrying(w, lambda: w.read_attribute(reg.obj, 5))
+            except LinkError:
+                raise
+            except GXDLMSException as ex:
+                errors[obis] = str(ex)
+                continue
+            except Exception as ex:
+                errors[obis] = f"{type(ex).__name__}: {ex}"
+                continue
+            ts = self.cell_time(v)
+            seen[obis] = ts
+            known = state[obis] if obis in state else stored.get(obis)
+            if ts is not None and ts != known:
+                changed.append(obis)
+        m["_event_seen"] = seen
+        out = {"event_check": {"logs": len(seen), "changed": changed},
+               "_event_seen": seen, "_event_changed": changed}
+        if errors:
+            out["event_check"]["errors"] = errors
+        return out
+
+    def store_event_check(self, conn, m, result):
+        """Bookmarks after an event check: seen_ts / checked_at for every log checked; a log
+        without a bookmark that did not change starts one from its newest stored row."""
+        mid = m["meter_id"]
+        changed = set(result.get("_event_changed") or ())
+        with conn.cursor() as cur:
+            for obis, ts in result["_event_seen"].items():
+                cur.execute(
+                    """INSERT INTO meter_log_state (meter_id, log_obis, reg_ts, last_ts, last_code, seen_ts, checked_at)
+                       SELECT %(mid)s, %(log)s, CASE WHEN %(new)s THEN NULL ELSE %(ts)s END, l.ts, l.code, %(ts)s, now()
+                       FROM (SELECT 1) one LEFT JOIN LATERAL
+                            (SELECT ts, code FROM meter_log WHERE meter_id = %(mid)s AND log_obis = %(log)s
+                             ORDER BY ts DESC, received_at DESC LIMIT 1) l ON true
+                       ON CONFLICT (meter_id, log_obis) DO UPDATE SET seen_ts = EXCLUDED.seen_ts,
+                                                                      checked_at = EXCLUDED.checked_at""",
+                    {"mid": mid, "log": obis, "ts": ts, "new": obis in changed})
+
+    def event_check_job(self, conn, m, worker, jobs, changed):
+        """An 'events' job for the changed logs, running in this visit (claimed by this
+        worker). None when the visit already has an events job (it reads every log) or
+        the meter has an open one (the unique index): that job catches up."""
+        if any(j["kind"] == "events" for j in jobs):
+            return None
+        with conn.transaction():
+            job = conn.execute(
+                """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by,
+                                     status, locked_by, started_at)
+                   VALUES (%s, 'events', %s, 5, 'event_check', 'event-check', 'running', %s, now())
+                   ON CONFLICT DO NOTHING
+                   RETURNING job_id, kind, params, attempts, max_attempts""",
+                (m["meter_id"], Jsonb({"profiles": changed}), worker)).fetchone()
+        if job:
+            log.info("meter %s: new events in %s, reading them", m["serial"], ", ".join(changed))
+        return job
+
     def store_events(self, conn, m, job, result):
         """New event log rows into meter_log; meter_alarm events for the new rows of logs
         that had rows stored before (a first read is history, not news)."""
@@ -1551,12 +1641,34 @@ class Service:
             result["alarms"] = len(alarms)
         result["events_received"] = result["events"]
         result["events"] = len(new)
+        self.move_bookmarks(conn, m, result)
+
+    def move_bookmarks(self, conn, m, result):
+        """After the rows of a log read are stored: its bookmark = the newest entry read
+        (last_ts / last_code) and the code register time this visit saw (reg_ts; none
+        checked: the newest entry's time, which the register matches)."""
+        newest = {}
+        for ts, obis, code, _vals, _units in result["_log"]:
+            if obis not in newest or ts >= newest[obis][0]:
+                newest[obis] = (ts, code)
+        seen = m.get("_event_seen") or {}
+        with conn.cursor() as cur:
+            for obis in result["_logs"]:
+                ts, code = newest.get(obis, (None, None))
+                cur.execute(
+                    """INSERT INTO meter_log_state (meter_id, log_obis, reg_ts, last_ts, last_code, read_at)
+                       VALUES (%s, %s, %s, %s, %s, now())
+                       ON CONFLICT (meter_id, log_obis) DO UPDATE SET reg_ts = EXCLUDED.reg_ts,
+                         last_ts = EXCLUDED.last_ts, last_code = EXCLUDED.last_code, read_at = EXCLUDED.read_at""",
+                    (m["meter_id"], obis, seen.get(obis, ts), ts, code))
 
     def store(self, conn, m, job, result):
         if "_objects" in result:
             self.store_objects(conn, m, job, result)
         if "_log" in result:
             self.store_events(conn, m, job, result)
+        if "_event_seen" in result:
+            self.store_event_check(conn, m, result)
         if "_nameplate" in result:
             self.store_nameplate(conn, m, job, result)
         if "_tariff" in result:
@@ -1800,6 +1912,8 @@ def build_parser():
     p.add_argument("--keep-audit-days", type=float, default=365,
                    help="delete audit log rows (CLI / API changes) older than this (365, 0 = keep)")
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
+    p.add_argument("--no-event-check", dest="event_check", action="store_false",
+                   help="do not read the event logs' newest-entry times with each instant job")
     p.add_argument("--once", action="store_true", help="one pass: schedule, prune, run claimable jobs, exit")
     p.add_argument("--log-level", default="INFO")
     return p

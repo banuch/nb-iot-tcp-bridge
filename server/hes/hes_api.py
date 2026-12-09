@@ -74,7 +74,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hes_cli  # noqa: E402
 
-API_SCHEMA_VERSION = 17
+API_SCHEMA_VERSION = 18
 RANK = {"viewer": 0, "operator": 1, "admin": 2}
 UI_DIR = os.path.join(HERE, "ui")
 # the page: own scripts and styles only, no inline code, no framing
@@ -823,7 +823,30 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                 FROM meter_events e WHERE e.meter_id = %s AND {OPEN_EVENT}""", (mid,))[0]
             out["open_conditions"] = dicts(conn, "SELECT o.ts, o.ts_net, o.code, o.name, o.category, o.severity FROM ("
                                            + OPEN_SQL.format(where="l.meter_id = %s") + ") o ORDER BY o.ts DESC", (mid,))
+            out["last_events"] = last_events_out(conn, mid, model)
         return out
+
+    def last_events_out(conn, mid, model):
+        """The newest stored entry of each event log of the meter's model, with its bookmark
+        (meter_log_state): [{log, log_name, ts, ts_net, code, name, action, category, alarm,
+        checked_at, read_at, pending}]. pending: the last event check saw a newer entry
+        than the last read of the log stored (its read is queued or failed)."""
+        return dicts(conn, """
+            SELECT o.obis AS log, o.name AS log_name, l.ts, l.ts_net, l.code, c.name, c.action,
+                   ec.category, c.alarm,
+                   s.checked_at, s.read_at,
+                   (s.seen_ts IS NOT NULL AND s.seen_ts IS DISTINCT FROM s.reg_ts) AS pending
+            FROM model_objects o
+            LEFT JOIN meter_log_state s ON s.meter_id = %(mid)s AND s.log_obis = o.obis
+            LEFT JOIN LATERAL (SELECT ts, ts_net, code FROM meter_log
+                               WHERE meter_id = %(mid)s AND log_obis = o.obis
+                               ORDER BY ts DESC, received_at DESC LIMIT 1) l ON true
+            LEFT JOIN event_codes c ON c.code = l.code
+            LEFT JOIN LATERAL (SELECT (ARRAY['voltage', 'current', 'power', 'transaction', 'other',
+                                             'non_rollover', 'control'])[split_part(o.obis, '.', 5)::int + 1]
+                               AS category) ec ON true
+            WHERE o.model = %(model)s AND o.enabled AND o.read_group = 'events' AND o.obis LIKE '0.0.99.98.%%'
+            ORDER BY o.obis""", {"mid": mid, "model": model})
 
     def nameplate_out(conn, mid, model):
         """The meter's latest name plate as {read_at, changed_at, values: [{obis, name, value,

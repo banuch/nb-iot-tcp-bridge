@@ -194,7 +194,7 @@ else:
     code, out, _ = run("list", "schedules")
     check("init-db seeds the five default schedules",
           code == 0 and "instant-4h" in out and "after last" in out and "profile-daily" in out
-          and "00:30" in out and "3h" in out and "all meters" in out and "events-6h" in out
+          and "00:30" in out and "3h" in out and "all meters" in out and "events-daily" in out and "03:00" in out
           and "nameplate-daily" in out and "01:00" in out and "tariff-weekly" in out and "7d" in out
           and "(5 rows)" in out, out)
     check("add-group", run("add-group", "pilot", "--description", "first meters")[0] == 0)

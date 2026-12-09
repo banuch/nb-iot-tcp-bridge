@@ -556,11 +556,11 @@ async function meterLog(ctx) {
     onclick: () => ctx.queueRead(readBtn, 'events') }, icon('play', 'sm'), 'Read event logs now') : null;
   if (!st.events) {
     return h('div', {}, empty('No meter events stored yet.', opRead
-      ? 'An event logs read fetches every log of the meter\'s model (the events-6h schedule does it every 6 hours).'
+      ? 'An event logs read fetches every log of the meter\'s model (the events-daily schedule does it once a day; each instant read checks for new entries).'
       : 'Meter events appear after an event logs read.'), readBtn ? h('div', { class: 'actions' }, readBtn) : null);
   }
   const cat = select([['', 'All categories'], ...LOG_CATS], '');
-  const lg = select([['', 'All logs'], ...LOG_OBIS], '');
+  const lg = select([['', 'All logs'], ...LOG_OBIS], routeQuery.get('log') || '');   // ?log=: from the Now tab
   const listWrap = h('div');
   const params = () => ({ category: cat.value, log: lg.value });
   const refresh = () => listWrap.replaceChildren(pagedList(path, params(), LOG_COLUMNS, 'No meter events match.',
@@ -628,7 +628,7 @@ async function viewMeterLog() {
   live(loadSummary);
   return h('div', {},
     pageHead('Meter event log', { sub: 'What the meters recorded themselves (IS 15959 event logs): voltage and current conditions, ' +
-      'power failures, tamper, configuration changes. Read every 6 hours; times are the meters\' clocks.',
+      'power failures, tamper, configuration changes. New entries are read when an instant read finds them, every log once a day; times are the meters\' clocks.',
     actions: [rangeSeg(range, k => { range = k; refresh(); }), csvBtn(b => downloadCsv(b, '/logs', params(), 'meter-log.csv'))] }),
     summary, bar, list);
 }

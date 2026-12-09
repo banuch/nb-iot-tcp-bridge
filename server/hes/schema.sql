@@ -548,7 +548,7 @@ BEGIN
     FROM meter_objects o JOIN meters m USING (meter_id)
     JOIN (VALUES ('0.0.94.91.10.255', 7, 'Name plate profile', 0),
                  ('0.0.96.1.1.255', 1, 'Manufacturer', 1),
-                 ('0.0.96.1.2.255', 1, 'Device type', 2),
+                 ('0.0.96.1.2.255', 1, 'Device ID', 2),
                  ('0.0.96.1.3.255', 1, 'Hardware version', 3),
                  ('0.0.96.1.4.255', 1, 'Year of manufacture', 4),
                  ('1.0.0.2.0.255', 1, 'Meter firmware', 5),
@@ -613,7 +613,7 @@ SELECT obis, name, name FROM (VALUES
   ('0.0.96.3.10.255', 'Disconnect control'),
   ('0.0.96.1.0.255', 'Meter serial number'),
   ('0.0.96.1.1.255', 'Manufacturer'),
-  ('0.0.96.1.2.255', 'Device type'),
+  ('0.0.96.1.2.255', 'Device ID'),
   ('0.0.96.1.3.255', 'Hardware version'),
   ('0.0.96.1.4.255', 'Year of manufacture'),
   ('0.0.96.1.5.255', 'Firmware ID'),
@@ -831,4 +831,67 @@ ALTER TABLE devices ADD COLUMN IF NOT EXISTS iccid text;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS modem_seen_at timestamptz;   -- last login that reported them
 CREATE INDEX IF NOT EXISTS devices_imei ON devices (imei);
 
-INSERT INTO schema_meta VALUES ('version', '17') ON CONFLICT (key) DO UPDATE SET value = '17';
+-- ---- v18: read only the newest meter events -----------------------------------------
+-- IS 15959 keeps the code of each event log's newest entry in 0.0.96.11.e.255 (class 4;
+-- e = the log's 0.0.99.98.e.255) and its time in the register's capture time (attribute 5).
+-- Each instant job reads those times ("event check"); a log whose time differs from the
+-- one seen at its last read gets an 'events' job (source 'event_check') for that log
+-- only, run in the same visit. meter_log_state is the bookmark per meter and log: reg_ts
+-- the register time the last log read caught up with, last_ts / last_code the newest
+-- entry stored. It moves only after the new entries are stored. The whole-log schedule
+-- becomes daily (a safety net).
+CREATE TABLE IF NOT EXISTS meter_log_state (
+  meter_id   bigint NOT NULL REFERENCES meters ON DELETE CASCADE,
+  log_obis   text NOT NULL,                   -- 0.0.99.98.x.255
+  reg_ts     timestamptz,                     -- 0.0.96.11.x capture time at the last log read
+  last_ts    timestamptz,                     -- newest entry stored (meter time)
+  last_code  integer,
+  seen_ts    timestamptz,                     -- capture time at the last check
+  checked_at timestamptz,                     -- last event check
+  read_at    timestamptz,                     -- last read of the log
+  PRIMARY KEY (meter_id, log_obis)
+);
+ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_source_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_source_check
+  CHECK (source IN ('schedule', 'cli', 'api', 'event_check', 'unknown'));
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'events_daily') THEN
+    UPDATE schedules SET name = 'events-daily', every = interval '1 day', at = time '03:00',
+                         spread = interval '3 hours'
+      WHERE name = 'events-6h' AND every = interval '6 hours'
+        AND NOT EXISTS (SELECT 1 FROM schedules WHERE name = 'events-daily');
+    INSERT INTO schema_meta VALUES ('events_daily', 'yes');
+  END IF;
+END $$;
+
+-- Event codes of IS 15959 Part 1 Amd 1-6, Part 2 Amd 1 and Part 3 not named above.
+INSERT INTO event_codes (code, category, name, action, pair, alarm) VALUES
+  (69, 'current', 'Earth loading', 'occurred', 70, 'warning'),
+  (70, 'current', 'Earth loading', 'restored', 69, 'info'),
+  (156, 'transaction', 'RS485 device address changed', NULL, NULL, 'info'),
+  (163, 'transaction', 'HLS key (firmware upgrade) changed', NULL, NULL, 'info'),
+  (164, 'transaction', 'Global key changed', NULL, NULL, 'info'),
+  (165, 'transaction', 'Event status word filter changed', NULL, NULL, 'info'),
+  (167, 'transaction', 'Metering mode changed', NULL, NULL, 'info'),
+  (169, 'transaction', 'Image activation scheduled', NULL, NULL, 'info'),
+  (177, 'transaction', 'Configured: forwarded only', NULL, NULL, 'info'),
+  (178, 'transaction', 'Configured: import and export', NULL, NULL, 'info'),
+  (207, 'other', 'Single wire operation (neutral missing)', 'occurred', 208, 'warning'),
+  (208, 'other', 'Single wire operation (neutral missing)', 'restored', 207, 'info'),
+  (209, 'other', 'Communication module removed', 'occurred', 210, 'warning'),
+  (210, 'other', 'Communication module removed', 'restored', 209, 'info'),
+  (211, 'other', 'Configured: post-paid', NULL, NULL, 'info'),
+  (212, 'other', 'Configured: pre-paid', NULL, NULL, 'info'),
+  (213, 'other', 'Configured: forwarded only', NULL, NULL, 'info'),
+  (214, 'other', 'Configured: import and export', NULL, NULL, 'info'),
+  (215, 'other', 'Overload', 'occurred', 216, 'info'),
+  (216, 'other', 'Overload', 'restored', 215, NULL)
+ON CONFLICT (code) DO NOTHING;
+
+-- IS 15959 calls 0.0.96.1.2.255 the device ID (manufacturer code + serial). Only the
+-- standard name is changed: a name edited on the names page is kept.
+UPDATE obis_names SET name = 'Device ID' WHERE obis = '0.0.96.1.2.255' AND name = 'Device type';
+UPDATE model_objects SET name = 'Device ID' WHERE obis = '0.0.96.1.2.255' AND name = 'Device type';
+
+INSERT INTO schema_meta VALUES ('version', '18') ON CONFLICT (key) DO UPDATE SET value = '18';

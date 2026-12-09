@@ -45,7 +45,7 @@ from gurux_dlms.objects import (GXDLMSActionSchedule, GXDLMSActivityCalendar, GX
 
 import hes_cli  # noqa: E402
 import hes_service  # noqa: E402
-from meter_sim import (Faults, FakeMeter, FakeProfile, fill_billing_schedule, fill_calendar,  # noqa: E402
+from meter_sim import (Faults, FakeMeter, FakeProfile, LastEventRegister, fill_billing_schedule, fill_calendar,  # noqa: E402
                        serve_conn)
 
 DEV_PORT, ROUTER_PORT, STATUS_PORT = 15100, 15101, 15102
@@ -166,7 +166,7 @@ def event_log_objects():
     clock = GXDLMSClock("0.0.1.0.0.255")
     cur = GXDLMSRegister("1.0.31.7.0.255")
     cur.scaler, cur.unit, cur.value = 1, Unit.CURRENT, 0           # the register says x1, the profile x0.01
-    vcode, pcode = GXDLMSData("0.0.96.11.0.255"), GXDLMSData("0.0.96.11.2.255")
+    vcode, pcode = LastEventRegister("0.0.96.11.0.255"), LastEventRegister("0.0.96.11.2.255")
     vcode.value = pcode.value = 0
     vlog = FakeProfile(VOLT_LOG)
     for o in (clock, vcode, cur):
@@ -178,6 +178,7 @@ def event_log_objects():
         plog.captureObjects.append((o, GXDLMSCaptureObject(2, 0)))
     plog.buffer[:] = [[GXDateTime(t), c] for t, c in POWER_ROWS]
     plog.capturePeriod, plog.profileEntries, plog.entriesInUse = 0, 20, len(POWER_ROWS)
+    vcode.log, pcode.log = vlog, plog                # capture time = newest entry's
     sc = FakeProfile(EVENT_SCALERS)
     sc.captureObjects.append((cur, GXDLMSCaptureObject(3, 0)))
     sc.buffer.append([[-2, 33]])
@@ -569,7 +570,7 @@ def main():
         for i in (7, 8, 9):
             assert cli("add-device", f"SD{i}", "--secret", "secret-sched")[0] == 0
             assert cli("add-meter", f"S{i}", "--model", "FAKE", "--device", f"SD{i}")[0] == 0
-        for name in ("instant-4h", "profile-daily", "events-6h"):
+        for name in ("instant-4h", "profile-daily", "events-daily"):
             assert cli("set-schedule", name, "--disable")[0] == 0
         assert cli("add-group", "G1")[0] == 0
         assert cli("group-add", "G1", "S7", "S8")[0] == 0
@@ -1024,6 +1025,70 @@ def main():
               jd[1] == "failed" and jd[2] == 5 and "after 2 reconnect(s)" in (jd[3] or "") and len(rc8(jd[0])) == 10,
               (jd[:4], len(rc8(jd[0]))))
         FAULTS.set()
+
+        # ---- event check: each instant job reads the logs' newest-entry times, reads only changed logs
+        state7 = lambda: {r[0]: r[1:] for r in q(conn, """SELECT s.log_obis, s.reg_ts, s.last_ts, s.last_code,
+                                                                  s.seen_ts, s.checked_at IS NOT NULL
+                                                           FROM meter_log_state s JOIN meters m USING (meter_id)
+                                                           WHERE m.serial = 'M7'""")}  # noqa: E731
+        ijob7 = lambda: q(conn, """SELECT j.job_id, j.status, j.result FROM jobs j JOIN meters m USING (meter_id)
+                                   WHERE m.serial = 'M7' AND j.kind = 'instant' ORDER BY j.job_id DESC LIMIT 1""")[0]  # noqa: E731
+        ecjobs = lambda: q(conn, """SELECT j.job_id, j.status, j.params, j.result, j.requested_by
+                                    FROM jobs j JOIN meters m USING (meter_id)
+                                    WHERE m.serial = 'M7' AND j.source = 'event_check' ORDER BY j.job_id""")  # noqa: E731
+        st = state7()
+        newest = {obis: max(r[1] for r in mlog() if r[0] == obis) for obis in (VOLT_LOG, POWER_LOG)}
+        check("bookmarks: an events read marks each log's newest entry (time and code)",
+              set(st) == {VOLT_LOG, POWER_LOG} and all(st[o][1] == newest[o] and st[o][0] == newest[o] for o in st)
+              and st[VOLT_LOG][2] == 57, st)
+        cli("enqueue", "M7", "instant")
+        service("--once").run_once()
+        i1 = ijob7()
+        check("event check: nothing new, no log read",
+              i1[1] == "done" and i1[2]["event_check"] == {"logs": 2, "changed": []} and ecjobs() == []
+              and state7()[POWER_LOG][3] == newest[POWER_LOG] and state7()[POWER_LOG][4], (i1[2], ecjobs()))
+        for _vlog, plog in EVENT_LOGS:
+            plog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(minutes=5)), 101])
+        cli("enqueue", "M7", "instant")
+        service("--once").run_once()
+        i2, ec = ijob7(), ecjobs()
+        new_ts = (NOW_LOCAL - timedelta(minutes=5)).replace(tzinfo=tz)
+        check("event check: a changed log gets an events job for that log only, in the same visit",
+              i2[2]["event_check"]["changed"] == [POWER_LOG] and len(ec) == 1 and ec[0][1] == "done"
+              and ec[0][2] == {"profiles": [POWER_LOG]} and list(ec[0][3]["logs"]) == [POWER_LOG]
+              and ec[0][3]["events"] == 1 and ec[0][4] == "event-check", (i2[2], ec))
+        check("event check: the bookmark moves to the new entry; its alarm is raised",
+              state7()[POWER_LOG][:3] == (new_ts, new_ts, 101) and alarms()[-1][2]["code"] == 101
+              and alarms()[-1][2]["log"] == POWER_LOG, (state7()[POWER_LOG], alarms()[-1:]))
+        for _vlog, plog in EVENT_LOGS:          # the same code again: only its time tells it is new
+            plog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(minutes=2)), 101])
+        cli("enqueue", "M7", "instant")
+        service("--once").run_once()
+        ec = ecjobs()
+        check("event check: the same code with a new time is caught",
+              len(ec) == 2 and ec[1][1] == "done" and ec[1][3]["events"] == 1
+              and state7()[POWER_LOG][1] == (NOW_LOCAL - timedelta(minutes=2)).replace(tzinfo=tz), ec[-1:])
+        conn.execute("DELETE FROM meter_log_state")
+        cli("enqueue", "M7", "instant")
+        service("--once").run_once()
+        st = state7()
+        check("event check: no bookmark yet starts one from the newest stored row, no read",
+              len(ecjobs()) == 2 and set(st) == {VOLT_LOG, POWER_LOG}
+              and st[POWER_LOG][0] == st[POWER_LOG][1] == (NOW_LOCAL - timedelta(minutes=2)).replace(tzinfo=tz)
+              and st[VOLT_LOG][2] == 57, st)
+        for _vlog, plog in EVENT_LOGS:
+            plog.buffer.append([GXDateTime(NOW_LOCAL - timedelta(minutes=1)), 102])
+        cli("enqueue", "M7", "instant")
+        cli("enqueue", "M7", "events")
+        service("--once").run_once()
+        check("event check: a visit with an events job already reads every log, no extra job",
+              len(ecjobs()) == 2 and state7()[POWER_LOG][2] == 102
+              and ijob7()[2]["event_check"]["changed"] == [POWER_LOG], (ecjobs()[-1:], state7()[POWER_LOG]))
+        cli("enqueue", "M7", "instant")
+        service("--once", "--no-event-check").run_once()
+        check("--no-event-check: instant jobs skip the check", "event_check" not in ijob7()[2], ijob7()[2])
+        cli("enqueue", "M8", "events")           # M8 has the new power rows too: bring it up to date
+        service("--once").run_once()
 
         # ---- name plate and configuration
         conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
