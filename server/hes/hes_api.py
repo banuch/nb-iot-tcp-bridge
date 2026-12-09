@@ -35,7 +35,9 @@ Lists come newest first (meters, groups and schedules: by name) as
   {"items": [...], "next": "<cursor>" | null}
 pass ?cursor=<next> for the following page. ?limit= sets the page size (default
 1000, at most 10000). ?format=csv streams the rows as CSV instead (default and
-maximum 1,000,000 rows). Times are ISO 8601 with offset, in --tz; a time without an
+maximum 1,000,000 rows); at most --max-exports (2) CSV exports run at once, another
+gets 429. A query stops after --statement-timeout seconds (30; a CSV export
+--export-timeout, 300) and answers 503. Times are ISO 8601 with offset, in --tz; a time without an
 offset in a query (?from=2026-12-01T00:00) is taken in --tz too. Values are stored
 as the meter reports them (Wh, W, V ...), scaled.
 
@@ -68,7 +70,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg import errors as pg_errors
@@ -173,12 +175,18 @@ def decode_cursor(text, n):
 
 # ---------------------------------------------------------------- app
 
-def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats_cache_s=15):
+def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats_cache_s=15,
+               statement_timeout_s=30, export_timeout_s=300, max_exports=2):
     zone = ZoneInfo(tz)
     export_lock = threading.Lock()
+    # CSV exports hold a pool connection and an open snapshot while they stream: only a
+    # few at once, so they cannot take the pool from the pages or hold back vacuum long
+    exports = threading.BoundedSemaphore(max(1, max_exports))
 
     def configure(conn):
         conn.execute("SELECT set_config('timezone', %s, false)", (tz,))
+        if statement_timeout_s > 0:     # a runaway query must not hold a connection and the database
+            conn.execute("SELECT set_config('statement_timeout', %s, false)", (f"{int(statement_timeout_s * 1000)}ms",))
 
     pool = ConnectionPool(db_url, min_size=1, max_size=pool_size, open=False,
                           kwargs={"autocommit": True}, configure=configure)
@@ -194,6 +202,13 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
     app = FastAPI(title="HES API", version=str(API_SCHEMA_VERSION), lifespan=lifespan,
                   description=__doc__.split("\n\n", 1)[1])
     app.state.pool = pool
+    app.state.exports = exports
+
+    @app.exception_handler(pg_errors.QueryCanceled)
+    async def query_too_long(request: Request, exc):
+        """--statement-timeout reached: the query was stopped, nothing changed."""
+        return JSONResponse({"detail": "the query took too long and was stopped; narrow it (dates, limit)"},
+                            status_code=503)
 
     # ------------------------------------------------------------ helpers
     def local(dt):
@@ -300,23 +315,47 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
         nxt = encode_cursor([rows[-1][i] for i in kidx]) if more else None
         return {"items": items, "next": nxt}
 
+    class ExportSlot:
+        """One of the --max-exports places, held until the CSV stream ends, is closed, or is
+        dropped without being started (a client gone before the body began)."""
+        def __init__(self):
+            self.held = exports.acquire(blocking=False)
+
+        def release(self):
+            if self.held:
+                self.held = False
+                exports.release()
+
+        __del__ = release
+
     def stream_csv(sql, vals, filename):
+        slot = ExportSlot()
+        if not slot.held:
+            raise HTTPException(429, "export busy: other CSV exports are running, try again shortly",
+                                headers={"Retry-After": "30"})
+
         def gen():
-            with pool.connection() as conn, conn.transaction(), conn.cursor(name="csv_export") as cur:
-                cur.itersize = 2000
-                cur.execute(sql, vals)
-                names = [d.name for d in cur.description]
-                keep = [i for i, n in enumerate(names) if not n.startswith("_k")]
-                buf = io.StringIO()
-                w = csv.writer(buf, lineterminator="\n")
-                w.writerow([names[i] for i in keep])
-                for r in cur:
-                    w.writerow([csv_cell(r[i]) for i in keep])
-                    if buf.tell() > 65536:
-                        yield buf.getvalue()
-                        buf.seek(0)
-                        buf.truncate()
-                yield buf.getvalue()
+            try:
+                with pool.connection() as conn, conn.transaction(), conn.cursor(name="csv_export") as cur:
+                    if export_timeout_s > 0:
+                        conn.execute("SELECT set_config('statement_timeout', %s, true)",
+                                     (f"{int(export_timeout_s * 1000)}ms",))
+                    cur.itersize = 2000
+                    cur.execute(sql, vals)
+                    names = [d.name for d in cur.description]
+                    keep = [i for i, n in enumerate(names) if not n.startswith("_k")]
+                    buf = io.StringIO()
+                    w = csv.writer(buf, lineterminator="\n")
+                    w.writerow([names[i] for i in keep])
+                    for r in cur:
+                        w.writerow([csv_cell(r[i]) for i in keep])
+                        if buf.tell() > 65536:
+                            yield buf.getvalue()
+                            buf.seek(0)
+                            buf.truncate()
+                    yield buf.getvalue()
+            finally:
+                slot.release()
         return StreamingResponse(gen(), media_type="text/csv; charset=utf-8",
                                  headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
 
@@ -2334,6 +2373,11 @@ def build_parser():
     p.add_argument("--devices-file", default=os.environ.get("HES_DEVICES_FILE"),
                    help="broker devices.json rewritten after each board change (default $HES_DEVICES_FILE; "
                         "unset: not written, run hes_cli.py export-devices)")
+    p.add_argument("--statement-timeout", type=float, default=30,
+                   help="seconds a query may run before it is stopped (30, 0 = no limit)")
+    p.add_argument("--export-timeout", type=float, default=300,
+                   help="seconds a CSV export's query may run (300, 0 = no limit)")
+    p.add_argument("--max-exports", type=int, default=2, help="CSV exports at once; more get 429 (2)")
     p.add_argument("--log-level", default="info")
     return p
 
@@ -2345,7 +2389,8 @@ def main(argv=None):
         return 2
     import uvicorn
     logging.basicConfig(level=a.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    uvicorn.run(create_app(a.db, a.tz, a.pool, a.devices_file), host=a.host, port=a.port, log_level=a.log_level,
+    uvicorn.run(create_app(a.db, a.tz, a.pool, a.devices_file, statement_timeout_s=a.statement_timeout,
+                           export_timeout_s=a.export_timeout, max_exports=a.max_exports), host=a.host, port=a.port, log_level=a.log_level,
                 proxy_headers=False)
     return 0
 
