@@ -56,7 +56,7 @@ def q(conn, sql, *args):
 
 
 with psycopg.connect(DB, autocommit=True) as c:
-    for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
+    for t in ("meter_log_state", "meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
               "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
@@ -134,7 +134,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 17", r.status_code == 200 and r.json() == {"ok": True, "schema": 17}, r.text)
+    check("health: no token needed, schema 18", r.status_code == 200 and r.json() == {"ok": True, "schema": 18}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)
@@ -1216,6 +1216,25 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     check("meter detail: open conditions and open alarm counts",
           sorted(x["code"] for x in ma["open_conditions"]) == [57, 101] and all(x["name"] for x in ma["open_conditions"])
           and (ma["open_alarms"]["errors"], ma["open_alarms"]["warnings"]) == tuple(open_ev), (ma["open_conditions"], ma["open_alarms"]))
+    model_a1 = q(conn, "SELECT model FROM meters WHERE meter_id = %s", a1)[0][0]
+    conn.execute("""INSERT INTO model_objects (model, obis, class_id, name, read_group) VALUES
+                    (%s, %s, 7, 'Voltage events', 'events'), (%s, %s, 7, 'Power events', 'events'),
+                    (%s, '0.0.99.98.4.255', 7, 'Other events', 'events')
+                    ON CONFLICT (model, obis) DO UPDATE SET read_group = 'events', enabled = true""",
+                 (model_a1, VLOG, model_a1, PLOG, model_a1))
+    conn.execute("""INSERT INTO meter_log_state (meter_id, log_obis, reg_ts, last_ts, last_code, seen_ts, checked_at, read_at)
+                    VALUES (%s, %s, '2026-12-02 02:00+05:30', '2026-12-02 02:00+05:30', 999,
+                            '2026-12-02 03:00+05:30', now(), now() - interval '1 hour'),
+                           (%s, %s, '2026-11-28 09:00+05:30', '2026-11-28 09:00+05:30', 57,
+                            '2026-11-28 09:00+05:30', now(), now())""", (a1, PLOG, a1, VLOG))
+    le = client.get("/meters/A1", headers=H(VIEW)).json()["last_events"]
+    check("meter detail last_events: newest entry per log of the model, bookmark, pending check",
+          [x["log"] for x in le] == [VLOG, PLOG, "0.0.99.98.4.255"]
+          and (le[0]["code"], le[0]["name"], le[0]["action"], le[0]["alarm"], le[0]["pending"]) == (57, "R-phase CT open", "occurred", "warning", False)
+          and (le[1]["code"], le[1]["name"], le[1]["category"], le[1]["pending"]) == (999, None, "power", True)
+          and le[1]["ts"].startswith("2026-12-02") and le[1]["checked_at"] and le[1]["read_at"]
+          and (le[2]["code"], le[2]["category"], le[2]["pending"], le[2]["checked_at"]) == (None, "other", False, None), le)
+    conn.execute("DELETE FROM meter_log_state")
     ou = client.get("/meters/A1/logs/outages", headers=H(VIEW)).json()
     check("outages: failure paired with restoration, minutes; ongoing one open",
           ou["count"] == 2 and ou["items"][0]["ongoing"] and ou["items"][0]["end"] is None

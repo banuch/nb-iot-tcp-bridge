@@ -336,11 +336,42 @@ async function meterNow(ctx) {
       h('span', { class: 'muted small' }, newest ? ' (' + fmtTime(newest) + ', network time)' : '')),
     tiles.length ? h('div', { class: 'kpis' }, tiles) : null,
     phaseTbl,
+    lastEventsPanel(ctx),
     regs,
     h('section', { class: 'panel' }, h('div', { class: 'card-head' },
       h('div', {}, h('h2', {}, 'Energy per day'), h('div', { class: 'muted small' }, 'Last two weeks, kWh import')),
       h('button', { type: 'button', class: 'sm', onclick: () => ctx.show('daily') }, 'All days')), recent),
     allVals);
+}
+
+// --- meter tab "now": the newest entry of each meter event log (IS 15959). The HES checks the
+// logs' 0.0.96.11.x times with every instant read and reads a log only when it has new entries.
+function lastEventsPanel(ctx) {
+  const items = ctx.m.last_events || [];
+  if (!items.length) return null;
+  const checked = items.reduce((a, x) => (x.checked_at && x.checked_at > a ? x.checked_at : a), '');
+  const none = x => x.code === null || x.code === undefined;
+  const open = x => x.action === 'occurred' && (x.alarm === 'error' || x.alarm === 'warning');
+  const evCell = x => {
+    if (none(x)) return h('span', { class: 'muted' }, 'No event yet');
+    const st = !x.action ? null : x.action === 'restored' ? badge('Restored', 'ok')
+      : badge('Occurred', x.alarm === 'error' ? 'bad' : x.alarm === 'warning' ? 'warn' : 'info');
+    return h('span', {}, x.name || 'code ' + x.code, st ? ' ' : null, st);
+  };
+  const status = x => x.pending ? badge('New events, read pending', 'warn')
+    : h('span', { class: 'muted small' }, x.read_at ? 'read ' + fmtTime(x.read_at) : 'not read yet');
+  return h('section', { class: 'panel' }, h('div', { class: 'card-head' },
+    h('div', {}, h('h2', {}, 'Last event per category'),
+      h('div', { class: 'muted small' }, 'Newest entry of each meter event log (meter time) · ' +
+        (checked ? 'last checked ' + fmtTime(checked) : 'checked with every instant read')))),
+  table([
+    ['Category', x => h('span', { title: x.log }, catLabel(x.category))],
+    ['Last event', evCell, 'wrap'],
+    ['Code', x => none(x) ? '—' : h('span', { class: 'mono' }, x.code), 'num'],
+    ['Meter time', x => x.ts ? fmtTime(x.ts) : '—'],
+    ['Status', status],
+    ['', x => h('a', { href: '#/meters/' + enc(ctx.serial) + '/log' + qs({ log: x.log }), class: 'small' }, 'All events')],
+  ], items, '', { rowClass: x => open(x) ? (x.alarm === 'error' ? 'row-bad' : 'row-warn') : null }));
 }
 
 // --- meter tab "now": energy registers, maximum demand and TOD zones. by: the latest reading of

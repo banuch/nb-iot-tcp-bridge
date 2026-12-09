@@ -179,6 +179,23 @@ def row_time(cell):
     return None
 
 
+class LastEventRegister(GXDLMSExtendedRegister):
+    """IS 15959 0.0.96.11.x: the code register of an event log. Its capture time
+    (attribute 5) is the time of the log's newest (last) entry, all zeros while the log is
+    empty, as on the AVON meter. log: the event log profile, set after both exist."""
+
+    log = None
+
+    @property
+    def captureTime(self):
+        rows = self.log.buffer if self.log is not None else []
+        return rows[-1][0] if rows else bytes(12)
+
+    @captureTime.setter
+    def captureTime(self, value):
+        pass                                # follows the log
+
+
 class FakeProfile(GXDLMSProfileGeneric):
     """Gurux Python server 1.0.x filters by range with `tm >= start >= 0`, which fails on
     datetimes (meter answers "hardware fault"). Do the range filter here instead.
@@ -402,6 +419,8 @@ class AvonMeter(FakeMeter):
             self.power_log = self._profile(POWER_LOG, [["0.0.1.0.0.255", 8, 2], ["0.0.96.11.2.255", 1, 2]],
                                            fixed_registers=True)
             self.power_log.profileEntries = 20
+            if isinstance(self.by_obis.get("0.0.96.11.2.255"), LastEventRegister):
+                self.by_obis["0.0.96.11.2.255"].log = self.power_log
         self._scaler_row()
         self.next_block = None
         super().__init__(extra=extra, base=False)
@@ -414,7 +433,8 @@ class AvonMeter(FakeMeter):
             obj = GXDLMSData(obis)
             obj.value = serial if obis == fx["serial_obis"] else o.get("text", o.get("value", 0))
         elif cls in (3, 4):
-            obj = GXDLMSRegister(obis) if cls == 3 else GXDLMSExtendedRegister(obis)
+            obj = (GXDLMSRegister(obis) if cls == 3 else LastEventRegister(obis) if obis.startswith("0.0.96.11.")
+                   else GXDLMSExtendedRegister(obis))
             obj.scaler, obj.unit = 10 ** o.get("scaler", 0), o.get("unit", 255)
             v = o.get("value", 0)
             obj.value = round(v * self.scale) if cumulative(obis) else v

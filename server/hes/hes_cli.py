@@ -121,7 +121,7 @@ NAMEPLATE_LABELS = {
     NAMEPLATE_PROFILE: "Name plate profile",
     "0.0.96.1.0.255": "Meter serial number",
     "0.0.96.1.1.255": "Manufacturer",
-    "0.0.96.1.2.255": "Device type",
+    "0.0.96.1.2.255": "Device ID",
     "0.0.96.1.3.255": "Hardware version",
     "0.0.96.1.4.255": "Year of manufacture",
     "1.0.0.2.0.255": "Meter firmware",
