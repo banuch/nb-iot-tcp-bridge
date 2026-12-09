@@ -1516,6 +1516,14 @@ class Service:
                 errors[o["obis"]] = f"{type(ex).__name__}: {ex}"
         return {"events": len(rows), "logs": detail, "errors": errors, "_log": rows, "_logs": logs}
 
+    def event_time(self, value):
+        """An event code register's capture time; None when its log is empty: zeros, or
+        2000-01-01 00:00:00, which the AVON meter reports for a log without entries."""
+        ts = self.cell_time(value)
+        if ts is not None and ts.replace(tzinfo=None) == datetime(2000, 1, 1):
+            return None
+        return ts
+
     def read_event_times(self, conn, w, m, objects):
         """Event check: the capture time of each enabled event log's code register
         (0.0.96.11.x, attribute 5) = the time of the log's newest entry. Compared with the
@@ -1542,7 +1550,7 @@ class Service:
             except Exception as ex:
                 errors[obis] = f"{type(ex).__name__}: {ex}"
                 continue
-            ts = self.cell_time(v)
+            ts = self.event_time(v)
             seen[obis] = ts
             known = state[obis] if obis in state else stored.get(obis)
             if ts is not None and ts != known:

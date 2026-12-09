@@ -914,6 +914,10 @@ def main():
               and sv.cell_time(bytes(12)) is None and sv.cell_time(b"\xff" * 12) is None
               and sv.cell_time(GXDateTime(datetime(2026, 1, 2, 3, 4))) == datetime(2026, 1, 2, 3, 4, tzinfo=tz)
               and sv.cell_time(GXDateTime(datetime(1999, 1, 1))) is None and sv.cell_time("x") is None)
+        check("event_time: the AVON's 2000-01-01 00:00 and zeros mean an empty log",
+              sv.event_time(GXDateTime(datetime(2000, 1, 1))) is None and sv.event_time(bytes(12)) is None
+              and sv.event_time(GXDateTime(datetime(2000, 1, 1, 0, 0, 1))) == datetime(2000, 1, 1, 0, 0, 1, tzinfo=tz)
+              and sv.event_time(GXDateTime(datetime(2026, 12, 9, 13, 12, 56))) == datetime(2026, 12, 9, 13, 12, 56, tzinfo=tz))
 
         # ---- event logs
         check("read group: IS 15959 event logs are read by events jobs",
