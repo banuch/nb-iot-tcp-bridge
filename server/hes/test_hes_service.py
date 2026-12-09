@@ -785,6 +785,23 @@ def main():
                         WHERE m.serial = 'M1' AND e.kind = 'instant_profile_failed'""")
         check("profile refused: registers read instead, instant_profile_failed event",
               j4[1] == "done" and j4[2].get("via") is None and j4[2]["read"] == 3 and len(ev) == 1, (j4, ev))
+        fails = lambda: q(conn, """SELECT count(*) FROM meter_events e JOIN meters m USING (meter_id)
+                                   WHERE m.serial = 'M1' AND e.kind = 'instant_profile_failed'""")[0][0]
+        for _ in range(2):
+            cli("enqueue", "M1", "instant")
+            service("--once").run_once()
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j4b = inst_jobs()[-1]
+        check("profile failed 3 times: the next read skips it, registers only, no new failure",
+              fails() == 3 and j4b[1] == "done" and j4b[2].get("profile_skipped") == "1.0.94.91.99.255"
+              and j4b[2]["read"] == 3, (fails(), j4b))
+        conn.execute("UPDATE meter_events SET ts = ts - interval '25 hours' WHERE kind = 'instant_profile_failed'")
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j4c = inst_jobs()[-1]
+        check("a day after the last failure the profile is tried again",
+              fails() == 4 and j4c[1] == "done" and "profile_skipped" not in j4c[2], (fails(), j4c))
         assert cli("set-model", "FAKE", "--no-instant-profile", "--no-scaler-profile")[0] == 0
         conn.execute("DELETE FROM meter_scalers WHERE obis = '1.0.32.7.0.255'")
         cli("enqueue", "M1", "instant")
