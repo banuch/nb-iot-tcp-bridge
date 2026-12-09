@@ -556,7 +556,7 @@ async function meterLog(ctx) {
     onclick: () => ctx.queueRead(readBtn, 'events') }, icon('play', 'sm'), 'Read event logs now') : null;
   if (!st.events) {
     return h('div', {}, empty('No meter events stored yet.', opRead
-      ? 'An event logs read fetches every log of the meter\'s model (the events-daily schedule does it once a day; each instant read checks for new entries).'
+      ? 'An event logs read fetches every log of the meter\'s model (the events-weekly schedule does it once a week; each instant read checks for new entries and reads the logs that changed).'
       : 'Meter events appear after an event logs read.'), readBtn ? h('div', { class: 'actions' }, readBtn) : null);
   }
   const cat = select([['', 'All categories'], ...LOG_CATS], '');

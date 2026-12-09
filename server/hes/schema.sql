@@ -937,4 +937,21 @@ CREATE TABLE IF NOT EXISTS user_sessions (
 );
 CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions (user_id);
 
-INSERT INTO schema_meta VALUES ('version', '19') ON CONFLICT (key) DO UPDATE SET value = '19';
+-- ---- v20: event logs read weekly ---------------------------------------------------
+-- Every instant read checks the time of each log's newest entry (the event code
+-- registers) and reads the logs that changed, so the daily read of every whole log
+-- mostly re-read what was stored. It becomes a weekly reconciliation (a weekly slot
+-- falls on Saturdays: slots count from 2000-01-01). Only a schedule still at its
+-- defaults changes: one an operator edited is left alone.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'events_weekly') THEN
+    UPDATE schedules SET name = 'events-weekly', every = interval '7 days', updated_at = now()
+      WHERE name = 'events-daily' AND every = interval '1 day' AND at = time '03:00'
+        AND spread = interval '3 hours' AND group_id IS NULL AND meter_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM schedules WHERE name = 'events-weekly');
+    INSERT INTO schema_meta VALUES ('events_weekly', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '20') ON CONFLICT (key) DO UPDATE SET value = '20';

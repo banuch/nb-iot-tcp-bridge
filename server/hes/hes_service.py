@@ -33,7 +33,7 @@ its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the regist
 (instant_profile_failed event). Profile column lists and register scalers are
 cached per meter in the database (meter_profile_columns, meter_scalers) and read
 again after --layout-max-age-days, after an objects job or hes_cli.py forget-layout.
-Event logs: an 'events' job (default schedule events-daily) reads the model's IS 15959
+Event logs: an 'events' job (default schedule events-weekly) reads the model's IS 15959
 event logs (0.0.99.98.x, read group 'events') whole into meter_log, skipping rows
 already stored; a new event whose code has an alarm severity (event_codes) raises a
 meter_alarm event, except on the first read of a log (its history).
@@ -171,7 +171,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -1478,16 +1478,12 @@ class Service:
                     if ok or fresh:
                         break
                     log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
-                # the meter's own entry count (attribute 7), next to the rows it sent: the AVON
-                # meter's count does not always match, kept in the job result to compare
-                try:
-                    in_use = w.read_attribute(e.obj, 7)
-                except GXDLMSException:
-                    in_use = None
-                return e, cols, in_use
+                # no attribute 7 (entries in use): one more round trip per log, kept only to
+                # compare with the rows sent, and the AVON meter's count did not always match
+                return e, cols
 
             try:
-                e, cols, in_use = self.retrying(w, fetch)
+                e, cols = self.retrying(w, fetch)
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 ci = next((i for i, (obj, _) in enumerate(cols) if obj.logicalName.startswith(EVENT_CODE)), 1)
@@ -1507,7 +1503,7 @@ class Service:
                         vals[k] = num if text is None else text
                     rows.append((ts, o["obis"], int(code), vals, units))
                 logs.append(o["obis"])
-                detail[o["obis"]] = {"rows": len(e.obj.buffer), "entries_in_use": in_use}
+                detail[o["obis"]] = {"rows": len(e.obj.buffer)}
             except LinkError:
                 raise
             except GXDLMSException as ex:
