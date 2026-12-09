@@ -171,7 +171,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",

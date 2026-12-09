@@ -286,7 +286,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 -- record is jobs and meter_events. ok = false: the API refused the request.
 CREATE TABLE IF NOT EXISTS audit_log (
   ts      timestamptz NOT NULL DEFAULT now(),
-  actor   text NOT NULL,                -- OS user (cli) or token name (api)
+  actor   text NOT NULL,                -- OS user (cli), token or user name (api)
   source  text NOT NULL CHECK (source IN ('cli', 'api')),
   action  text NOT NULL,                -- CLI command or API action, e.g. enqueue, trace
   target  text,                         -- meter serial, group, schedule, device, token
@@ -894,4 +894,47 @@ ON CONFLICT (code) DO NOTHING;
 UPDATE obis_names SET name = 'Device ID' WHERE obis = '0.0.96.1.2.255' AND name = 'Device type';
 UPDATE model_objects SET name = 'Device ID' WHERE obis = '0.0.96.1.2.255' AND name = 'Device type';
 
-INSERT INTO schema_meta VALUES ('version', '18') ON CONFLICT (key) DO UPDATE SET value = '18';
+-- ---- v19: people sign in with a user name and password ------------------------------
+-- users: one row per person. The password is stored as a salted scrypt hash
+-- ("scrypt$n$r$p$salt$hash", hes_cli.hash_password), never as text. Roles as api_tokens
+-- (viewer, operator, admin). must_change_password: set by an admin (API) or with
+-- --must-change (CLI); the person must choose a new one before anything else.
+-- failed_logins counts wrong passwords since the last good one; 5 in a row lock the
+-- account for 15 minutes (locked_until). A disabled account (disabled_at) cannot sign in
+-- and keeps its audit trail: users are never deleted. User names and token names never
+-- clash (hes_cli checks both), so the audit log's actor names one of them.
+CREATE TABLE IF NOT EXISTS users (
+  user_id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  username             text NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9_.-]{1,64}$'),
+  display_name         text CHECK (length(display_name) <= 100),
+  role                 text NOT NULL CHECK (role IN ('viewer', 'operator', 'admin')),
+  password_hash        text NOT NULL CHECK (password_hash LIKE 'scrypt$%'),
+  must_change_password boolean NOT NULL DEFAULT false,
+  failed_logins        integer NOT NULL DEFAULT 0,
+  locked_until         timestamptz,
+  disabled_at          timestamptz,
+  created_by           text,
+  created_at           timestamptz NOT NULL DEFAULT now(),
+  updated_at           timestamptz NOT NULL DEFAULT now(),
+  password_changed_at  timestamptz NOT NULL DEFAULT now(),
+  last_login_at        timestamptz
+);
+
+-- A sign-in (POST /login): the browser sends its token as a bearer token like an API
+-- token. Only the SHA-256 of the token is stored (32 random bytes). A session ends at
+-- expires_at (12 h after sign-in), after 8 h without a request (last_seen_at), or when
+-- revoked (sign out, password change, the account disabled or its role changed).
+CREATE TABLE IF NOT EXISTS user_sessions (
+  session_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id      bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+  token_hash   bytea NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz NOT NULL,
+  last_seen_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at   timestamptz,
+  ip           text,
+  user_agent   text
+);
+CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions (user_id);
+
+INSERT INTO schema_meta VALUES ('version', '19') ON CONFLICT (key) DO UPDATE SET value = '19';

@@ -24,6 +24,7 @@ const APP = {
     ]],
     ['Administration', [
       ['obis', 'OBIS names', 'code', '#/names', 'viewer'],
+      ['users', 'Users', 'users', '#/users', 'admin'],
       ['audit', 'Audit log', 'scroll', '#/audit', 'admin'],
     ]],
   ],
@@ -42,6 +43,7 @@ const APP = {
     [/^#\/models\/([^/]+)$/, n => viewModel(n), 'models', s => s],
     [/^#\/devices\/?$/, () => viewDevices(), 'devices'],
     [/^#\/audit\/?$/, () => viewAudit(), 'audit'],
+    [/^#\/users\/?$/, () => viewUsers(), 'users'],
     [/^#\/names\/?$/, () => viewNames(), 'obis'],
     [/^#\/reads\/?$/, () => viewReads(), 'on-demand'],
     [/^#\/reads\/([0-9a-f-]{36})$/, id => viewBatch(id), 'on-demand', id => 'Batch ' + id.slice(0, 8)],
@@ -1421,10 +1423,131 @@ async function viewDevices() {
     shown, list, box, editWrap, addForm);
 }
 
+// ------------------------------------------------------------------ users
+const ROLE_OPTIONS = [['viewer', 'Viewer: reads only'], ['operator', 'Operator: also queues reads, edits meters'],
+  ['admin', 'Admin: everything, users included']];
+function userState(u) {
+  if (!u.enabled) return badge('Disabled', 'plain');
+  if (u.locked_until) return badge('Locked', 'bad');
+  if (u.must_change_password) return badge('Must change password', 'warn');
+  return badge('Active', 'ok');
+}
+async function viewUsers() {
+  if (!can('admin')) return empty('Users need the admin role.', '', 'lock');
+  const data = await api('GET', '/users?limit=10000');
+  const editWrap = h('div');
+  const box = msgBox();
+  async function patch(u, body, done) {
+    const r = await api('PATCH', '/users/' + enc(u.username), body);
+    route();
+    toast(done + (r.sessions_ended ? ` ${plural(r.sessions_ended, 'sign-in')} ended.` : ''), 'ok');
+  }
+  function edit(u) {
+    const self = u.username === me.name;
+    const role = select(ROLE_OPTIONS, u.role);
+    const dname = h('input', { value: u.display_name || '', maxlength: 100 });
+    const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'leave empty to keep', minlength: 10 });
+    const enabled = checkbox('Can sign in', u.enabled, { disabled: self });
+    const ebox = msgBox();
+    const save = h('button', { type: 'submit', class: 'primary' }, 'Save');
+    editWrap.replaceChildren(h('form', { class: 'panel', onsubmit: e => {
+      e.preventDefault();
+      run(save, ebox, async () => {
+        const body = {};
+        if (role.value !== u.role) body.role = role.value;
+        if (dname.value.trim() !== (u.display_name || '')) body.display_name = dname.value.trim();
+        if (pw.value) body.password = pw.value;
+        if (enabled[1].checked !== u.enabled) body.enabled = enabled[1].checked;
+        if (!Object.keys(body).length) { ebox.show('Nothing changed.', 'info'); return; }
+        if (body.password && !await ask(`Reset the password of ${u.username}?`,
+          'Their sign-ins end and they must choose a new password when they next sign in. Tell them the new one in person or by phone.',
+          { ok: 'Reset password', danger: true })) return;
+        if (body.enabled === false && !await ask(`Disable ${u.username}?`,
+          'They are signed out at once and cannot sign in until enabled again. The account and its audit trail stay.',
+          { ok: 'Disable user', danger: true })) return;
+        if (body.role && self && !await ask('Change your own role?', 'You are signed out and sign in again with the new role.',
+          { ok: 'Change role', danger: true })) return;
+        await patch(u, body, `User ${u.username} saved.`);
+      });
+    } }, h('h2', {}, 'User ', u.username),
+      h('div', { class: 'form-grid' }, field('Role', role), field('Name shown', dname),
+        field('New password (reset, at least 10 characters)', pw)),
+      h('div', { class: 'actions' }, enabled[0], save,
+        h('button', { type: 'button', onclick: () => editWrap.replaceChildren() }, 'Cancel')), ebox,
+      self ? h('p', { class: 'muted small' }, 'This is your account: change your own password with the key button in the header.') : null));
+    editWrap.scrollIntoView({ behavior: 'smooth' });
+  }
+  async function showSessions(u) {
+    const r = await api('GET', '/users/' + enc(u.username) + '/sessions?limit=20');
+    editWrap.replaceChildren(h('div', { class: 'panel' }, h('h2', {}, 'Sign-ins of ', u.username),
+      table([
+        ['Signed in', x => fmtTime(x.created_at)], ['Last used', x => fmtTime(x.last_seen_at)],
+        ['State', x => x.state === 'open' ? badge('open', 'ok') : badge(x.state, 'plain')],
+        ['From', x => h('span', { class: 'mono' }, x.ip || '')], ['Browser', x => x.user_agent || '', 'wrap'],
+      ], r.items, 'Never signed in.'),
+      h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => editWrap.replaceChildren() }, 'Close'))));
+    editWrap.scrollIntoView({ behavior: 'smooth' });
+  }
+  const list = table([
+    ['User', u => h('span', { class: 'mono' }, u.username)], ['Name', u => u.display_name || ''],
+    ['Role', u => badge(u.role, u.role === 'admin' ? 'info' : 'plain')], ['State', u => userState(u)],
+    ['Last sign-in', u => u.last_login_at ? fmtTime(u.last_login_at) : h('span', { class: 'muted' }, 'never')],
+    ['Open sign-ins', u => u.sessions, 'num'],
+    ['Password set', u => fmtTime(u.password_changed_at)], ['Added by', u => u.created_by || ''],
+    ['', u => {
+      const btns = [h('button', { type: 'button', class: 'sm', onclick: () => edit(u) }, 'Edit'), ' ',
+        h('button', { type: 'button', class: 'sm', onclick: () => run(null, box, () => showSessions(u)) }, 'Sign-ins')];
+      if (u.locked_until) {
+        const b = h('button', { type: 'button', class: 'sm', title: `Locked until ${fmtTime(u.locked_until)}` }, 'Unlock');
+        b.onclick = () => run(b, box, () => patch(u, { unlock: true }, `User ${u.username} unlocked.`));
+        btns.push(' ', b);
+      }
+      if (u.sessions && u.username !== me.name) {
+        const b = h('button', { type: 'button', class: 'sm' }, 'Sign out');
+        b.onclick = async () => {
+          if (!await ask(`Sign ${u.username} out everywhere?`, 'Their open sign-ins end at once.', { ok: 'Sign out', danger: true })) return;
+          run(b, box, async () => {
+            const r = await api('POST', '/users/' + enc(u.username) + '/logout');
+            route();
+            toast(`${plural(r.sessions_ended, 'sign-in')} of ${u.username} ended.`, 'ok');
+          });
+        };
+        btns.push(' ', b);
+      }
+      return h('span', {}, btns);
+    }],
+  ], data.items, 'No users yet.', { rowClass: u => u.enabled ? '' : 'muted' });
+
+  const uname = h('input', { required: true, autocomplete: 'off', placeholder: 'e.g. ravi.k', pattern: '[A-Za-z0-9_.\\-]{1,64}',
+    title: '1-64 of a-z 0-9 _ . -' });
+  const dname = h('input', { maxlength: 100, placeholder: 'e.g. Ravi Kumar' });
+  const role = select(ROLE_OPTIONS, 'viewer');
+  const pw = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: 10 });
+  const abox = msgBox();
+  const addBtn = h('button', { type: 'submit', class: 'primary' }, icon('plus', 'sm'), 'Add user');
+  const addForm = h('form', { class: 'panel', onsubmit: e => {
+    e.preventDefault();
+    run(addBtn, abox, async () => {
+      const body = { username: uname.value.trim(), role: role.value, password: pw.value };
+      if (dname.value.trim()) body.display_name = dname.value.trim();
+      const r = await api('POST', '/users', body);
+      route();
+      toast(`User ${r.username} added: they choose their own password when they first sign in.`, 'ok');
+    });
+  } }, h('h2', {}, 'Add user'),
+    h('div', { class: 'form-grid' }, field('User name', uname), field('Name shown', dname), field('Role', role),
+      field('First password (at least 10 characters)', pw)),
+    h('div', { class: 'actions' }, addBtn), abox,
+    h('p', { class: 'muted small' }, 'The user must change the first password when they sign in. Users are never deleted: disable one to stop them signing in.'));
+  return h('div', {}, pageHead('Users', {
+    sub: 'People who sign in to the HES pages with a user name and password. Five wrong passwords lock an account for 15 minutes. Scripts use API tokens (hes_cli.py add-token).' }),
+    list, box, editWrap, addForm);
+}
+
 // ------------------------------------------------------------------ audit
 function viewAudit() {
   if (!can('admin')) return empty('The audit log needs the admin role.', '', 'lock');
-  const actor = h('input', { placeholder: 'token / OS user' });
+  const actor = h('input', { placeholder: 'user / token / OS user' });
   const action = h('input', { placeholder: 'e.g. set-meter' });
   const target = h('input', { placeholder: 'meter, group, …' });
   const ok = select([['', 'Done or refused'], ['true', 'Done'], ['false', 'Refused']], '');

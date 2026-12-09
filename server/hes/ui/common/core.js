@@ -1,11 +1,12 @@
 // Wintek HES web page: plain JavaScript, no build step. Talks to the HES API on the
-// same origin with the API token kept in sessionStorage (this browser tab only).
+// same origin. People sign in with a user name and password (POST /login); the sign-in
+// token is kept in sessionStorage (this browser tab only) and sent as a bearer token.
 // Every value from the API is inserted as text (never as HTML).
 'use strict';
 
 const RANK = { viewer: 0, operator: 1, admin: 2 };
 const TOKEN_KEY = 'hes_token';
-let me = null;               // {name, role}
+let me = null;               // GET /me: {name, role, kind, display_name, must_change_password, expires_at}
 let cleanups = [];           // timers of the current view, cleared on navigation
 let liveFns = [];            // live parts of the current view, refreshed at the auto-refresh rate
 let routeQuery = new URLSearchParams();   // ?a=b after the route (#/meters?online=false)
@@ -91,6 +92,7 @@ const ICONS = {
   back: 'M19 12H5M11 6l-6 6 6 6',
   inbox: 'M3 13l3-8h12l3 8v6H3zM3 13h5l1.5 2.5h5L16 13h5',
   lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
+  key: C(7.5, 15.5, 4.5) + 'M10.7 12.3 20 3M16 7l3 3M14 9l2 2',
 };
 function icon(name, size = '') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -172,7 +174,7 @@ async function api(method, path, body) {
   let data = null;
   try { data = await r.json(); } catch (e) { /* not JSON */ }
   if (r.status === 401 && path !== '/me') {
-    signOut('Your token is no longer valid (expired or revoked): sign in again.');
+    signOut('You were signed out (the session ended, was idle too long or was closed by an admin): sign in again.');
     throw new ApiError(401, 'signed out');
   }
   if (!r.ok) {
@@ -440,12 +442,20 @@ function setupShell() {
     }
   });
   $('signout').addEventListener('click', () => signOut());
+  const pw = h('button', { type: 'button', id: 'chpw', class: 'icon-btn', title: 'Change password',
+    'aria-label': 'Change password', hidden: true, onclick: () => changePasswordDialog() }, icon('key'));
+  $('signout').before(pw);
   tickClock();
   setInterval(tickClock, 15000);
 }
 
 // ------------------------------------------------------------------ sign in / out
 function signOut(message) {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  // end the session on the server too (an API token pasted in an older page is left alone)
+  if (token && token.startsWith('hesu_')) {
+    fetch('/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
+  }
   sessionStorage.removeItem(TOKEN_KEY);
   me = null;
   clearInterval(serviceTimer);
@@ -481,37 +491,106 @@ async function checkService() {
   banner.hidden = false;
 }
 
-function renderLogin(message) {
+function loginBrand() {
+  return h('div', { class: 'login-brand' }, h('span', { class: 'brand-mark' }, icon('meter')),
+    h('div', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Wintek HES'),
+      h('span', { class: 'brand-sub' }, 'Smart Meter Head-End System')));
+}
+function showLoginCard(card) {
   $('app').hidden = true;
   const login = $('login');
   login.hidden = false;
-  const input = h('input', { type: 'password', autocomplete: 'off', placeholder: 'hes_…', 'aria-label': 'API token' });
+  login.replaceChildren(h('div', {}, card, h('div', { class: 'login-foot' }, 'WINTEK SOLUTIONS')));
+}
+
+function renderLogin(message) {
+  const user = h('input', { autocomplete: 'username', required: true, autocapitalize: 'none', spellcheck: 'false' });
+  const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const box = msgBox();
   if (message) box.show(message, 'error');
   const btn = h('button', { type: 'submit', class: 'primary' }, icon('lock', 'sm'), 'Sign in');
   const form = h('form', { class: 'login-card', onsubmit: async e => {
     e.preventDefault();
     await run(btn, box, async () => {
-      sessionStorage.setItem(TOKEN_KEY, input.value.trim());
+      let r, data = null;
       try {
-        me = await api('GET', '/me');
+        r = await fetch('/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user.value.trim(), password: pass.value }) });
       } catch (err) {
-        sessionStorage.removeItem(TOKEN_KEY);
-        throw err.status === 401 ? new Error('That token is not valid (wrong, expired or revoked).') : err;
+        throw new Error('cannot reach the HES API: ' + err.message);
       }
-      if (!location.hash || location.hash === '#/login') go(APP.home);
-      start();
+      try { data = await r.json(); } catch (err) { /* not JSON */ }
+      if (!r.ok) {
+        pass.value = '';
+        pass.focus();
+        throw new Error(data && typeof data.detail === 'string' ? data.detail[0].toUpperCase() + data.detail.slice(1) + '.'
+          : 'Sign-in failed (' + r.status + ').');
+      }
+      sessionStorage.setItem(TOKEN_KEY, data.token);
+      me = await api('GET', '/me');
+      afterSignIn();
     });
   } },
-    h('div', { class: 'login-brand' }, h('span', { class: 'brand-mark' }, icon('meter')),
-      h('div', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Wintek HES'),
-        h('span', { class: 'brand-sub' }, 'Smart Meter Head-End System'))),
-    h('h2', {}, 'Sign in'),
-    h('p', { class: 'muted small' }, 'Paste your API token. It is kept for this browser tab only. ',
-      'Tokens come from ', h('code', {}, 'hes_cli.py add-token NAME --role viewer|operator|admin'), '.'),
-    field('API token', input), h('div', { class: 'actions' }, btn), box);
-  login.replaceChildren(h('div', {}, form, h('div', { class: 'login-foot' }, 'WINTEK SOLUTIONS')));
-  input.focus();
+    loginBrand(), h('h2', {}, 'Sign in'),
+    field('User name', user), field('Password', pass), h('div', { class: 'actions' }, btn), box,
+    h('p', { class: 'muted small' }, 'You stay signed in in this browser tab until you sign out, for at most 12 hours ',
+      '(8 hours without using the page). Forgot your password? Ask an administrator to reset it.'));
+  showLoginCard(form);
+  user.focus();
+}
+
+function afterSignIn() {
+  if (me.must_change_password) { renderChangePassword(true); return; }
+  if (!location.hash || location.hash === '#/login') go(APP.home);
+  start();
+}
+
+// A form to change the signed-in user's own password. forced: shown instead of the app
+// (an admin set the password); otherwise inside a dialog.
+function passwordForm(forced, done) {
+  const cur = h('input', { type: 'password', autocomplete: 'current-password', required: true });
+  const nw = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: 10 });
+  const again = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: 10 });
+  const box = msgBox();
+  const btn = h('button', { type: 'submit', class: 'primary' }, icon('key', 'sm'), 'Change password');
+  const form = h('form', { class: forced ? 'login-card' : '', onsubmit: e => {
+    e.preventDefault();
+    run(btn, box, async () => {
+      if (nw.value !== again.value) throw new Error('The two new passwords differ.');
+      const r = await api('POST', '/me/password', { current_password: cur.value, new_password: nw.value });
+      done(r);
+    });
+  } },
+    forced ? loginBrand() : null,
+    h('h2', {}, forced ? 'Choose a new password' : 'Change password'),
+    forced ? h('p', { class: 'muted small' }, 'Your password was set by an administrator: choose your own before you go on.') : null,
+    field(forced ? 'Password you were given' : 'Current password', cur),
+    field('New password (at least 10 characters)', nw), field('New password again', again),
+    h('div', { class: 'actions' },
+      forced ? null : h('button', { type: 'button', onclick: () => $('dialog').close() }, 'Cancel'), btn), box,
+    h('p', { class: 'muted small' }, 'Use a long password you use nowhere else; a few unrelated words work well. ',
+      'Your other sign-ins end; this one stays.'),
+    forced ? h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => signOut() }, 'Sign out')) : null);
+  return [form, cur];
+}
+function renderChangePassword() {
+  const [form, cur] = passwordForm(true, () => {
+    me.must_change_password = false;
+    toast('Password changed.', 'ok');
+    afterSignIn();
+  });
+  showLoginCard(form);
+  cur.focus();
+}
+function changePasswordDialog() {
+  const dlg = $('dialog');
+  const [form, cur] = passwordForm(false, r => {
+    dlg.close();
+    toast('Password changed.' + (r.other_sessions_ended ? ` ${plural(r.other_sessions_ended, 'other sign-in')} ended.` : ''), 'ok');
+  });
+  dlg.replaceChildren(form);
+  dlg.showModal();
+  cur.focus();
 }
 
 // ------------------------------------------------------------------ OBIS names (GET /names)
@@ -802,7 +881,7 @@ async function downloadCsv(button, path, params, filename) {
       r = await fetch(path + qs({ ...params, format: 'csv' }),
         { headers: { Authorization: 'Bearer ' + sessionStorage.getItem(TOKEN_KEY) } });
     } catch (e) { throw new Error('cannot reach the HES API: ' + e.message); }
-    if (r.status === 401) { signOut('Your token is no longer valid (expired or revoked): sign in again.'); return; }
+    if (r.status === 401) { signOut('You were signed out: sign in again.'); return; }
     if (!r.ok) {
       let msg = r.statusText;
       try { const d = await r.json(); if (d.detail !== undefined) msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail); } catch (e) { /* not JSON */ }
@@ -1080,8 +1159,12 @@ function resultToast(r, verb = 'queued') {
 async function start() {
   $('login').hidden = true;
   $('app').hidden = false;
-  $('who').textContent = me.name;
+  $('who').textContent = me.display_name || me.name;
   $('role').textContent = me.role;
+  $('who').title = me.kind === 'user'
+    ? `Signed in as ${me.name}` + (me.expires_at ? ` until ${fmtTime(me.expires_at)} at the latest` : '')
+    : `API token ${me.name}`;
+  $('chpw').hidden = me.kind !== 'user';
   window.removeEventListener('hashchange', route);
   window.addEventListener('hashchange', route);
   route();
@@ -1101,5 +1184,5 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderLogin(e.status === 401 ? 'Sign in again.' : e.message);
     return;
   }
-  start();
+  afterSignIn();
 });

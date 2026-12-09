@@ -105,7 +105,7 @@ if not DB:
 else:
     import psycopg
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "user_sessions", "users", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -426,6 +426,93 @@ else:
     with psycopg.connect(DB) as c:
         acts = [r[0] for r in c.execute("SELECT action FROM audit_log WHERE action IN ('set-name', 'unset-name') AND ok")]
     check("set-name / unset-name audited", acts.count("set-name") == 3 and acts.count("unset-name") == 3, acts)
+
+    # ---------------- users (username + password sign-in) ----------------
+    def run_pw(password, *argv):
+        old = sys.stdin
+        sys.stdin = io.StringIO(password + "\n")
+        try:
+            return run(*argv, "--password-stdin")
+        finally:
+            sys.stdin = old
+
+    code, out, _ = run_pw("first-admin-pw", "add-user", "Root", "--role", "admin", "--display-name", "First Admin")
+    check("add-user: the first admin, name stored in lower case", code == 0 and "user root (admin) added" in out, out)
+    with psycopg.connect(DB) as c:
+        ph, mc, dn = c.execute("SELECT password_hash, must_change_password, display_name FROM users WHERE username = 'root'").fetchone()
+    check("only a salted scrypt hash of the password is stored",
+          ph.startswith("scrypt$") and "first-admin-pw" not in ph and hes_cli.verify_password("first-admin-pw", ph)
+          and not hes_cli.verify_password("first-admin-px", ph) and mc is False and dn == "First Admin")
+    check("same password, different hash (salt)", hes_cli.hash_password("abcdefghijk") != hes_cli.hash_password("abcdefghijk"))
+    check("password rules: short, the user name -> refused",
+          run_pw("short", "add-user", "ann", "--role", "viewer")[0] == 2
+          and run_pw("annannannann", "add-user", "annannannann", "--role", "viewer")[0] == 2)
+    check("bad user name refused", run_pw("good-password-1", "add-user", "bad name", "--role", "viewer")[0] == 2)
+    check("duplicate user refused (any case)", run_pw("good-password-1", "add-user", "ROOT", "--role", "viewer")[0] == 2)
+    check("user name of an existing token refused, and token name of a user",
+          run_pw("good-password-1", "add-user", "grafana", "--role", "viewer")[0] == 2
+          and run("add-token", "root", "--role", "viewer")[0] == 2)
+    check("add-user --must-change", run_pw("operator-pw-1", "add-user", "ann", "--role", "operator", "--must-change")[0] == 0)
+    check("set-user --role / --display-name", run("set-user", "ann", "--role", "viewer", "--display-name", "Ann B")[0] == 0)
+    check("the last admin cannot be demoted or disabled",
+          run("set-user", "root", "--role", "viewer")[0] == 2 and run("set-user", "root", "--disable")[0] == 2)
+    with psycopg.connect(DB, autocommit=True) as c:
+        r = hes_cli.login_user(c, "ann", "operator-pw-1", "10.0.0.1", "test")
+        check("login_user: a session token, must change password",
+              r["token"].startswith("hesu_") and r["role"] == "viewer" and r["must_change_password"] is True)
+        sh = c.execute("SELECT token_hash FROM user_sessions WHERE session_id = %s", (r["session_id"],)).fetchone()[0]
+        check("only the SHA-256 of the session token is stored", bytes(sh) == hes_cli.hash_token(r["token"]))
+        for _ in range(4):
+            try:
+                hes_cli.login_user(c, "ann", "wrong-password")
+            except hes_cli.LoginRefused as e:
+                last = e.reason
+        check("4 wrong passwords: refused, not locked", last == "bad")
+        try:
+            hes_cli.login_user(c, "ann", "wrong-password")
+        except hes_cli.LoginRefused as e:
+            last = e.reason
+        check("5th wrong password locks the account", last == "locked")
+        try:
+            hes_cli.login_user(c, "ann", "operator-pw-1"); last = "ok"
+        except hes_cli.LoginRefused as e:
+            last = e.reason
+        check("locked: even the right password is refused", last == "locked")
+    code, out, _ = run("list", "users")
+    check("list users: state locked, one session", code == 0 and "locked" in out and "root" in out, out)
+    check("set-user --unlock", run("set-user", "ann", "--unlock")[0] == 0)
+    with psycopg.connect(DB, autocommit=True) as c:
+        check("unlocked: the right password works", hes_cli.login_user(c, "ann", "operator-pw-1")["username"] == "ann")
+        n_open = c.execute("SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL").fetchone()[0]
+    code, out, _ = run_pw("new-password-22", "set-password", "ann")
+    check("set-password ends the user's sessions", code == 0 and f"{n_open} session(s) ended" in out, out)
+    with psycopg.connect(DB, autocommit=True) as c:
+        try:
+            hes_cli.login_user(c, "ann", "operator-pw-1"); last = "ok"
+        except hes_cli.LoginRefused as e:
+            last = e.reason
+        check("old password refused after set-password", last == "bad")
+        hes_cli.login_user(c, "ann", "new-password-22")
+    check("revoke-sessions", "1 session(s) of ann ended" in run("revoke-sessions", "ann")[1])
+    check("set-user --disable", run("set-user", "ann", "--disable")[0] == 0)
+    with psycopg.connect(DB, autocommit=True) as c:
+        try:
+            hes_cli.login_user(c, "ann", "new-password-22"); last = "ok"
+        except hes_cli.LoginRefused as e:
+            last = e.reason
+        check("disabled: the right password is refused like a wrong one", last == "bad")
+        try:
+            hes_cli.login_user(c, "nobody", "whatever-pass"); last = "ok"
+        except hes_cli.LoginRefused as e:
+            last = (e.reason, str(e))
+        check("unknown user: the same answer", last == ("bad", "wrong user name or password"))
+        rows = c.execute("""SELECT action, target, details::text FROM audit_log
+                            WHERE action IN ('add-user', 'set-user', 'set-password', 'revoke-sessions')
+                            ORDER BY ts""").fetchall()
+    text = " ".join(r[2] or "" for r in rows)
+    check("user changes audited, passwords never",
+          [r[0] for r in rows].count("add-user") == 2 and ("set-password", "ann") in [(r[0], r[1]) for r in rows]
+          and '"state": "disabled"' in text and "pw" not in text.replace("password_stdin", ""), rows)
 
 ok = all(results)
 print(f"\nALL {len(results)} PASSED" if ok else "\nFAILED")
