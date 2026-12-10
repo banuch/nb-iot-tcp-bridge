@@ -803,7 +803,12 @@ def main():
         check("profile failed 3 times: the next read skips it, registers only, no new failure",
               fails() == 3 and j4b[1] == "done" and j4b[2].get("profile_skipped") == "1.0.94.91.99.255"
               and j4b[2]["read"] == 3, (fails(), j4b))
-        conn.execute("UPDATE meter_events SET ts = ts - interval '25 hours' WHERE kind = 'instant_profile_failed'")
+        # older copies, then the originals out: on a hypertable an UPDATE of ts cannot cross a chunk edge
+        conn.execute("""INSERT INTO meter_events (ts, meter_id, kind, severity, message, job_id, data)
+                        SELECT ts - interval '25 hours', meter_id, kind, severity, message, job_id, data
+                        FROM meter_events WHERE kind = 'instant_profile_failed' AND ts > now() - interval '1 hour'""")
+        conn.execute("""DELETE FROM meter_events WHERE kind = 'instant_profile_failed'
+                        AND ts > now() - interval '1 hour'""")
         cli("enqueue", "M1", "instant")
         service("--once").run_once()
         j4c = inst_jobs()[-1]
