@@ -98,8 +98,13 @@ class DlmsWorker:
             self.open_device(device)
 
     def open_device(self, device):
-        """Router handshake: OPEN line out, {"status":"ok"} line back."""
-        self.sock.sendall((json.dumps({"type": "OPEN", "deviceId": device}) + "\n").encode())
+        """Router handshake: OPEN line out, {"status":"ok"} line back. With args.epoch (the
+        HES lease epoch) a newer lease takes the device over from an older session."""
+        msg = {"type": "OPEN", "deviceId": device}
+        epoch = getattr(self.args, "epoch", None)
+        if epoch:
+            msg["epoch"] = int(epoch)
+        self.sock.sendall((json.dumps(msg) + "\n").encode())
         self.wait = 15
         deadline = time.monotonic() + self.wait
         buf = bytearray()

@@ -1327,6 +1327,40 @@ def main():
               and f":{other.pid}:" in ex8[0][0]["owner"]
               and len(q(conn, "SELECT 1 FROM meter_log WHERE meter_id = %s", mid8)) >= before, (done, ex8))
         FAULTS.set()
+        # a stalled (not killed) worker: after its lease the next claim takes the board over in the
+        # broker (higher epoch); the stalled worker finds its link gone and its lease lost, stores nothing
+        FAULTS.set(("stall", VOLT_ATTR2, 1, 12))
+        cli("enqueue", "M8", "events")
+        other = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, "hes_service.py"), "--db", DB, "--router", f"127.0.0.1:{ROUTER_PORT}",
+             "--broker-status", f"http://127.0.0.1:{STATUS_PORT}", "--meter-tz", TZ, "--workers", "1",
+             "--frame-timeout", "60", "--lease-ttl", "6", "--once"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and not (ev8() and ev8()[0][1] == "running" and ev8()[0][3]):
+            time.sleep(0.2)
+        stalled = ev8()[0]
+        epoch8 = q(conn, "SELECT epoch FROM meter_leases WHERE meter_id = %s", mid8)[0][0]
+        time.sleep(7.5)                         # the stalled worker's lease (6 s) is over
+        lost0 = len(q(conn, "SELECT 1 FROM meter_events WHERE meter_id = %s AND kind = 'lease_lost'", mid8))
+        service("--once", "--first-frame-timeout", "30").run_once()
+        done = ev8()[0]
+        try:
+            other.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            other.kill()
+        lost = q(conn, "SELECT message FROM meter_events WHERE meter_id = %s AND kind = 'lease_lost' "
+                       "ORDER BY event_id", mid8)[lost0:]
+        broker_log.flush()
+        broker_log.seek(0)
+        took = f"DEV8: epoch {epoch8 + 1} takes over the session of epoch {epoch8}" in broker_log.read()
+        broker_log.seek(0, 2)
+        check("broker epoch: a newer lease takes the board over from a stalled worker's session",
+              stalled[1] == "running" and f":{other.pid}:" in (stalled[3] or "") and took, (stalled, epoch8, took))
+        check("broker epoch: the job is done once by the new visit; the stalled worker loses its lease, stores nothing",
+              done[0] == stalled[0] and done[1] == "done" and done[2] == 0 and len(lost) == 1
+              and other.returncode is not None, (done, lost, other.returncode))
+        FAULTS.set()
         cli("enqueue", "M8", "events")           # M8 has the new power rows too: bring it up to date
         service("--once").run_once()
 

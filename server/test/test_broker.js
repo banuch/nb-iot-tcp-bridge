@@ -178,8 +178,33 @@ function eventStream() {
   // ---- idle timeout frees the device
   check(`router: idle client closed after ${IDLE_MS} ms`, await waitClose(r1.sock, IDLE_MS + 1500));
   await sleep(100);
-  const r2 = await routerOpen('DEV1');
+  let r2 = await routerOpen('DEV1');
   check('router: device free again after idle close', r2.status === 'ok');
+
+  // ---- epoch: a newer HES lease takes the device over from an older session
+  const openEpoch = (epoch, payload) => routerOpen('DEV1', payload,
+    JSON.stringify({ type: 'OPEN', deviceId: 'DEV1', epoch }) + '\n');
+  check('epoch: a session without an epoch is never taken over -> "busy"',
+    (await openEpoch(5)).reason === 'busy' && !r2.closed());
+  r2.sock.destroy();
+  await sleep(150);
+  const e3 = await openEpoch(3);
+  check('epoch: OPEN with epoch 3 ok', e3.status === 'ok');
+  check('epoch: a lower epoch -> "busy", the session stays', (await openEpoch(2)).reason === 'busy' && !e3.closed());
+  check('epoch: an OPEN without epoch -> "busy"', (await routerOpen('DEV1')).reason === 'busy' && !e3.closed());
+  check('epoch: not a non-negative integer -> "bad_request"',
+    (await openEpoch(-1)).reason === 'bad_request' && (await openEpoch('7')).reason === 'bad_request');
+  const se = (await getJson('/devices')).find((d) => d.deviceId === 'DEV1');
+  check('/devices: the session shows its epoch', se.session && se.session.epoch === 3);
+  const e4 = await openEpoch(4, SNRM);
+  await sleep(300);
+  check('epoch: a higher epoch takes the device over, the old session is closed',
+    e4.status === 'ok' && await waitClose(e3.sock, 1000));
+  check('epoch: the new session reaches the meter', e4.data().equals(UA));
+  const e4b = await openEpoch(4);
+  check('epoch: the same epoch takes over too (the lease holder logging in again)',
+    e4b.status === 'ok' && await waitClose(e4.sock, 1000));
+  r2 = e4b;
 
   // ---- device drop closes the client
   dev.sock.destroy();
