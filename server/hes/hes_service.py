@@ -890,7 +890,8 @@ class Service:
     @staticmethod
     def describe(kind, r):
         if kind == "instant":
-            via = f" via {r['via']}" if r.get("via") else ""
+            via = (f" via {r['via']}" if r.get("via")
+                   else f", profile {r['profile_skipped']} resting" if r.get("profile_skipped") else "")
             ec = r.get("event_check")
             chk = (f", event check {len(ec['changed'])}/{ec['logs']} changed" if ec else "")
             return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}{chk}"
@@ -1350,7 +1351,31 @@ class Service:
                        f"the meter reports serial {serial}, registered as {m['serial']}", job["job_id"],
                        {"meter_serial": serial, "registered": m["serial"]})
 
+    # An instant profile that failed this often lately is not asked for on every visit:
+    # registers are read straight away, and the profile is tried again once a day.
+    PROFILE_FAILS, PROFILE_FAIL_DAYS, PROFILE_RETRY_H = 3, 7, 24
+
+    def instant_profile_resting(self, conn, m):
+        """True when the meter's instant profile failed PROFILE_FAILS times in the last
+        PROFILE_FAIL_DAYS days, the last failure under PROFILE_RETRY_H hours ago, and no
+        instant read went through it since. Only failures of this profile count (a model
+        given another profile starts afresh)."""
+        r = conn.execute(
+            """SELECT count(*) AS n, max(ts) AS last FROM meter_events
+               WHERE meter_id = %s AND kind = 'instant_profile_failed' AND message LIKE %s
+                 AND ts > now() - %s * interval '1 day'""",
+            (m["meter_id"], m["instant_profile"].replace("%", "") + ":%", self.PROFILE_FAIL_DAYS)).fetchone()
+        if r["n"] < self.PROFILE_FAILS or r["last"] < datetime.now(timezone.utc) - timedelta(hours=self.PROFILE_RETRY_H):
+            return False
+        return not conn.execute(
+            """SELECT 1 FROM jobs WHERE meter_id = %s AND kind = 'instant' AND finished_at > %s
+                 AND result->>'via' = %s LIMIT 1""", (m["meter_id"], r["last"], m["instant_profile"])).fetchone()
+
     def read_instant_any(self, conn, w, m, objects):
+        if m.get("instant_profile") and self.instant_profile_resting(conn, m):
+            result = self.read_instant(w, m, objects)
+            result["profile_skipped"] = m["instant_profile"]
+            return result
         if m.get("instant_profile"):
             try:
                 result = self.retrying(w, lambda: self.read_instant_profile(w, m))
