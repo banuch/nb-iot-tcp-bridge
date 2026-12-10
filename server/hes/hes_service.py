@@ -23,7 +23,9 @@ the token (jobs.lease_token); every change to them checks the lease in the same
 transaction (fencing), so a worker whose lease expired (stalled, cut off) changes
 nothing and ends its visit (a lease_lost event). An expired lease is taken over by the
 next claim (epoch + 1, a lease_expired warning) and its jobs run again. At start the
-service frees the leases of earlier processes on this host that no longer run.
+service frees the leases of earlier processes on this host that no longer run. The
+broker OPEN carries the lease epoch: a newer lease takes the board over from a session
+of an older one (whose worker then finds its link closed and its lease gone).
 
 Results: readings (value or value_text + unit as the meter reports it),
 load_profile (one row per capture period, upsert, gap-fill from the last stored
@@ -915,6 +917,7 @@ class Service:
                                client=m["client_sap"], server=m["server_addr"], auth=m["auth"],
                                password=m["password"], timeout=self.cfg.frame_timeout,
                                first_timeout=self.cfg.first_frame_timeout,
+                               epoch=m["_lease"]["epoch"],      # the broker lets a newer lease take over
                                trace=False, verbose=False)
         w = ObisReader(args)
         w.trace_sink = rec

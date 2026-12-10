@@ -20,10 +20,18 @@
 //  DLMS clients reach a meter in one of two ways:
 //
 //  1. Router port (ROUTER_PORT, default 4100) -- one port for all devices:
-//       client -> {"type":"OPEN","deviceId":".."}\n
+//       client -> {"type":"OPEN","deviceId":"..","epoch":n}\n     (epoch optional)
 //       broker -> {"status":"ok"}\n                then raw bytes both ways
 //              or {"status":"error","reason":"unknown|offline|busy|bad_request"}\n + close
 //     One session per device: while a client is attached, others get "busy".
+//     epoch (a positive integer: the HES lease epoch of the meter) lets the
+//     newer lease holder take the device over: an OPEN whose epoch is at least
+//     the attached router session's epoch closes that session and takes its
+//     place (a worker whose lease expired must not keep the board); a lower
+//     epoch gets "busy". Only the attached session's epoch counts (a meter
+//     added again on the board starts its epochs from 1). Sessions without an
+//     epoch (obis_reader, tools, legacy port) are never taken over, and an
+//     OPEN without one gets "busy" as before.
 //
 //  2. Legacy per-device port (optional "localPort" in devices.json), e.g.
 //     127.0.0.1:4059 for Gurux Director. Raw HDLC from the first byte. The
@@ -46,7 +54,8 @@
 //    GET /devices  -> [{deviceId, online, since, peer, lastSeen, session}, ...]
 //    GET /events   -> newline-delimited JSON stream of events:
 //                     device_online, device_offline, device_rejected,
-//                     session_open, session_close, config_reload, config_error
+//                     session_open, session_close, session_takeover,
+//                     config_reload, config_error
 //
 //  devices.json is reloaded when it changes (or on SIGHUP): new devices are
 //  added, removed ones disconnected, legacy ports opened / closed. A bad file
@@ -106,7 +115,7 @@ function loadDevices() {
 let devices = loadDevices();
 
 // deviceId -> { dev, peer, since, lastSeen, client, session }
-//   session = { via: 'router'|'legacy', peer, since, up, down } while a client is attached
+//   session = { via: 'router'|'legacy', peer, since, up, down, epoch } while a client is attached
 const links = {};
 const newLink = () => ({ dev: null, peer: null, since: null, lastSeen: null, client: null, session: null });
 for (const id of Object.keys(devices)) links[id] = newLink();
@@ -257,10 +266,10 @@ function dropClient(id, reason) {
 
 // Attach socket c (already past any OPEN line) as the device's client; `rest`
 // holds bytes that arrived after the OPEN line and go to the meter.
-function attachClient(id, c, via, rest) {
+function attachClient(id, c, via, rest, epoch) {
   const link = links[id];
   const peer = `[${c.remoteAddress}]:${c.remotePort}`;
-  const session = { via, peer, since: new Date().toISOString(), up: 0, down: 0 };
+  const session = { via, peer, since: new Date().toISOString(), up: 0, down: 0, epoch: epoch || null };
   const started = Date.now();
   link.client = c;
   link.session = session;
@@ -268,8 +277,8 @@ function attachClient(id, c, via, rest) {
   if (CLIENT_IDLE_MS > 0) {
     c.setTimeout(CLIENT_IDLE_MS, () => { log(`${id}: client idle ${CLIENT_IDLE_MS} ms - closing`); c.destroy(); });
   }
-  log(`${id}: client connected via ${via} ${peer}`);
-  emit('session_open', { deviceId: id, via, peer });
+  log(`${id}: client connected via ${via} ${peer}${epoch ? ` epoch ${epoch}` : ''}`);
+  emit('session_open', epoch ? { deviceId: id, via, peer, epoch } : { deviceId: id, via, peer });
   const toMeter = (d) => {
     if (LOG_FRAMES) log(`${id} client->meter ${d.length} B: ${hex(d)}`);
     if (link.dev) { link.dev.write(d); session.up += d.length; }
@@ -306,12 +315,26 @@ if (ROUTER_PORT > 0) net.createServer((c) => {
     try { msg = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch { msg = {}; }
     const id = msg && msg.deviceId;
     if (!msg || msg.type !== 'OPEN' || typeof id !== 'string') return routerReply(c, 'error', 'bad_request');
+    const epoch = msg.epoch === undefined || msg.epoch === null ? 0 : msg.epoch;
+    if (!Number.isSafeInteger(epoch) || epoch < 0) return routerReply(c, 'error', 'bad_request');
     if (!has(links, id)) return routerReply(c, 'error', 'unknown');
     const link = links[id];
     if (!link.dev) { log(`${id}: router client refused - device offline`); return routerReply(c, 'error', 'offline'); }
-    if (link.client) { log(`${id}: router client refused - busy (${link.session.via})`); return routerReply(c, 'error', 'busy'); }
+    if (link.client) {
+      const old = link.session;
+      if (!(epoch && old.via === 'router' && old.epoch && epoch >= old.epoch)) {
+        log(`${id}: router client refused - busy (${old.via})`);
+        return routerReply(c, 'error', 'busy');
+      }
+      log(`${id}: epoch ${epoch} takes over the session of epoch ${old.epoch} ${old.peer}`);
+      emit('session_takeover', { deviceId: id, epoch, old_epoch: old.epoch, old_peer: old.peer });
+      const prev = link.client;
+      link.client = null;
+      link.session = null;
+      prev.destroy();
+    }
     c.write(JSON.stringify({ status: 'ok' }) + '\n');
-    attachClient(id, c, 'router', buf.subarray(nl + 1));
+    attachClient(id, c, 'router', buf.subarray(nl + 1), epoch);
   };
   c.on('data', onOpen);
 }).listen(ROUTER_PORT, CLIENT_HOST, () => log(`router: DLMS clients on ${CLIENT_HOST}:${ROUTER_PORT}`));
@@ -398,7 +421,7 @@ function deviceStatus(id) {
   const l = links[id];
   return {
     deviceId: id, online: !!l.dev, since: l.since, peer: l.peer, lastSeen: l.lastSeen,
-    session: l.session ? { via: l.session.via, since: l.session.since } : null,
+    session: l.session ? { via: l.session.via, since: l.session.since, epoch: l.session.epoch } : null,
     boot: l.boot || null,
     modem: l.modem || null,
   };
