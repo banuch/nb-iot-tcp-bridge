@@ -1271,6 +1271,56 @@ def main():
         check("keeper: renews a live lease; marks lost one past --max-visit or expired",
               renewed and too_long and expired, (renewed, too_long, expired))
         service("--once").run_once()
+        # claim: candidates from the jobs side and meters.online; this process's newer view wins
+        def claim_once(sv):
+            with sv.connect_db() as sconn:
+                v = sv.claim(sconn, "test")
+                if isinstance(v, dict):         # put it back for the next case
+                    sv.requeue_busy(sconn, v["meter"], v["jobs"], "test")
+                    sconn.execute("UPDATE jobs SET due_at = now() WHERE meter_id = %s AND status = 'queued'",
+                                  (mid7,))
+                    sv.release_lease(sconn, v["meter"])
+                    sv.linked.discard(mid7)     # (the worker does this when its link is closed)
+                return v if not isinstance(v, dict) else v["meter"]["serial"]
+        cli("enqueue", "M7", "instant")
+        sv = service()
+        sv.online = {"DEV7"}
+        conn.execute("UPDATE meters SET online = false WHERE serial = 'M7'")
+        c_dboff = claim_once(sv)
+        sv.queue_link("DEV7", True)
+        c_pendon = claim_once(sv)
+        sv.pending_links.clear()
+        conn.execute("UPDATE meters SET online = true WHERE serial = 'M7'")
+        c_on = claim_once(sv)
+        sv.online = {"DEV7", "DEV1"}
+        sv.queue_link("DEV7", False)
+        c_pendoff = claim_once(sv)
+        sv.pending_links.clear()
+        sv.online = {"DEV1"}
+        c_memoff = claim_once(sv)
+        check("claim: database offline not claimed; an online not yet written is; online is; "
+              "an offline not yet written is not; offline in this process (other boards online) is not",
+              (c_dboff, c_pendon, c_on, c_pendoff, c_memoff) == (None, "M7", "M7", None, None),
+              (c_dboff, c_pendon, c_on, c_pendoff, c_memoff))
+        service("--once").run_once()
+        # one scheduler: the process holding the advisory lock; another takes over when it ends
+        a_, b_ = service(), service()
+        ca, cb = a_.connect_db(), b_.connect_db()
+        lead = (a_.try_leader(ca), b_.try_leader(cb), a_.try_leader(ca))
+        cli("enqueue", "M7", "instant")
+        jid = ijob7()[0]
+        conn.execute("UPDATE jobs SET status = 'running', lease_token = NULL WHERE job_id = %s", (jid,))
+        service("--once").run_once()            # not the leader: no scheduler pass, the orphan stays
+        nonleader = q(conn, "SELECT status FROM jobs WHERE job_id = %s", jid)[0][0]
+        ca.close()
+        took = b_.try_leader(cb)
+        cb.close()
+        service("--once").run_once()            # leader now: requeues the orphan, then runs it
+        leader = q(conn, "SELECT status FROM jobs WHERE job_id = %s", jid)[0][0]
+        check("scheduler lock: one holder; a --once run without it skips the scheduler pass; "
+              "freed when the holder's session ends",
+              lead == (True, False, True) and nonleader == "running" and took and leader == "done",
+              (lead, nonleader, took, leader))
         # restart on this host: leases of processes that no longer run are freed at once, live ones kept
         host = socket.gethostname()
         sv = service()

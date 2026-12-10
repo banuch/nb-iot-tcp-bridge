@@ -11,6 +11,8 @@ One process with:
                          instant every 4 h after the last one, profile daily at 00:30
                          spread over 3 h); requeues 'running' jobs whose visit lost
                          its lease
+  * scheduler, prune and offline warnings run in one process only: the one holding
+    the scheduler advisory lock (others take over when it stops)
   * N worker threads   - claim a METER (all its due jobs), open one DLMS association
                          through the broker router port, check the clock, run the
                          jobs (clock -> instant -> profile), then any of the meter's
@@ -91,6 +93,7 @@ import http.client
 import json
 import logging
 import os
+import random
 import re
 import signal
 import socket
@@ -223,6 +226,8 @@ def pid_alive(pid):
     return True
 
 
+CLAIM_TRIES = 20                                             # picks per claim skipped as offline here
+SCHEDULER_LOCK = 0x4845535F53434844                          # pg advisory lock: one scheduler ("HES_SCHD")
 LATE_ROUNDS = 3                                              # late-job rounds per visit
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "tariff": 5, "objects": 6}
 FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
@@ -804,29 +809,43 @@ class Service:
                 conn = None
 
     # ------------------------------------------------------------ queue
+    CLAIM_SQL = """
+        SELECT j.meter_id, m.device_id FROM jobs j
+          JOIN meters m ON m.meter_id = j.meter_id
+          JOIN devices d ON d.device_id = m.device_id
+         WHERE j.status = 'queued' AND j.due_at <= now()
+           AND m.enabled AND d.enabled
+           AND (m.online OR m.device_id = ANY(%(pend_on)s))     -- online, or online not yet written
+           AND NOT m.device_id = ANY(%(skip)s)                  -- offline, not yet written
+           AND NOT m.meter_id = ANY(%(linked)s)                 -- a worker is still closing its link
+           AND NOT EXISTS (SELECT 1 FROM meter_leases l WHERE l.meter_id = m.meter_id
+                           AND l.expires_at > now())
+         ORDER BY j.priority DESC, j.due_at
+         LIMIT 1 FOR UPDATE OF m SKIP LOCKED"""
+
     def claim(self, conn, worker_id):
         """Lock one online meter with due jobs and mark all of them running.
-        Returns a visit dict, None when nothing is claimable, or 'retry' on a lost race."""
+        Returns a visit dict, None when nothing is claimable, or 'retry' on a lost race.
+        The candidate comes from the jobs side (index jobs_ready: priority, due time) and
+        meters.online; the arrays sent are only the few boards whose online change is not
+        written yet (flush_links). A pick whose board this process sees offline is skipped."""
         with self.lock:
-            online = list(self.online)
+            online = set(self.online)
             linked = list(self.linked)
+            pend_on = [d for d, v in self.pending_links.items() if v[0]]
+            skip = [d for d, v in self.pending_links.items() if not v[0]]
         if not online:
             return None
         with conn.transaction():
-            row = conn.execute(
-                """SELECT m.meter_id FROM meters m JOIN devices d USING (device_id)
-                   WHERE m.enabled AND d.enabled AND m.device_id = ANY(%s)
-                     AND NOT m.meter_id = ANY(%s)       -- a worker is still closing its link
-                     AND EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id
-                                 AND j.status = 'queued' AND j.due_at <= now())
-                     AND NOT EXISTS (SELECT 1 FROM meter_leases l WHERE l.meter_id = m.meter_id
-                                     AND l.expires_at > now())
-                   ORDER BY (SELECT max(j.priority) FROM jobs j WHERE j.meter_id = m.meter_id
-                               AND j.status = 'queued' AND j.due_at <= now()) DESC,
-                            (SELECT min(j.due_at) FROM jobs j WHERE j.meter_id = m.meter_id
-                               AND j.status = 'queued' AND j.due_at <= now())
-                   LIMIT 1 FOR UPDATE OF m SKIP LOCKED""", (online, linked)).fetchone()
-            if not row:
+            for _ in range(CLAIM_TRIES):
+                row = conn.execute(self.CLAIM_SQL, {"pend_on": pend_on, "skip": skip,
+                                                    "linked": linked}).fetchone()
+                if not row:
+                    return None
+                if row["device_id"] in online:
+                    break
+                skip.append(row["device_id"])          # offline here, not in the database yet
+            else:
                 return None
             mid = row["meter_id"]
             # New statement, new snapshot: a lease committed since the query above shows here.
@@ -2038,7 +2057,8 @@ class Service:
                 if conn is None or conn.closed:
                     conn = self.connect_db()
                 visit = self.claim(conn, wid)
-                if visit == "retry":
+                if visit == "retry":            # lost a race for a meter: let the winner commit
+                    self.stop.wait(random.uniform(0.02, 0.2))
                     continue
                 if visit is None:
                     if self.cfg.once:
@@ -2114,13 +2134,28 @@ class Service:
                         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""",
                      (state, socket.gethostname(), os.getpid(), int(self.cfg.schedule_every), self.cfg.workers))
 
+    @staticmethod
+    def try_leader(conn):
+        """The scheduler lock (session-level advisory lock, held while conn lives): only
+        the process holding it schedules, requeues, warns of offline boards and prunes."""
+        return conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (SCHEDULER_LOCK,)).fetchone()["ok"]
+
     def scheduler(self):
         conn = None
         next_prune = 0.0
+        leader = False
         while not self.stop.is_set():
             try:
                 if conn is None or conn.closed:
                     conn = self.connect_db()
+                    leader = False
+                if not leader:
+                    leader = self.try_leader(conn)
+                    if leader:
+                        log.info("scheduler: this process schedules (holds the scheduler lock)")
+                if not leader:
+                    self.stop.wait(self.cfg.schedule_every)
+                    continue
                 self.schedule(conn)
                 self.check_offline(conn)
                 self.heartbeat(conn)
@@ -2129,8 +2164,12 @@ class Service:
                     next_prune = time.monotonic() + self.cfg.prune_every * 3600
             except psycopg.Error as e:
                 log.error("scheduler: database error: %s", e)
+                if conn is not None:
+                    conn.close()        # a new session: the lock is gone with the old one
                 conn = None
             self.stop.wait(self.cfg.schedule_every)
+        if conn is not None:
+            conn.close()                # frees the scheduler lock for another process
 
     def check_schema(self):
         with self.connect_db() as conn:
@@ -2146,12 +2185,15 @@ class Service:
         """One scheduler pass, then run every claimable job and return."""
         self.check_schema()
         with self.connect_db() as conn:
-            self.schedule(conn)
-            if self.cfg.prune_every > 0:
-                self.prune(conn)
+            leader = self.try_leader(conn)      # another running service schedules otherwise
+            if leader:
+                self.schedule(conn)
+                if self.cfg.prune_every > 0:
+                    self.prune(conn)
             online = self.fetch_devices()
             self.sync_online(conn, online)
-            self.check_offline(conn)
+            if leader:
+                self.check_offline(conn)
         log.info("once: %d device(s) online", len(online))
         threads = [threading.Thread(target=self.worker, args=(i,), daemon=True) for i in range(self.cfg.workers)]
         for t in threads:
