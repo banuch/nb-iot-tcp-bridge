@@ -1732,7 +1732,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                     if sn not in ids:
                         unknown.append(sn)
                         continue
-                    job_id = hes_cli.enqueue_job(conn, ids[sn], body.kind, params, "api", p.name, batch)
+                    job_id = hes_cli.enqueue_job(conn, ids[sn], body.kind, params, "api", p.name, batch,
+                                                 priority=hes_cli.PRIORITY_BULK)
                     if job_id:
                         queued.append({"serial": sn, "job_id": job_id})
                         hes_cli.audit(conn, p.name, "api", "enqueue", sn,
@@ -1800,7 +1801,8 @@ def create_app(db_url, tz="Asia/Kolkata", pool_size=10, devices_file=None, stats
                 for job_id, mid, serial, kind, params, status in rows:
                     if status not in ("failed", "cancelled"):
                         continue
-                    new_id = hes_cli.enqueue_job(conn, mid, kind, params or {}, "api", p.name, batch)
+                    new_id = hes_cli.enqueue_job(conn, mid, kind, params or {}, "api", p.name, batch,
+                                                  priority=hes_cli.PRIORITY_BULK)
                     if new_id:
                         queued.append({"job_id": job_id, "new_job_id": new_id, "serial": serial})
                         hes_cli.audit(conn, p.name, "api", "retry", serial,
