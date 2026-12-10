@@ -57,7 +57,7 @@ def q(conn, sql, *args):
 
 with psycopg.connect(DB, autocommit=True) as c:
     for t in ("meter_log_state", "meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "user_sessions", "users", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups",
-              "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects", "meter_models",
+              "meter_events", "clock_checks", "load_profile", "readings", "meter_leases", "meters", "model_objects", "meter_models",
               "devices", "schema_meta"):
         c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -134,7 +134,7 @@ app = hes_api.create_app(DB, tz="Asia/Kolkata", devices_file=DEVFILE)
 with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
     # ---------------------------------------------------------------- auth
     r = client.get("/health")
-    check("health: no token needed, schema 21", r.status_code == 200 and r.json() == {"ok": True, "schema": 21}, r.text)
+    check("health: no token needed, schema 22", r.status_code == 200 and r.json() == {"ok": True, "schema": 22}, r.text)
     r = client.get("/meters")
     check("no token: 401 with WWW-Authenticate", r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer")
     check("wrong token: 401", client.get("/meters", headers=H("hes_nope")).status_code == 401)

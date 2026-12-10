@@ -972,4 +972,21 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '21') ON CONFLICT (key) DO UPDATE SET value = '21';
+-- ---- v22: a lease per meter (= per board: one meter per board) ------------------------
+-- A worker claims a meter by taking its lease: a token that only it holds while
+-- expires_at is in the future (--lease-ttl, renewed while the visit runs). Its jobs
+-- run with jobs.lease_token = that token, and every change to them checks the lease
+-- first (fencing): a worker whose lease expired (stalled, cut off) changes nothing.
+-- epoch counts the leases of the meter (the broker uses it to cut an older session).
+-- A released lease keeps its row (owner NULL, expired), so epoch keeps counting.
+CREATE TABLE IF NOT EXISTS meter_leases (
+  meter_id    bigint PRIMARY KEY REFERENCES meters ON DELETE CASCADE,
+  owner       text,                           -- host:pid:worker, NULL once released
+  token       uuid NOT NULL,
+  epoch       bigint NOT NULL DEFAULT 1,
+  acquired_at timestamptz NOT NULL DEFAULT now(),
+  expires_at  timestamptz NOT NULL
+);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_token uuid;
+
+INSERT INTO schema_meta VALUES ('version', '22') ON CONFLICT (key) DO UPDATE SET value = '22';

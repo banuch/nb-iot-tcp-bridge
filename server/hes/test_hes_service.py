@@ -339,7 +339,7 @@ def main():
     logging.basicConfig(level=logging.WARNING, format="      %(levelname)s %(message)s")
     logging.getLogger("hes").setLevel(os.environ.get("HES_TEST_LOG", "WARNING"))
     with psycopg.connect(DB, autocommit=True) as c:
-        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "user_sessions", "users", "api_tokens", "meter_traces", "meter_group_members", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
+        for t in ("meter_tariff", "obis_names", "meter_nameplate", "meter_log", "event_codes", "billing_current", "meter_scalers", "meter_profile_columns", "meter_objects", "audit_log", "user_sessions", "users", "api_tokens", "meter_traces", "meter_group_members", "meter_leases", "jobs", "schedules", "meter_groups", "meter_events", "clock_checks", "load_profile", "readings", "meters", "model_objects",
                   "meter_models", "devices", "schema_meta"):
             c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
 
@@ -512,6 +512,7 @@ def main():
               len(visits) == 1 and sorted(j["kind"] for j in visits[0]["jobs"]) == ["instant", "profile"],
               got)
         conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE status = 'running'")
+        svc.release_lease(conn, visits[0]["meter"])     # what the worker does when a visit ends
 
         # ---- running service: board comes online -> its waiting jobs run first
         check("--once runs leave no service heartbeat",
@@ -910,6 +911,8 @@ def main():
             got = sv.claim(sconn, "test")
             held = mid7 in sv.linked
             sconn.execute("UPDATE jobs SET status = 'cancelled' WHERE meter_id = %s AND status = 'running'", (mid7,))
+            if isinstance(got, dict):
+                sv.release_lease(sconn, got["meter"])
         check("meter with an open link not claimable; a claim marks it linked",
               blocked is None and isinstance(got, dict) and got["meter"]["serial"] == "M7" and held, (blocked, got))
         s1 = service("--once")
@@ -1189,6 +1192,141 @@ def main():
                          WHERE m.serial = 'M7' AND j.kind = 'clock' ORDER BY j.job_id DESC LIMIT 1""")
         check("late job: a read asked for during the visit runs in it (one login)",
               clk == [("done",)] and logins == [1, "asked"], (clk, logins))
+        # ---- leases: a visit holds its meter's lease; every job change checks it (fencing)
+        lease7 = lambda: q(conn, """SELECT owner, epoch, expires_at > now(), token FROM meter_leases
+                                    WHERE meter_id = %s""", mid7)  # noqa: E731
+        ev7 = lambda kind: q(conn, "SELECT message, data FROM meter_events WHERE meter_id = %s AND kind = %s "
+                                   "ORDER BY event_id", mid7, kind)  # noqa: E731
+        check("lease: a finished visit leaves its lease released (owner cleared, expired), epoch counted",
+              lease7() and lease7()[0][0] is None and lease7()[0][2] is False and lease7()[0][1] >= 1, lease7())
+        # another worker takes the meter over while this one reads: its commit changes nothing
+        sv = service("--once")
+        read0 = sv.read_instant_any
+
+        def read_then_taken(*a):
+            r = read0(*a)
+            conn.execute("""WITH l AS (UPDATE meter_leases SET token = gen_random_uuid(), owner = 'otherhost:1:w0',
+                                              epoch = epoch + 1, expires_at = now() + interval '1 hour'
+                                           WHERE meter_id = %s RETURNING token)
+                            UPDATE jobs SET lease_token = l.token FROM l
+                            WHERE jobs.meter_id = %s AND jobs.status = 'running'""", (mid7, mid7))
+            return r
+        sv.read_instant_any = read_then_taken
+        n_read = q(conn, "SELECT count(*) FROM readings WHERE meter_id = %s", mid7)[0][0]
+        cli("enqueue", "M7", "instant")
+        sv.run_once()
+        jl = ijob7()
+        check("fencing: a visit whose lease was taken over stores nothing and leaves the job alone",
+              jl[1] == "running" and q(conn, "SELECT count(*) FROM readings WHERE meter_id = %s", mid7)[0][0] == n_read
+              and len(ev7("lease_lost")) == 1 and lease7()[0][0] == "otherhost:1:w0" and lease7()[0][2],
+              (jl[:2], ev7("lease_lost"), lease7()))
+        service("--once").run_once()
+        check("fencing: a meter with a live lease of another worker is not claimed", ijob7()[1] == "running", ijob7()[:2])
+        epoch0 = lease7()[0][1]
+        conn.execute("UPDATE meter_leases SET expires_at = now() - interval '1 second' WHERE meter_id = %s", (mid7,))
+        service("--once").run_once()
+        ex = ev7("lease_expired")
+        # (the --once run's scheduler pass requeues the job first, the claim then takes the lease over)
+        check("takeover: an expired lease is taken over (epoch + 1, lease_expired), its job runs again",
+              ijob7()[1] == "done" and len(ex) == 1 and ex[0][1]["owner"] == "otherhost:1:w0"
+              and lease7()[0][1] == epoch0 + 1, (ijob7()[:2], ex, lease7()))
+        # the scheduler requeues running jobs whose lease expired (the meter may be offline: no claim)
+        sv = service()
+        sv.online = {"DEV7"}
+        cli("enqueue", "M7", "instant")
+        with sv.connect_db() as sconn:
+            v = sv.claim(sconn, "test")
+            sconn.execute("UPDATE meter_leases SET expires_at = now() - interval '1 second' WHERE meter_id = %s",
+                          (mid7,))
+            sv.schedule(sconn)
+        jl = ijob7()
+        check("scheduler: a running job without a live lease is requeued (job_requeued)",
+              isinstance(v, dict) and jl[1] == "queued"
+              and q(conn, "SELECT error FROM jobs WHERE job_id = %s", jl[0])[0][0] == "requeued: its visit lost the lease"
+              and any("lost the lease" in e[0] for e in q(conn, "SELECT message FROM meter_events WHERE job_id = %s "
+                                                                "AND kind = 'job_requeued'", jl[0])), jl[:2])
+        service("--once").run_once()
+        # keeper: renews this process's leases; one it cannot renew, or a visit past --max-visit, is lost
+        sv = service("--lease-ttl", "120")
+        sv.online = {"DEV7"}
+        cli("enqueue", "M7", "instant")
+        with sv.connect_db() as sconn:
+            v = sv.claim(sconn, "test")
+            tok = v["meter"]["_lease"]["token"]
+            sconn.execute("UPDATE meter_leases SET expires_at = now() + interval '5 seconds' WHERE meter_id = %s",
+                          (mid7,))
+            sv.renew_leases(sconn)
+            renewed = q(conn, "SELECT expires_at > now() + interval '100 seconds' FROM meter_leases "
+                              "WHERE meter_id = %s", mid7)[0][0] and tok not in sv.lost
+            sv.leases[tok]["t0"] -= 3601
+            sv.renew_leases(sconn)
+            too_long = tok in sv.lost
+            sv.lost.clear()
+            sv.leases[tok]["t0"] += 3601
+            sconn.execute("UPDATE meter_leases SET expires_at = now() - interval '1 second' WHERE meter_id = %s",
+                          (mid7,))
+            sv.renew_leases(sconn)
+            expired = tok in sv.lost
+            sv.release_lease(sconn, v["meter"])
+        check("keeper: renews a live lease; marks lost one past --max-visit or expired",
+              renewed and too_long and expired, (renewed, too_long, expired))
+        service("--once").run_once()
+        # restart on this host: leases of processes that no longer run are freed at once, live ones kept
+        host = socket.gethostname()
+        sv = service()
+        sv.online = {"DEV7", "DEV1"}
+        cli("enqueue", "M7", "instant")
+        cli("enqueue", "M1", "instant")
+        with sv.connect_db() as sconn:
+            dead = sv.claim(sconn, f"{host}:999999:w0")
+            alive = sv.claim(sconn, f"{host}:{os.getppid()}:w0")
+            sv.free_dead_leases(sconn)
+        live = {r[0]: r[1] for r in q(conn, """SELECT m.serial, l.expires_at > now() FROM meter_leases l
+                                              JOIN meters m USING (meter_id) WHERE m.serial IN ('M1', 'M7')""")}
+        check("restart: a lease of a stopped process on this host is freed, a running one's kept",
+              isinstance(dead, dict) and isinstance(alive, dict) and {dead["meter"]["serial"], alive["meter"]["serial"]}
+              == {"M1", "M7"} and live[dead["meter"]["serial"]] is False and live[alive["meter"]["serial"]] is True,
+              (live, dead and dead["meter"]["serial"]))
+        with sv.connect_db() as sconn:
+            sv.release_lease(sconn, alive["meter"])
+        service("--once").run_once()
+        # kill -9 a second service process mid-visit: nothing committed twice, the meter free after the lease
+        FAULTS.set(("stall", VOLT_ATTR2, 1, 8))
+        cli("enqueue", "M8", "events")
+        other = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, "hes_service.py"), "--db", DB, "--router", f"127.0.0.1:{ROUTER_PORT}",
+             "--broker-status", f"http://127.0.0.1:{STATUS_PORT}", "--meter-tz", TZ, "--workers", "1",
+             "--frame-timeout", "60", "--lease-ttl", "6", "--once"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ev8 = lambda: q(conn, """SELECT j.job_id, j.status, j.attempts, l.owner FROM jobs j
+                                 LEFT JOIN meter_leases l ON l.meter_id = j.meter_id AND l.token = j.lease_token
+                                 WHERE j.meter_id = %s AND j.kind = 'events' ORDER BY j.job_id DESC LIMIT 1""", mid8)  # noqa: E731
+        end = time.monotonic() + 15
+        while time.monotonic() < end and not (ev8() and ev8()[0][1] == "running" and ev8()[0][3]):
+            time.sleep(0.2)
+        running = ev8()[0]
+        t_claim = time.monotonic()
+        time.sleep(1.5)
+        other.kill()
+        other.wait()
+        sv = service()
+        sv.online = {"DEV8"}
+        with sv.connect_db() as sconn:
+            blocked = sv.claim(sconn, "test")
+        check("kill -9 mid-visit: the job stays running under the dead worker's live lease, meter not claimable",
+              running[1] == "running" and f":{other.pid}:" in (running[3] or "") and blocked is None,
+              (running, blocked))
+        time.sleep(max(0.0, t_claim + 7 - time.monotonic()))
+        before = len(q(conn, "SELECT 1 FROM meter_log WHERE meter_id = %s", mid8))
+        service("--once").run_once()
+        done = ev8()[0]
+        ex8 = q(conn, "SELECT data FROM meter_events WHERE meter_id = %s AND kind = 'lease_expired' "
+                      "ORDER BY event_id DESC LIMIT 1", mid8)
+        check("kill -9 mid-visit: after the lease the next claim takes over and the job is done once",
+              done[0] == running[0] and done[1] == "done" and done[2] == 0 and ex8
+              and f":{other.pid}:" in ex8[0][0]["owner"]
+              and len(q(conn, "SELECT 1 FROM meter_log WHERE meter_id = %s", mid8)) >= before, (done, ex8))
+        FAULTS.set()
         cli("enqueue", "M8", "events")           # M8 has the new power rows too: bring it up to date
         service("--once").run_once()
 
