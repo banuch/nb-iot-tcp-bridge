@@ -1126,6 +1126,23 @@ def main():
         cli("enqueue", "M7", "instant")
         service("--once", "--no-event-check").run_once()
         check("--no-event-check: instant jobs skip the check", "event_check" not in ijob7()[2], ijob7()[2])
+        sched7 = lambda: conn.execute("""INSERT INTO jobs (meter_id, kind, source, requested_by)
+                                         VALUES (%s, 'instant', 'schedule', 'scheduler')""", (mid7,))  # noqa: E731
+        sched7()
+        service("--once").run_once()
+        check("--event-check-every: a scheduled instant job skips a check made less than 12 h ago",
+              ijob7()[1] == "done" and "event_check" not in ijob7()[2], ijob7()[2])
+        conn.execute("UPDATE meter_log_state SET checked_at = now() - interval '13 hours' WHERE meter_id = %s", (mid7,))
+        sched7()
+        service("--once").run_once()
+        check("--event-check-every: a scheduled instant job checks when the last check is older",
+              ijob7()[2].get("event_check", {}).get("logs") == 2, ijob7()[2])
+        sched7()
+        service("--once", "--event-check-every", "0").run_once()
+        check("--event-check-every 0: every instant job checks", "event_check" in ijob7()[2], ijob7()[2])
+        cli("enqueue", "M7", "instant")
+        service("--once").run_once()
+        check("--event-check-every: an interactive instant job always checks", "event_check" in ijob7()[2], ijob7()[2])
         cli("enqueue", "M8", "events")           # M8 has the new power rows too: bring it up to date
         service("--once").run_once()
 
