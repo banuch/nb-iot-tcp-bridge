@@ -38,8 +38,10 @@ Event logs: an 'events' job (default schedule events-weekly) reads the model's I
 event logs (0.0.99.98.x, read group 'events') whole into meter_log, skipping rows
 already stored; a new event whose code has an alarm severity (event_codes) raises a
 meter_alarm event, except on the first read of a log (its history).
-Event check: each instant job also reads the time of each log's newest entry (capture
-time, attribute 5, of the log's code register 0.0.96.11.x). A log whose time differs from
+Event check: an instant job also reads the time of each log's newest entry (capture
+time, attribute 5, of the log's code register 0.0.96.11.x) when the meter's last check
+is older than --event-check-every hours (12), and always when the job is interactive
+(priority 10: "read now"). A log whose time differs from
 its bookmark (meter_log_state) gets an 'events' job for that log only, source
 'event_check', run in the same visit; the bookmark moves when its rows are stored.
 --no-event-check turns it off. (Entry reads are not used: the AVON meter's entry count
@@ -100,7 +102,7 @@ from gurux_dlms.objects import GXDLMSActionSchedule, GXDLMSActivityCalendar, GXD
 from dlms_worker import DeviceUnavailable, LinkError  # noqa: E402
 from obis_reader import READ_PLAN, Entry, ObisReader  # noqa: E402
 
-from hes_cli import NAMEPLATE_LABELS, SERIAL_OBIS, SUPPORTED_CLASSES  # noqa: E402
+from hes_cli import NAMEPLATE_LABELS, PRIORITY_INTERACTIVE, SERIAL_OBIS, SUPPORTED_CLASSES  # noqa: E402
 
 log = logging.getLogger("hes")
 
@@ -812,7 +814,7 @@ class Service:
                 t = time.monotonic()
                 if job["kind"] == "instant":
                     result = self.read_instant_any(conn, w, m, objects)
-                    if getattr(self.cfg, "event_check", True):
+                    if self.event_check_due(conn, m, job):
                         result.update(self.read_event_times(conn, w, m, objects))
                 elif job["kind"] == "profile":
                     result = self.read_profile(w, m, objects, job["params"] or {})
@@ -1594,6 +1596,19 @@ class Service:
             return None
         return ts
 
+    def event_check_due(self, conn, m, job):
+        """Whether this instant job runs the event check: always for an interactive job
+        (priority >= 10: "read now" shows new alarms at once), else when the meter's oldest
+        log check is older than --event-check-every hours (0 = every instant job)."""
+        if not getattr(self.cfg, "event_check", True):
+            return False
+        every = getattr(self.cfg, "event_check_every", 0)
+        if not every or (job.get("priority") or 0) >= PRIORITY_INTERACTIVE:
+            return True
+        row = conn.execute("""SELECT min(checked_at) < now() - %s * interval '1 hour' AS due, count(*) AS n
+                              FROM meter_log_state WHERE meter_id = %s""", (every, m["meter_id"])).fetchone()
+        return not row["n"] or bool(row["due"])
+
     def read_event_times(self, conn, w, m, objects):
         """Event check: the capture time of each enabled event log's code register
         (0.0.96.11.x, attribute 5) = the time of the log's newest entry. Compared with the
@@ -1995,7 +2010,10 @@ def build_parser():
                    help="delete audit log rows (CLI / API changes) older than this (365, 0 = keep)")
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
     p.add_argument("--no-event-check", dest="event_check", action="store_false",
-                   help="do not read the event logs' newest-entry times with each instant job")
+                   help="do not read the event logs' newest-entry times with instant jobs")
+    p.add_argument("--event-check-every", type=float, default=12,
+                   help="hours between event checks of a meter; interactive instant jobs always check "
+                        "(12, 0 = with every instant job)")
     p.add_argument("--join-after", type=float, default=0.75,
                    help="an interval schedule's job (instant-4h) is created early, after this share of its "
                         "period, when the meter has another job due now: it runs in that visit (0.75, 1 = off)")
