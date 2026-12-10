@@ -556,8 +556,39 @@ def main():
         hb = q(conn, "SELECT value::jsonb->>'state' FROM schema_meta WHERE key = 'service'")
         check("stopped service records the stop", hb == [("stopped",)], hb)
 
-        # ---- retention
+        # ---- batched row inserts: load_profile in batches of PROFILE_BATCH, readings in one statement
         mid = q(conn, "SELECT meter_id FROM meters WHERE serial = 'M1'")[0][0]
+        BOB = "0.0.98.1.9.255"
+        t_b = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        prow = lambda i: (t_b + timedelta(days=i), mid, BOB, {"1.0.1.8.0.255": i * 1.5}, {"1.0.1.8.0.255": "Wh"})  # noqa: E731
+        bsv = service()
+        saved, hes_service.PROFILE_BATCH = hes_service.PROFILE_BATCH, 2
+        try:
+            with bsv.connect_db() as sc:
+                res1 = {"_profile": [prow(0)], "rows": 1}
+                bsv.store(sc, {"meter_id": mid}, {"job_id": None}, res1)
+                res2 = {"_profile": [prow(0), prow(1), prow(2), prow(2), prow(3), prow(4)], "rows": 6,
+                        "_billing": {BOB}, "_readings": [(t_b, mid, "9.9.9.9.9.1", 7, None, "Wh"),
+                                                         (t_b, mid, "9.9.9.9.9.2", 2.5, None, "W"),
+                                                         (t_b, mid, "9.9.9.9.9.3", None, "abc", None)]}
+                bsv.store(sc, {"meter_id": mid}, {"job_id": None}, res2)
+        finally:
+            hes_service.PROFILE_BATCH = saved
+        bp = [r[0] for r in q(conn, """SELECT e.data->>'billing_date' FROM meter_events e
+                                       WHERE e.meter_id = %s AND e.kind = 'billing_period'
+                                         AND e.data->>'profile' = %s ORDER BY e.event_id""", mid, BOB)]
+        stored_p = q(conn, "SELECT count(*), sum((vals->>'1.0.1.8.0.255')::float) FROM load_profile "
+                           "WHERE meter_id = %s AND profile_obis = %s", mid, BOB)[0]
+        rd = q(conn, "SELECT obis, value, value_text FROM readings WHERE meter_id = %s AND obis LIKE '9.9.9.9.9.%%' "
+                     "ORDER BY obis", mid)
+        check("batched inserts: profile rows across batches, a repeated and an old row skipped, "
+              "one billing event per new row in order; readings with int, float and text values",
+              res2["rows"] == 4 and res2["rows_received"] == 6 and stored_p == (5, 15.0)
+              and bp == [(t_b + timedelta(days=i)).isoformat() for i in (0, 1, 2, 3, 4)][1:]
+              and rd == [("9.9.9.9.9.1", 7.0, None), ("9.9.9.9.9.2", 2.5, None), ("9.9.9.9.9.3", None, "abc")],
+              (res2.get("rows"), stored_p, bp, rd))
+
+        # ---- retention
         conn.execute("""INSERT INTO jobs (meter_id, kind, status, finished_at)
                         VALUES (%s, 'clock', 'done', now() - interval '40 days')""", (mid,))
         conn.execute("""INSERT INTO meter_events (ts, meter_id, kind, message)
