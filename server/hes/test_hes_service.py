@@ -517,7 +517,7 @@ def main():
         # ---- running service: board comes online -> its waiting jobs run first
         check("--once runs leave no service heartbeat",
               not q(conn, "SELECT 1 FROM schema_meta WHERE key = 'service'"))
-        svc = service("--link-events")
+        svc = service("--link-events", "--link-debounce", "1", "--link-flush", "0.3")
         th = threading.Thread(target=svc.run, daemon=True)
         th.start()
         time.sleep(1.5)
@@ -1533,6 +1533,41 @@ def main():
               q(conn, "SELECT now() - last_seen_at < interval '1 minute' FROM meters WHERE serial = 'M1'")[0][0])
         conn.execute("UPDATE meters SET online = true WHERE serial IN ('M1', 'M2')")
 
+        # ---- link writes: debounced and batched (an idle board relinks every few minutes)
+        lsv = service("--link-events", "--link-debounce", "30")
+        on12 = lambda: dict(q(conn, "SELECT serial, online FROM meters WHERE serial IN ('M1', 'M2')"))  # noqa: E731
+        seen1 = lambda: q(conn, "SELECT last_seen_at FROM meters WHERE serial = 'M1'")[0][0]  # noqa: E731
+        linkev = lambda: len(q(conn, "SELECT 1 FROM meter_events e JOIN meters m USING (meter_id) "  # noqa: E731
+                                     "WHERE m.serial IN ('M1', 'M2') AND e.kind IN ('online', 'offline')"))
+        ev0 = linkev()
+        conn.execute("UPDATE meters SET last_seen_at = now() - interval '5 minutes' WHERE serial = 'M1'")
+        with lsv.connect_db() as sc:
+            lsv.queue_link("DEV1", False)
+            n_off = lsv.flush_links(sc)
+            still = on12()["M1"]
+            lsv.queue_link("DEV1", True)                # back within the debounce: a relink
+            n_on = lsv.flush_links(sc)
+        check("link debounce: an offline shorter than --link-debounce is not written; the relink only "
+              "refreshes last_seen_at, no online / offline event",
+              n_off == 0 and still is True and n_on == 1 and on12()["M1"] is True and linkev() == ev0
+              and datetime.now(timezone.utc) - seen1() < timedelta(minutes=1), (n_off, still, n_on, linkev() - ev0))
+        with lsv.connect_db() as sc:
+            lsv.queue_link("DEV1", False)
+            lsv.queue_link("DEV2", False)
+            t_off = lsv.pending_links["DEV1"][1]
+            n_early = lsv.flush_links(sc)
+            n_late = lsv.flush_links(sc, time.monotonic() + 31)
+        check("link debounce: an offline that lasted --link-debounce is written, both boards in one flush, "
+              "last seen = the event time",
+              n_early == 0 and n_late == 2 and on12() == {"M1": False, "M2": False} and seen1() == t_off
+              and linkev() == ev0 + 2 and not lsv.pending_links, (n_early, n_late, on12(), seen1(), t_off))
+        with lsv.connect_db() as sc:
+            lsv.queue_link("DEV1", True)
+            lsv.queue_link("DEV2", True)
+            n = lsv.flush_links(sc)
+        check("link writes: online is written at the next flush (batched)",
+              n == 2 and on12() == {"M1": True, "M2": True} and linkev() == ev0 + 4, (n, on12()))
+
         # ---- boards: modem identity (IMEI, IP, ICCID) from the login
         dev = lambda d: q(conn, "SELECT imei, ip_addr, iccid, modem_seen_at IS NOT NULL FROM devices "  # noqa: E731
                                 "WHERE device_id = %s", d)[0]
@@ -1561,6 +1596,13 @@ def main():
         with svc.connect_db() as sc:
             svc.board_modem(sc, "NO_SUCH_BOARD", {"imei": IMEI})
         check("modem: an unknown board is ignored", True)
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "DEV1", {"imei": IMEI2, "ip": "2405:203::22", "iccid": "89910000000000000002"})
+        conn.execute("UPDATE devices SET modem_seen_at = now() - interval '1 hour' WHERE device_id = 'DEV1'")
+        with svc.connect_db() as sc:
+            svc.board_modem(sc, "DEV1", {"imei": IMEI2, "ip": "2405:203::22", "iccid": "89910000000000000002"})
+        check("modem: the same identity again (an idle relink) writes nothing",
+              q(conn, "SELECT modem_seen_at < now() - interval '30 minutes' FROM devices WHERE device_id = 'DEV1'")[0][0])
 
         code, out = cli("readings", "M1")
         check("cli readings: kWh display, drift and profile summary",
