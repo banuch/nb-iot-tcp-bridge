@@ -33,7 +33,7 @@ its scaler_profile (1.0.94.91.3.255); a refused profile falls back to the regist
 (instant_profile_failed event). Profile column lists and register scalers are
 cached per meter in the database (meter_profile_columns, meter_scalers) and read
 again after --layout-max-age-days, after an objects job or hes_cli.py forget-layout.
-Event logs: an 'events' job (default schedule events-daily) reads the model's IS 15959
+Event logs: an 'events' job (default schedule events-weekly) reads the model's IS 15959
 event logs (0.0.99.98.x, read group 'events') whole into meter_log, skipping rows
 already stored; a new event whose code has an alarm severity (event_codes) raises a
 meter_alarm event, except on the first read of a log (its history).
@@ -171,7 +171,7 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
@@ -274,6 +274,7 @@ class Service:
         self.online = set()
         self.modems = {}            # deviceId -> modem identity, from /devices
         self.linked = set()          # meter_ids whose DLMS link a worker still holds
+        self.offline_at = {}         # deviceId -> time.monotonic() of its last device_offline event
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -367,10 +368,12 @@ class Service:
                         self.set_online(conn, dev, True)
                         self.board_boot(conn, dev, ev.get("boot"))
                         self.board_modem(conn, dev, ev.get("modem"))
-                        self.bump(conn, dev)
+                        if self.back_from_outage(dev):
+                            self.bump(conn, dev)
                     elif ev.get("type") == "device_offline" and dev:
                         with self.lock:
                             self.online.discard(dev)
+                            self.offline_at[dev] = time.monotonic()
                         self.set_online(conn, dev, False)
             except Exception as e:
                 if self.stop.is_set():
@@ -390,10 +393,23 @@ class Service:
                 if c is not None:
                     c.close()
 
+    def back_from_outage(self, device_id, now=None):
+        """A device_online event that ends an outage: the board was offline at least
+        --bump-after-offline minutes, or this service did not see it go (just started).
+        Boards also relink every few minutes when idle: those events move no jobs, so
+        backoffs and busy retries keep their times."""
+        with self.lock:
+            went = self.offline_at.pop(device_id, None)
+        if went is None:
+            return True
+        now = time.monotonic() if now is None else now
+        return now - went >= getattr(self.cfg, "bump_after_offline", 10) * 60
+
     def bump(self, conn, device_id):
-        """Device online: its waiting jobs run now and first."""
-        n = conn.execute("""UPDATE jobs SET priority = 1, due_at = least(due_at, now())
-                            WHERE status = 'queued'
+        """Device back online: its waiting jobs run now. Their priority stays: the claim
+        orders by it, so on-demand reads still go before scheduled ones."""
+        n = conn.execute("""UPDATE jobs SET due_at = now()
+                            WHERE status = 'queued' AND due_at > now()
                               AND meter_id IN (SELECT meter_id FROM meters WHERE device_id = %s)""",
                          (device_id,)).rowcount
         if n:
@@ -661,7 +677,7 @@ class Service:
             return
         self.read_failed(conn, m, "link_error", "warning", error, jobs[0]["job_id"] if len(jobs) == 1 else None)
         failed = conn.execute(
-            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s, priority = 0,
+            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s,
                  status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
                  finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
                  due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
@@ -874,7 +890,8 @@ class Service:
     @staticmethod
     def describe(kind, r):
         if kind == "instant":
-            via = f" via {r['via']}" if r.get("via") else ""
+            via = (f" via {r['via']}" if r.get("via")
+                   else f", profile {r['profile_skipped']} resting" if r.get("profile_skipped") else "")
             ec = r.get("event_check")
             chk = (f", event check {len(ec['changed'])}/{ec['logs']} changed" if ec else "")
             return f"instant {r['read']}/{r['read'] + len(r['errors'])}{via}{chk}"
@@ -1334,7 +1351,31 @@ class Service:
                        f"the meter reports serial {serial}, registered as {m['serial']}", job["job_id"],
                        {"meter_serial": serial, "registered": m["serial"]})
 
+    # An instant profile that failed this often lately is not asked for on every visit:
+    # registers are read straight away, and the profile is tried again once a day.
+    PROFILE_FAILS, PROFILE_FAIL_DAYS, PROFILE_RETRY_H = 3, 7, 24
+
+    def instant_profile_resting(self, conn, m):
+        """True when the meter's instant profile failed PROFILE_FAILS times in the last
+        PROFILE_FAIL_DAYS days, the last failure under PROFILE_RETRY_H hours ago, and no
+        instant read went through it since. Only failures of this profile count (a model
+        given another profile starts afresh)."""
+        r = conn.execute(
+            """SELECT count(*) AS n, max(ts) AS last FROM meter_events
+               WHERE meter_id = %s AND kind = 'instant_profile_failed' AND message LIKE %s
+                 AND ts > now() - %s * interval '1 day'""",
+            (m["meter_id"], m["instant_profile"].replace("%", "") + ":%", self.PROFILE_FAIL_DAYS)).fetchone()
+        if r["n"] < self.PROFILE_FAILS or r["last"] < datetime.now(timezone.utc) - timedelta(hours=self.PROFILE_RETRY_H):
+            return False
+        return not conn.execute(
+            """SELECT 1 FROM jobs WHERE meter_id = %s AND kind = 'instant' AND finished_at > %s
+                 AND result->>'via' = %s LIMIT 1""", (m["meter_id"], r["last"], m["instant_profile"])).fetchone()
+
     def read_instant_any(self, conn, w, m, objects):
+        if m.get("instant_profile") and self.instant_profile_resting(conn, m):
+            result = self.read_instant(w, m, objects)
+            result["profile_skipped"] = m["instant_profile"]
+            return result
         if m.get("instant_profile"):
             try:
                 result = self.retrying(w, lambda: self.read_instant_profile(w, m))
@@ -1478,16 +1519,12 @@ class Service:
                     if ok or fresh:
                         break
                     log.info("meter %s: %s columns changed, reading them again", m["serial"], o["obis"])
-                # the meter's own entry count (attribute 7), next to the rows it sent: the AVON
-                # meter's count does not always match, kept in the job result to compare
-                try:
-                    in_use = w.read_attribute(e.obj, 7)
-                except GXDLMSException:
-                    in_use = None
-                return e, cols, in_use
+                # no attribute 7 (entries in use): one more round trip per log, kept only to
+                # compare with the rows sent, and the AVON meter's count did not always match
+                return e, cols
 
             try:
-                e, cols, in_use = self.retrying(w, fetch)
+                e, cols = self.retrying(w, fetch)
                 keys = [obj.logicalName if co.attributeIndex == 2 else f"{obj.logicalName}:{co.attributeIndex}"
                         for obj, co in cols]
                 ci = next((i for i, (obj, _) in enumerate(cols) if obj.logicalName.startswith(EVENT_CODE)), 1)
@@ -1507,7 +1544,7 @@ class Service:
                         vals[k] = num if text is None else text
                     rows.append((ts, o["obis"], int(code), vals, units))
                 logs.append(o["obis"])
-                detail[o["obis"]] = {"rows": len(e.obj.buffer), "entries_in_use": in_use}
+                detail[o["obis"]] = {"rows": len(e.obj.buffer)}
             except LinkError:
                 raise
             except GXDLMSException as ex:
@@ -1900,6 +1937,9 @@ def build_parser():
     p.add_argument("--busy-retry", type=float, default=5, help="minutes before retrying a busy meter (5)")
     p.add_argument("--schedule-every", type=float, default=60, help="seconds between scheduler passes (60)")
     p.add_argument("--poll", type=float, default=2, help="seconds an idle worker waits before looking again (2)")
+    p.add_argument("--bump-after-offline", type=float, default=10,
+                   help="minutes a board must have been offline for its waiting jobs to run as it comes back"
+                        " (10); shorter gaps are idle relinks")
     p.add_argument("--clock-jump", type=float, default=60,
                    help="seconds the meter clock offset may change between two checks before a "
                         "clock_jump event and the rows in between are marked uncertain (60, 0 = off)")

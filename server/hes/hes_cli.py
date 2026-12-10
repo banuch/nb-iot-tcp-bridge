@@ -712,7 +712,7 @@ def add_meter(conn, serial, fields, device_id=None, source="unknown", requested_
     for kind in ("nameplate", "tariff"):
         if conn.execute("""SELECT 1 FROM model_objects WHERE model = %s AND read_group = %s AND enabled
                            LIMIT 1""", (fields["model"], kind)).fetchone():
-            enqueue_job(conn, mid, kind, {}, source, requested_by)
+            enqueue_job(conn, mid, kind, {}, source, requested_by, priority=PRIORITY_BULK)
     return mid
 
 
@@ -1035,19 +1035,25 @@ def ack_events(conn, actor, event_ids=None, note=None, **filters):
     return sorted(rows)
 
 
-def enqueue_job(conn, meter_id, kind, params, source, requested_by, batch_id=None):
+# Job priorities: the claim takes the meter with the highest due priority first.
+PRIORITY_INTERACTIVE = 10     # one meter read asked for now (page, API, CLI)
+PRIORITY_BULK = 5             # reads of many meters at once, retries, first reads of a new meter
+# (an event-check follow-up runs at 5; scheduled jobs take their schedule's priority, default 0)
+
+
+def enqueue_job(conn, meter_id, kind, params, source, requested_by, batch_id=None, priority=PRIORITY_INTERACTIVE):
     """Queue a read now. Returns the job id, or None when one is already running.
     An already queued job of the kind is moved to now instead of adding a second one
-    (and joins batch_id when one is given)."""
+    (and joins batch_id when one is given); its priority only goes up."""
     row = conn.execute(
         """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by, batch_id)
-           VALUES (%s, %s, %s, 1, %s, %s, %s)
+           VALUES (%s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT (meter_id, kind) WHERE status IN ('queued', 'running')
-           DO UPDATE SET due_at = now(), priority = 1, params = EXCLUDED.params,
+           DO UPDATE SET due_at = now(), priority = greatest(jobs.priority, EXCLUDED.priority), params = EXCLUDED.params,
                          source = EXCLUDED.source, requested_by = EXCLUDED.requested_by,
                          batch_id = coalesce(EXCLUDED.batch_id, jobs.batch_id)
              WHERE jobs.status = 'queued'
-           RETURNING job_id""", (meter_id, kind, json.dumps(params), source, requested_by, batch_id)).fetchone()
+           RETURNING job_id""", (meter_id, kind, json.dumps(params), priority, source, requested_by, batch_id)).fetchone()
     return row[0] if row else None
 
 

@@ -530,8 +530,15 @@ def main():
         while time.monotonic() < end and not all(v[0] == "done" for v in jobs_of(conn, "M3").values()):
             time.sleep(0.3)
         j3 = jobs_of(conn, "M3")
-        check("device online event: M3 jobs moved up and done",
-              all(v[0] == "done" and v[3] == 1 for v in j3.values()), j3)
+        check("device online event: M3 jobs run now, their priority kept",
+              all(v[0] == "done" and v[3] == 0 for v in j3.values()), j3)
+        t0 = time.monotonic()
+        with svc.lock:
+            svc.offline_at["DEVX"] = t0 - 60
+            svc.offline_at["DEVY"] = t0 - 601
+        check("bump: an idle relink (1 min offline) moves no jobs, 10 min offline does, unknown does",
+              (svc.back_from_outage("DEVX", t0), svc.back_from_outage("DEVY", t0), svc.back_from_outage("DEVZ", t0))
+              == (False, True, True) and "DEVX" not in svc.offline_at, svc.offline_at)
         st = q(conn, "SELECT online, read_status, last_seen_at IS NOT NULL FROM meters WHERE serial = 'M3'")[0]
         check("M3 status: online, read ok, seen", st == (True, "ok", True), st)
         dev3.close()
@@ -570,7 +577,7 @@ def main():
         for i in (7, 8, 9):
             assert cli("add-device", f"SD{i}", "--secret", "secret-sched")[0] == 0
             assert cli("add-meter", f"S{i}", "--model", "FAKE", "--device", f"SD{i}")[0] == 0
-        for name in ("instant-4h", "profile-daily", "events-daily"):
+        for name in ("instant-4h", "profile-daily", "events-weekly"):
             assert cli("set-schedule", name, "--disable")[0] == 0
         assert cli("add-group", "G1")[0] == 0
         assert cli("group-add", "G1", "S7", "S8")[0] == 0
@@ -785,6 +792,23 @@ def main():
                         WHERE m.serial = 'M1' AND e.kind = 'instant_profile_failed'""")
         check("profile refused: registers read instead, instant_profile_failed event",
               j4[1] == "done" and j4[2].get("via") is None and j4[2]["read"] == 3 and len(ev) == 1, (j4, ev))
+        fails = lambda: q(conn, """SELECT count(*) FROM meter_events e JOIN meters m USING (meter_id)
+                                   WHERE m.serial = 'M1' AND e.kind = 'instant_profile_failed'""")[0][0]
+        for _ in range(2):
+            cli("enqueue", "M1", "instant")
+            service("--once").run_once()
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j4b = inst_jobs()[-1]
+        check("profile failed 3 times: the next read skips it, registers only, no new failure",
+              fails() == 3 and j4b[1] == "done" and j4b[2].get("profile_skipped") == "1.0.94.91.99.255"
+              and j4b[2]["read"] == 3, (fails(), j4b))
+        conn.execute("UPDATE meter_events SET ts = ts - interval '25 hours' WHERE kind = 'instant_profile_failed'")
+        cli("enqueue", "M1", "instant")
+        service("--once").run_once()
+        j4c = inst_jobs()[-1]
+        check("a day after the last failure the profile is tried again",
+              fails() == 4 and j4c[1] == "done" and "profile_skipped" not in j4c[2], (fails(), j4c))
         assert cli("set-model", "FAKE", "--no-instant-profile", "--no-scaler-profile")[0] == 0
         conn.execute("DELETE FROM meter_scalers WHERE obis = '1.0.32.7.0.255'")
         cli("enqueue", "M1", "instant")
@@ -947,7 +971,7 @@ def main():
               and rows1[-1][3] == {} and rows1[2][6] == "session"
               and 80 < (rows1[2][5] - rows1[2][1]).total_seconds() < 130, rows1[2])
         check("events job result: the meter's entry count next to the rows it sent",
-              e1[2]["logs"] == {VOLT_LOG: {"rows": 3, "entries_in_use": 3}, POWER_LOG: {"rows": 2, "entries_in_use": 2}},
+              e1[2]["logs"] == {VOLT_LOG: {"rows": 3}, POWER_LOG: {"rows": 2}},
               e1[2])
         check("events: first read of a log is history, no meter_alarm", alarms() == [], alarms())
         for vlog, plog in EVENT_LOGS:
