@@ -36,6 +36,11 @@ last_error(_at) are the outcome of the meter's last visit. Problems go to
 meter_events (partial read, link error, busy, association failed, job failed,
 stuck job requeued, clock drift over --drift-warn once a day); board online /
 offline changes only with --link-events (boards reconnect every few minutes).
+Link writes: the workers see a board's online / offline change at once (in memory);
+the database gets it in one batched statement every --link-flush s, an offline only
+after it has lasted --link-debounce s (30): an idle board's relink (offline, online
+again within seconds) writes nothing but its last_seen_at. A board's modem identity
+is written only when it differs from what this service last saw for it.
 Boards: a board_offline warning when a board has been offline for --offline-warn
 minutes (once per outage); a bridge_restart warning when a board logs in for the
 first time after a watchdog / crash / brown-out restart (its HELLO boot report).
@@ -317,6 +322,8 @@ class Service:
         self.modems = {}            # deviceId -> modem identity, from /devices
         self.linked = set()          # meter_ids whose DLMS link a worker still holds
         self.offline_at = {}         # deviceId -> time.monotonic() of its last device_offline event
+        self.pending_links = {}      # deviceId -> (online, event time, monotonic): DB write to come
+        self.modem_known = {}        # deviceId -> modem identity last written / confirmed
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -393,6 +400,8 @@ class Service:
                     conn = self.connect_db()
                 online = self.fetch_devices()
                 log.info("broker: %d devices online", len(online))
+                with self.lock:
+                    self.pending_links.clear()      # the full list below is newer
                 self.sync_online(conn, online)
                 with self.lock:
                     modems = dict(self.modems)
@@ -409,7 +418,7 @@ class Service:
                     if ev.get("type") == "device_online" and dev:
                         with self.lock:
                             self.online.add(dev)
-                        self.set_online(conn, dev, True)
+                        self.queue_link(dev, True)
                         self.board_boot(conn, dev, ev.get("boot"))
                         self.board_modem(conn, dev, ev.get("modem"))
                         if self.back_from_outage(dev):
@@ -418,7 +427,7 @@ class Service:
                         with self.lock:
                             self.online.discard(dev)
                             self.offline_at[dev] = time.monotonic()
-                        self.set_online(conn, dev, False)
+                        self.queue_link(dev, False)
             except Exception as e:
                 if self.stop.is_set():
                     break
@@ -488,19 +497,57 @@ class Service:
         self.link_changes(conn, rows)
 
     def set_online(self, conn, device_id, on):
-        """One board came online / went offline. last_seen_at is refreshed at most once a
-        minute: boards reconnect every few minutes, so these events are frequent. Going
-        offline also sets it (seen until now): --offline-warn counts from there."""
+        """One board came online / went offline, written now (see queue_link)."""
+        self.write_links(conn, [(device_id, on, datetime.now(timezone.utc))])
+
+    def write_links(self, conn, changes):
+        """Boards' online / offline changes [(deviceId, online, event time)] in one
+        statement. last_seen_at is refreshed at most once a minute while online; going
+        offline sets it to the event time (seen until then): --offline-warn counts from there."""
+        if not changes:
+            return
         rows = conn.execute(
-            """WITH s AS (SELECT meter_id, online AS was, %(on)s AS now_on FROM meters WHERE device_id = %(d)s)
+            """WITH v AS (SELECT * FROM unnest(%(d)s::text[], %(on)s::boolean[], %(ts)s::timestamptz[])
+                          AS v(device_id, now_on, ts)),
+                    s AS (SELECT m.meter_id, m.online AS was, v.now_on, v.ts FROM meters m JOIN v USING (device_id))
                UPDATE meters m SET online = s.now_on,
-                                   last_seen_at = CASE WHEN s.now_on OR s.was THEN now() ELSE m.last_seen_at END
+                                   last_seen_at = CASE WHEN s.now_on OR s.was THEN s.ts ELSE m.last_seen_at END
                FROM s WHERE m.meter_id = s.meter_id
                  AND (s.was IS DISTINCT FROM s.now_on
-                      OR (s.now_on AND (m.last_seen_at IS NULL OR m.last_seen_at < now() - interval '1 minute')))
+                      OR (s.now_on AND (m.last_seen_at IS NULL OR m.last_seen_at < s.ts - interval '1 minute')))
                RETURNING m.meter_id, s.now_on, s.was IS DISTINCT FROM s.now_on AS changed""",
-            {"on": on, "d": device_id}).fetchall()
+            {"d": [c[0] for c in changes], "on": [c[1] for c in changes], "ts": [c[2] for c in changes]}).fetchall()
         self.link_changes(conn, rows)
+
+    def queue_link(self, device_id, on):
+        """A device_online / device_offline event for the database (flush_links); the
+        newest event of a board wins, so an offline followed by an online is a relink."""
+        with self.lock:
+            self.pending_links[device_id] = (on, datetime.now(timezone.utc), time.monotonic())
+
+    def flush_links(self, conn, now=None):
+        """Write the queued link changes: online ones now, offline ones once they have
+        lasted --link-debounce s (a relink within that never reaches the database).
+        Returns the number written."""
+        now = time.monotonic() if now is None else now
+        debounce = getattr(self.cfg, "link_debounce", 0)
+        with self.lock:
+            due = {d: v for d, v in self.pending_links.items() if v[0] or now - v[2] >= debounce}
+            for d in due:
+                del self.pending_links[d]
+        self.write_links(conn, [(d, v[0], v[1]) for d, v in due.items()])
+        return len(due)
+
+    def link_writer(self):
+        conn = None
+        while not self.stop.wait(self.cfg.link_flush):
+            try:
+                if conn is None or conn.closed:
+                    conn = self.connect_db()
+                self.flush_links(conn)
+            except psycopg.Error as e:
+                log.error("link writer: database error: %s", e)
+                conn = None
 
     # resets of the board's ESP32 that mean something went wrong (not power-on / reset button)
     RESTART_ALARM = {"task_watchdog": "the watchdog restarted it (it had stopped)",
@@ -539,6 +586,9 @@ class Service:
         new = {col: new[col] for col, rx, *_ in self.MODEM_FIELDS if col in new and rx.match(new[col])}
         if not new:
             return
+        with self.lock:
+            if self.modem_known.get(device_id) == new:
+                return                  # an idle relink: same modem, nothing to write
         old = conn.execute("SELECT imei, iccid, ip_addr FROM devices WHERE device_id = %s",
                            (device_id,)).fetchone()
         if old is None:
@@ -559,6 +609,8 @@ class Service:
         sets = ", ".join(f"{col} = %({col})s" for col in new)
         conn.execute(f"UPDATE devices SET {sets}, modem_seen_at = now() WHERE device_id = %(d)s",
                      {**new, "d": device_id})
+        with self.lock:
+            self.modem_known[device_id] = new
 
     def check_offline(self, conn):
         """A board_offline warning for each meter whose board has been offline longer than
@@ -2111,7 +2163,8 @@ class Service:
         self.check_schema()
         threads = [threading.Thread(target=self.follow_broker, name="broker", daemon=True),
                    threading.Thread(target=self.scheduler, name="scheduler", daemon=True),
-                   threading.Thread(target=self.keeper, name="leases", daemon=True)]
+                   threading.Thread(target=self.keeper, name="leases", daemon=True),
+                   threading.Thread(target=self.link_writer, name="links", daemon=True)]
         threads += [threading.Thread(target=self.worker, args=(i,), name=f"w{i}", daemon=True)
                     for i in range(self.cfg.workers)]
         for t in threads:
@@ -2172,6 +2225,11 @@ def build_parser():
                    help="seconds of clock drift that raise a clock_drift event, at most one a day (120, 0 = off)")
     p.add_argument("--offline-warn", type=float, default=30,
                    help="minutes a board may stay offline before a board_offline warning (30, 0 = off)")
+    p.add_argument("--link-debounce", type=float, default=30,
+                   help="seconds a board must stay offline before the database marks it offline: an "
+                        "idle relink shorter than this writes nothing (30)")
+    p.add_argument("--link-flush", type=float, default=2,
+                   help="seconds between batched online / offline writes (2)")
     p.add_argument("--link-events", action="store_true",
                    help="also log board online / offline changes as meter events (frequent: off by default)")
     p.add_argument("--keep-jobs-days", type=float, default=30, help="delete finished jobs older than this (30, 0 = keep)")
