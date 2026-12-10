@@ -228,6 +228,7 @@ def pid_alive(pid):
 
 CLAIM_TRIES = 20                                             # picks per claim skipped as offline here
 SCHEDULER_LOCK = 0x4845535F53434844                          # pg advisory lock: one scheduler ("HES_SCHD")
+PROFILE_BATCH = 1000                                         # load_profile rows per INSERT
 LATE_ROUNDS = 3                                              # late-job rounds per visit
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "tariff": 5, "objects": 6}
 FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
@@ -2003,21 +2004,35 @@ class Service:
             self.store_tariff(conn, m, job, result)
         with conn.cursor() as cur:
             if result.get("_readings"):
-                cur.executemany("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)
-                                   VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""", result["_readings"])
+                cols = [list(c) for c in zip(*result["_readings"])]    # lists: sent as arrays
+                cols[3] = [None if v is None else float(v) for v in cols[3]]   # one array type
+                cur.execute("""INSERT INTO readings (ts, meter_id, obis, value, value_text, unit)
+                               SELECT * FROM unnest(%s::timestamptz[], %s::bigint[], %s::text[],
+                                                    %s::float8[], %s::text[], %s::text[])
+                               ON CONFLICT DO NOTHING""", cols)
             if "_profile" in result:
-                new = 0
                 clk = m.get("_clock") or {"drift": None, "src": "none", "jump_after": None}
-                closed = []
-                for ts, mid, obis, vals, units in result["_profile"]:
-                    ts_net, drift, src = self.network_time(ts, clk)
-                    n = cur.execute("""INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units,
-                                                                 ts_net, drift_s, time_src)
-                                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
-                                    (ts, mid, obis, Jsonb(vals), Jsonb(units), ts_net, drift, src)).rowcount
-                    new += n
-                    if n and obis in result.get("_billing", ()):
-                        closed.append((obis, ts))
+                rows = result["_profile"]
+                stored = set()
+                for i in range(0, len(rows), PROFILE_BATCH):    # one statement per batch of rows
+                    part = rows[i:i + PROFILE_BATCH]
+                    net = [self.network_time(r[0], clk) for r in part]
+                    stored.update((r["profile_obis"], r["ts"]) for r in cur.execute(
+                        """INSERT INTO load_profile (ts, meter_id, profile_obis, vals, units,
+                                                     ts_net, drift_s, time_src)
+                           SELECT ts, meter_id, obis, vals::jsonb, units::jsonb, ts_net, drift, src
+                           FROM unnest(%s::timestamptz[], %s::bigint[], %s::text[], %s::text[], %s::text[],
+                                       %s::timestamptz[], %s::float8[], %s::text[])
+                                AS v(ts, meter_id, obis, vals, units, ts_net, drift, src)
+                           ON CONFLICT DO NOTHING RETURNING profile_obis, ts""",
+                        ([r[0] for r in part], [r[1] for r in part], [r[2] for r in part],
+                         [json.dumps(r[3]) for r in part], [json.dumps(r[4]) for r in part],
+                         [n[0] for n in net], [None if n[1] is None else float(n[1]) for n in net],
+                         [n[2] for n in net])).fetchall())
+                new = len(stored)
+                billing = result.get("_billing", ())
+                closed = list(dict.fromkeys((obis, ts) for ts, _, obis, _, _ in rows    # row order, once
+                                            if obis in billing and (obis, ts) in stored))
                 for ts, mid, obis, vals, units in result.get("_current", []):
                     ts_net = self.network_time(ts, clk)[0]
                     cur.execute("""INSERT INTO billing_current (meter_id, profile_obis, ts, ts_net, vals, units)
