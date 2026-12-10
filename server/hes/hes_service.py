@@ -13,7 +13,8 @@ One process with:
                          than --job-timeout
   * N worker threads   - claim a METER (all its due jobs), open one DLMS association
                          through the broker router port, check the clock, run the
-                         jobs (clock -> instant -> profile), release
+                         jobs (clock -> instant -> profile), then any of the meter's
+                         jobs that fell due meanwhile (at most 3 rounds), release
 
 Results: readings (value or value_text + unit as the meter reports it),
 load_profile (one row per capture period, upsert, gap-fill from the last stored
@@ -171,12 +172,13 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
+LATE_ROUNDS = 3                                              # late-job rounds per visit
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "tariff": 5, "objects": 6}
 FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
 # IS 15959: the scaler profile of each profile (the instantaneous profile's is the model's
@@ -550,14 +552,18 @@ class Service:
         c = self.cfg
         batch = uuid.uuid4()        # one scheduler pass
         created = {}
-        for s in conn.execute("""SELECT schedule_id, name, kind, every, at, spread, group_id, meter_id,
-                                        params, priority FROM schedules WHERE enabled
-                                 ORDER BY priority DESC, schedule_id""").fetchall():
-            n = self.run_schedule(conn, s, batch)
-            if n:
-                conn.execute("UPDATE schedules SET last_run_at = now(), last_jobs = %s WHERE schedule_id = %s",
-                             (n, s["schedule_id"]))
-                created[s["name"]] = n
+        # One transaction: the pass's jobs become claimable together, so a meter's jobs
+        # due now are in one visit. Slot schedules first: an interval schedule's job can
+        # join a visit the meter has anyway (see run_schedule).
+        with conn.transaction():
+            for s in conn.execute("""SELECT schedule_id, name, kind, every, at, spread, group_id, meter_id,
+                                            params, priority FROM schedules WHERE enabled
+                                     ORDER BY at IS NULL, priority DESC, schedule_id""").fetchall():
+                n = self.run_schedule(conn, s, batch)
+                if n:
+                    conn.execute("UPDATE schedules SET last_run_at = now(), last_jobs = %s WHERE schedule_id = %s",
+                                 (n, s["schedule_id"]))
+                    created[s["name"]] = n
         requeued = conn.execute(
             """UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
                               error = 'requeued: running longer than the job timeout'
@@ -578,14 +584,20 @@ class Service:
         """Jobs for one schedule row, in one statement. A meter gets one when it is a
         target, enabled with an enabled board, its model has enabled objects for the
         kind (clock: always), it has no open job of the kind, and it is due:
-          at NULL : its last job of the kind finished more than `every` ago
+          at NULL : its last job of the kind finished more than `every` ago, or more than
+                    --join-after * `every` ago while the meter has another job due now or
+                    running (the job joins that visit and saves a session)
           at set  : its current slot (at + k*every, meter time zone, + per-meter
                     offset in `spread`) has passed and no job of the kind was created since."""
         if s["at"] is None:
-            due_from, due = "", """coalesce((SELECT max(j.finished_at) FROM jobs j
-                                             WHERE j.meter_id = m.meter_id AND j.kind = %(kind)s
-                                               AND j.finished_at IS NOT NULL), '-infinity')
-                                   < now() - %(every)s"""
+            due_from = """, LATERAL (SELECT coalesce(max(j.finished_at), '-infinity') AS last FROM jobs j
+                                     WHERE j.meter_id = m.meter_id AND j.kind = %(kind)s
+                                       AND j.finished_at IS NOT NULL) l"""
+            due = """(l.last < now() - %(every)s
+                      OR (l.last < now() - %(every)s * %(join)s
+                          AND EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.kind <> %(kind)s
+                                      AND (j.status = 'running'
+                                           OR (j.status = 'queued' AND j.due_at <= now())))))"""
         else:
             due_from = """, LATERAL (SELECT (date_bin(%(every)s, now() AT TIME ZONE %(tz)s,
                                                      timestamp '2000-01-01' + %(at)s::time)
@@ -611,6 +623,7 @@ class Service:
                   AND {due}
                 ON CONFLICT DO NOTHING""",
             {"kind": s["kind"], "every": s["every"], "at": s["at"], "tz": self.cfg.meter_tz,
+             "join": min(1.0, max(0.0, getattr(self.cfg, "join_after", 1.0))),
              "spread": max(1, int(s["spread"].total_seconds())), "params": Jsonb(s["params"] or {}),
              "priority": s["priority"], "batch": batch, "sid": s["schedule_id"],
              "group": s["group_id"], "meter": s["meter_id"]}).rowcount
@@ -653,7 +666,7 @@ class Service:
             jobs = conn.execute(
                 """UPDATE jobs SET status = 'running', locked_by = %s, started_at = now(), error = NULL
                    WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
-                   RETURNING job_id, kind, params, attempts, max_attempts""", (worker_id, mid)).fetchall()
+                   RETURNING job_id, kind, params, attempts, max_attempts, priority""", (worker_id, mid)).fetchall()
             meter = conn.execute(
                 """SELECT m.meter_id, m.serial, m.model, m.device_id, m.client_sap, m.server_addr, m.auth,
                           m.password, m.trace_until, mm.instant_profile, mm.scaler_profile
@@ -665,6 +678,21 @@ class Service:
         with self.lock:
             self.linked.add(mid)         # until the link is closed, see worker()
         return {"meter": meter, "jobs": jobs, "objects": objects, "worker": worker_id}
+
+    def late_jobs(self, conn, m, visit, jobs):
+        """Jobs of this meter that fell due during the visit (a read asked for meanwhile, a
+        scheduled job that joined it): claimed into the visit and run on the open session
+        instead of a new one after it. Adds them to jobs; True when there were any."""
+        more = conn.execute(
+            """UPDATE jobs SET status = 'running', locked_by = %s, started_at = now(), error = NULL
+               WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
+               RETURNING job_id, kind, params, attempts, max_attempts, priority""",
+            (visit.get("worker") or self.host, m["meter_id"])).fetchall()
+        if more:
+            log.info("meter %s: %s due during the visit, reading on this session",
+                     m["serial"], ", ".join(j["kind"] for j in more))
+            jobs.extend(sorted(more, key=lambda j: JOB_ORDER.get(j["kind"], 9)))
+        return bool(more)
 
     def finish(self, conn, job, status, result=None, error=None):
         conn.execute("""UPDATE jobs SET status = %s, finished_at = now(), locked_by = NULL,
@@ -770,7 +798,12 @@ class Service:
         partial = False
         try:
             drift = self.retrying(w, lambda: self.clock_check(conn, w, m, objects))
-            while jobs:
+            rounds = 0
+            while True:
+                if not jobs:        # jobs that fell due meanwhile run on this session
+                    if rounds >= LATE_ROUNDS or not self.late_jobs(conn, m, visit, jobs):
+                        break
+                    rounds += 1
                 job = jobs[0]
                 if rec is not None:
                     rec.job_id = job["job_id"]
@@ -1963,6 +1996,9 @@ def build_parser():
     p.add_argument("--prune-every", type=float, default=24, help="hours between retention runs (24, 0 = never)")
     p.add_argument("--no-event-check", dest="event_check", action="store_false",
                    help="do not read the event logs' newest-entry times with each instant job")
+    p.add_argument("--join-after", type=float, default=0.75,
+                   help="an interval schedule's job (instant-4h) is created early, after this share of its "
+                        "period, when the meter has another job due now: it runs in that visit (0.75, 1 = off)")
     p.add_argument("--once", action="store_true", help="one pass: schedule, prune, run claimable jobs, exit")
     p.add_argument("--log-level", default="INFO")
     return p

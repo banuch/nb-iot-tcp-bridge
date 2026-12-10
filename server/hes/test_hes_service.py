@@ -631,6 +631,35 @@ def main():
         kept = q(conn, """SELECT count(*) FROM jobs j JOIN meters m USING (meter_id)
                           WHERE m.serial IN ('S7', 'S8') AND j.kind = 'instant' AND j.schedule_id IS NULL""")[0][0]
         check("delete-schedule: its jobs are kept, schedule_id cleared", code == 0 and n == 3 and kept == 3, (n, kept))
+        # an interval schedule's job joins a visit the meter has anyway after --join-after of its period
+        s7, s8 = (q(conn, "SELECT meter_id FROM meters WHERE serial = %s", x)[0][0] for x in ("S7", "S8"))
+        conn.execute("""UPDATE jobs SET status = 'done', finished_at = now() - interval '100 minutes'
+                        WHERE meter_id = ANY(%s)""", ([s7, s8],))
+        created, _ = sv.schedule(sconn)
+        check("join: 100 min after a 2 h instant, nothing else due -> not yet", created == {}, created)
+        conn.execute("UPDATE jobs SET finished_at = now() - interval '60 minutes' WHERE meter_id = %s", (s8,))
+        conn.execute("INSERT INTO jobs (meter_id, kind) VALUES (%s, 'clock'), (%s, 'clock')", (s7, s8))
+        created, _ = service("--join-after", "1").schedule(sconn)
+        check("join: --join-after 1 turns it off", created == {}, created)
+        created, _ = sv.schedule(sconn)
+        joined = q(conn, """SELECT meter_id FROM jobs WHERE kind = 'instant' AND status = 'queued'
+                            AND meter_id = ANY(%s)""", [s7, s8])
+        check("join: past 3/4 of the period with another job due -> created now (S7), not at 1/2 (S8)",
+              created == {"g1-instant-2h": 1} and joined == [(s7,)], (created, joined))
+        conn.execute("UPDATE jobs SET status = 'cancelled', finished_at = now() WHERE meter_id = ANY(%s) "
+                     "AND status = 'queued'", ([s7, s8],))
+        # schema 21: the daily / weekly defaults share the profile's 00:30 slot, edited ones stay
+        slots = lambda: dict(q(conn, """SELECT name, to_char(at, 'HH24:MI') FROM schedules WHERE name IN
+                                        ('nameplate-daily', 'tariff-weekly', 'events-weekly')"""))  # noqa: E731
+        check("schema 21: name plate, tariff and event log schedules at 00:30",
+              slots() == {"nameplate-daily": "00:30", "tariff-weekly": "00:30", "events-weekly": "00:30"}, slots())
+        assert cli("set-schedule", "nameplate-daily", "--at", "01:00")[0] == 0
+        assert cli("set-schedule", "tariff-weekly", "--at", "05:00")[0] == 0
+        conn.execute("DELETE FROM schema_meta WHERE key = 'one_daily_slot'")
+        assert cli("init-db")[0] == 0
+        check("schema 21: moves a schedule at its seeded time, not one an operator set",
+              slots() == {"nameplate-daily": "00:30", "tariff-weekly": "05:00", "events-weekly": "00:30"}, slots())
+        assert cli("set-schedule", "tariff-weekly", "--at", "00:30")[0] == 0
         sconn.close()
 
         # ---- communication trace
@@ -1126,6 +1155,23 @@ def main():
         cli("enqueue", "M7", "instant")
         service("--once", "--no-event-check").run_once()
         check("--no-event-check: instant jobs skip the check", "event_check" not in ijob7()[2], ijob7()[2])
+        # a job asked for during a visit runs on the open session, not in a new visit
+        sv = service("--once")
+        logins, store0, login0 = [], sv.store, sv.login
+        sv.login = lambda *a: (logins.append(1), login0(*a))[1]
+
+        def store_and_ask(*a):
+            store0(*a)
+            if a[2]["kind"] == "instant" and not logins[1:]:
+                logins.append("asked")
+                assert cli("enqueue", "M7", "clock")[0] == 0
+        sv.store = store_and_ask
+        cli("enqueue", "M7", "instant")
+        sv.run_once()
+        clk = q(conn, """SELECT j.status FROM jobs j JOIN meters m USING (meter_id)
+                         WHERE m.serial = 'M7' AND j.kind = 'clock' ORDER BY j.job_id DESC LIMIT 1""")
+        check("late job: a read asked for during the visit runs in it (one login)",
+              clk == [("done",)] and logins == [1, "asked"], (clk, logins))
         cli("enqueue", "M8", "events")           # M8 has the new power rows too: bring it up to date
         service("--once").run_once()
 

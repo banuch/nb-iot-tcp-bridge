@@ -954,4 +954,22 @@ BEGIN
   END IF;
 END $$;
 
-INSERT INTO schema_meta VALUES ('version', '20') ON CONFLICT (key) DO UPDATE SET value = '20';
+-- ---- v21: one daily slot per meter ------------------------------------------------
+-- Every visit pays ~9 s to connect and open the association. The name plate (01:00),
+-- tariff (02:00) and event log (03:00) schedules move to the profile's 00:30: with the
+-- same spread (the per-meter offset is the same) their jobs fall due in the same
+-- scheduler pass as the profile job and run in one visit. Only a schedule still at its
+-- seeded time and spread changes: one an operator edited is left alone.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'one_daily_slot') THEN
+    UPDATE schedules SET at = time '00:30', updated_at = now()
+      WHERE spread = interval '3 hours' AND group_id IS NULL AND meter_id IS NULL
+        AND ((name = 'nameplate-daily' AND at = time '01:00')
+          OR (name = 'tariff-weekly' AND at = time '02:00')
+          OR (name = 'events-weekly' AND at = time '03:00'));
+    INSERT INTO schema_meta VALUES ('one_daily_slot', 'yes');
+  END IF;
+END $$;
+
+INSERT INTO schema_meta VALUES ('version', '21') ON CONFLICT (key) DO UPDATE SET value = '21';
