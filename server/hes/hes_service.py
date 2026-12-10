@@ -9,12 +9,21 @@ One process with:
   * a scheduler        - every 60 s: one bulk insert per enabled row of the schedules
                          table (hes_cli.py add-schedule / list schedules; defaults:
                          instant every 4 h after the last one, profile daily at 00:30
-                         spread over 3 h); requeues jobs stuck in 'running' longer
-                         than --job-timeout
+                         spread over 3 h); requeues 'running' jobs whose visit lost
+                         its lease
   * N worker threads   - claim a METER (all its due jobs), open one DLMS association
                          through the broker router port, check the clock, run the
                          jobs (clock -> instant -> profile), then any of the meter's
                          jobs that fell due meanwhile (at most 3 rounds), release
+
+Leases: a worker claims a meter by taking its lease (meter_leases, one per meter =
+one per board): a token valid for --lease-ttl s, renewed while the visit runs (every
+--lease-renew s and at each commit), at most --max-visit minutes. The claimed jobs carry
+the token (jobs.lease_token); every change to them checks the lease in the same
+transaction (fencing), so a worker whose lease expired (stalled, cut off) changes
+nothing and ends its visit (a lease_lost event). An expired lease is taken over by the
+next claim (epoch + 1, a lease_expired warning) and its jobs run again. At start the
+service frees the leases of earlier processes on this host that no longer run.
 
 Results: readings (value or value_text + unit as the meter reports it),
 load_profile (one row per capture period, upsert, gap-fill from the last stored
@@ -174,12 +183,39 @@ def schedule_json(s):
             "type": int(s.type_) if getattr(s, "type_", None) is not None else None,
             "times": [{"date": gx_ymd(x), "time": gx_hhmm(x)} for x in s.executionTime or []]}
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 DEFAULT_CLOCK = "0.0.1.0.0.255"
 REGISTERS = (ObjectType.REGISTER, ObjectType.EXTENDED_REGISTER, ObjectType.DEMAND_REGISTER)
 UNITS = {Unit.ACTIVE_ENERGY: "Wh", Unit.ACTIVE_POWER: "W", Unit.VOLTAGE: "V", Unit.CURRENT: "A",
          Unit.FREQUENCY: "Hz", Unit.APPARENT_ENERGY: "VAh", Unit.REACTIVE_ENERGY: "varh",
          Unit.APPARENT_POWER: "VA", Unit.REACTIVE_POWER: "var"}
+class LeaseLost(Exception):
+    """This worker's lease on the meter expired or was taken over: it must change nothing more."""
+
+
+def pid_alive(pid):
+    """Whether process pid runs on this host (Windows: OpenProcess; else signal 0)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 LATE_ROUNDS = 3                                              # late-job rounds per visit
 JOB_ORDER = {"clock": 0, "instant": 1, "profile": 2, "events": 3, "nameplate": 4, "tariff": 5, "objects": 6}
 FIRMWARE = "1.0.0.2.0.255"                                  # active firmware identifier
@@ -283,6 +319,8 @@ class Service:
         self.wake = threading.Event()
         self.stop = threading.Event()
         self.host = socket.gethostname()
+        self.leases = {}             # token -> {"meter_id", "t0" (monotonic)}: leases this process holds
+        self.lost = set()            # tokens the keeper could not renew
 
     def connect_db(self):
         return psycopg.connect(self.cfg.db, autocommit=True, row_factory=dict_row)
@@ -551,7 +589,6 @@ class Service:
 
     # ------------------------------------------------------------ scheduler
     def schedule(self, conn):
-        c = self.cfg
         batch = uuid.uuid4()        # one scheduler pass
         created = {}
         # One transaction: the pass's jobs become claimable together, so a meter's jobs
@@ -566,15 +603,10 @@ class Service:
                     conn.execute("UPDATE schedules SET last_run_at = now(), last_jobs = %s WHERE schedule_id = %s",
                                  (n, s["schedule_id"]))
                     created[s["name"]] = n
-        requeued = conn.execute(
-            """UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
-                              error = 'requeued: running longer than the job timeout'
-               WHERE status = 'running' AND started_at < now() - %s * interval '1 minute'
-               RETURNING job_id, meter_id, kind""",
-            (c.job_timeout,)).fetchall()
+        requeued = self.requeue_orphans(conn)
         for j in requeued:
             self.event(conn, j["meter_id"], "job_requeued", "warning",
-                       f"{j['kind']} job ran longer than {c.job_timeout:g} min, requeued", j["job_id"])
+                       f"{j['kind']} job requeued: its visit lost the lease", j["job_id"])
         stale = len(requeued)
         if created or stale:
             log.info("scheduler: %s, %d stale requeued",
@@ -630,12 +662,92 @@ class Service:
              "priority": s["priority"], "batch": batch, "sid": s["schedule_id"],
              "group": s["group_id"], "meter": s["meter_id"]}).rowcount
 
-    def requeue_own(self, conn):
-        n = conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, due_at = now(),
-                                           error = 'requeued: service restarted'
-                            WHERE status = 'running' AND locked_by LIKE %s""", (self.host + ":%",)).rowcount
-        if n:
-            log.info("requeued %d job(s) left running by an earlier run on %s", n, self.host)
+    @staticmethod
+    def requeue_orphans(conn, meter_id=None, error="requeued: its visit lost the lease"):
+        """'running' jobs without a live lease (expired, released, taken over, or from
+        before leases) back to the queue, due now; attempts are not counted."""
+        return conn.execute(
+            """UPDATE jobs j SET status = 'queued', locked_by = NULL, lease_token = NULL, due_at = now(),
+                                 error = %s
+               WHERE j.status = 'running' AND (%s::bigint IS NULL OR j.meter_id = %s)
+                 AND NOT EXISTS (SELECT 1 FROM meter_leases l WHERE l.meter_id = j.meter_id
+                                 AND l.token = j.lease_token AND l.expires_at > now())
+               RETURNING j.job_id, j.meter_id, j.kind""", (error, meter_id, meter_id)).fetchall()
+
+    def free_dead_leases(self, conn):
+        """At start: leases of earlier processes on this host that no longer run are
+        released and their jobs requeued now, without waiting for the lease to expire.
+        Other live processes on this host keep theirs."""
+        dead = []
+        for r in conn.execute("""SELECT meter_id, owner FROM meter_leases
+                                 WHERE expires_at > now() AND owner LIKE %s""", (self.host + ":%",)).fetchall():
+            parts = r["owner"].split(":")
+            pid = int(parts[-2]) if len(parts) >= 3 and parts[-2].isdigit() else -1
+            if pid != os.getpid() and not pid_alive(pid):
+                dead.append(r["meter_id"])
+        if not dead:
+            return
+        with conn.transaction():
+            conn.execute("""UPDATE meter_leases SET owner = NULL, expires_at = now()
+                            WHERE meter_id = ANY(%s) AND expires_at > now()""", (dead,))
+            n = len(self.requeue_orphans(conn, None, "requeued: service restarted"))
+        log.info("freed %d lease(s) of stopped processes on %s, %d job(s) requeued", len(dead), self.host, n)
+
+    # ------------------------------------------------------------ leases
+    def fence(self, conn, m):
+        """Inside a transaction that changes the visit's jobs: the lease must still be ours
+        and live, else LeaseLost (the transaction rolls back). Renews it too, unless the
+        visit is older than --max-visit. The row lock holds off a takeover until commit."""
+        lease = m["_lease"]
+        if lease["token"] in self.lost:
+            raise LeaseLost(f"lease of meter {m['serial']} not renewed")
+        extend = time.monotonic() - lease["t0"] < self.cfg.max_visit * 60
+        row = conn.execute(
+            """UPDATE meter_leases SET expires_at = CASE WHEN %s THEN greatest(expires_at,
+                                                         now() + %s * interval '1 second') ELSE expires_at END
+               WHERE meter_id = %s AND token = %s AND expires_at > now() RETURNING epoch""",
+            (extend, self.cfg.lease_ttl, m["meter_id"], lease["token"])).fetchone()
+        if not row:
+            raise LeaseLost(f"lease of meter {m['serial']} expired or taken over")
+
+    def release_lease(self, conn, m):
+        """End of the visit: the lease row stays (its epoch keeps counting), owner cleared."""
+        lease = m.get("_lease")
+        if lease:
+            conn.execute("""UPDATE meter_leases SET owner = NULL, expires_at = least(expires_at, now())
+                            WHERE meter_id = %s AND token = %s""", (m["meter_id"], lease["token"]))
+
+    def renew_leases(self, conn):
+        """Keeper: one UPDATE renews this process's leases of visits younger than
+        --max-visit; a lease it cannot renew (expired, taken over) or a visit past
+        --max-visit is marked lost, and its worker stops at its next step."""
+        now = time.monotonic()
+        with self.lock:
+            held = dict(self.leases)
+        young = [t for t, v in held.items() if now - v["t0"] < self.cfg.max_visit * 60]
+        kept = set()
+        if young:
+            kept = {r["token"] for r in conn.execute(
+                """UPDATE meter_leases SET expires_at = greatest(expires_at, now() + %s * interval '1 second')
+                   WHERE token = ANY(%s) AND expires_at > now() RETURNING token""",
+                (self.cfg.lease_ttl, young)).fetchall()}
+        with self.lock:
+            for t in set(held) - kept:
+                if t in self.leases and t not in self.lost:
+                    log.warning("meter_id %s: lease %s", held[t]["meter_id"],
+                                "lost" if t in young else "not renewed: visit longer than --max-visit")
+                    self.lost.add(t)
+
+    def keeper(self):
+        conn = None
+        while not self.stop.wait(self.cfg.lease_renew):
+            try:
+                if conn is None or conn.closed:
+                    conn = self.connect_db()
+                self.renew_leases(conn)
+            except psycopg.Error as e:
+                log.error("lease keeper: database error: %s", e)
+                conn = None
 
     # ------------------------------------------------------------ queue
     def claim(self, conn, worker_id):
@@ -653,7 +765,8 @@ class Service:
                      AND NOT m.meter_id = ANY(%s)       -- a worker is still closing its link
                      AND EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id
                                  AND j.status = 'queued' AND j.due_at <= now())
-                     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.meter_id = m.meter_id AND j.status = 'running')
+                     AND NOT EXISTS (SELECT 1 FROM meter_leases l WHERE l.meter_id = m.meter_id
+                                     AND l.expires_at > now())
                    ORDER BY (SELECT max(j.priority) FROM jobs j WHERE j.meter_id = m.meter_id
                                AND j.status = 'queued' AND j.due_at <= now()) DESC,
                             (SELECT min(j.due_at) FROM jobs j WHERE j.meter_id = m.meter_id
@@ -662,13 +775,32 @@ class Service:
             if not row:
                 return None
             mid = row["meter_id"]
-            # New statement, new snapshot: a claim committed since the query above shows here.
-            if conn.execute("SELECT 1 FROM jobs WHERE meter_id = %s AND status = 'running'", (mid,)).fetchone():
+            # New statement, new snapshot: a lease committed since the query above shows here.
+            old = conn.execute("""SELECT owner, epoch, expires_at > now() AS live FROM meter_leases
+                                  WHERE meter_id = %s FOR UPDATE""", (mid,)).fetchone()
+            if old and old["live"]:
                 return "retry"
+            token = uuid.uuid4()
+            epoch = conn.execute(
+                """INSERT INTO meter_leases (meter_id, owner, token, epoch, acquired_at, expires_at)
+                   VALUES (%(m)s, %(o)s, %(t)s, 1, now(), now() + %(ttl)s * interval '1 second')
+                   ON CONFLICT (meter_id) DO UPDATE SET owner = EXCLUDED.owner, token = EXCLUDED.token,
+                     epoch = meter_leases.epoch + 1, acquired_at = now(), expires_at = EXCLUDED.expires_at
+                   RETURNING epoch""", {"m": mid, "o": worker_id, "t": token, "ttl": self.cfg.lease_ttl}
+            ).fetchone()["epoch"]
+            orphans = self.requeue_orphans(conn, mid)
+            if old and old["owner"]:
+                self.event(conn, mid, "lease_expired", "warning",
+                           f"lease of {old['owner']} expired, taken over"
+                           + (f"; {len(orphans)} running job(s) run again" if orphans else ""),
+                           data={"owner": old["owner"], "epoch": old["epoch"],
+                                 "jobs": [j["job_id"] for j in orphans]})
             jobs = conn.execute(
-                """UPDATE jobs SET status = 'running', locked_by = %s, started_at = now(), error = NULL
+                """UPDATE jobs SET status = 'running', locked_by = %s, lease_token = %s, started_at = now(),
+                                   error = NULL
                    WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
-                   RETURNING job_id, kind, params, attempts, max_attempts, priority""", (worker_id, mid)).fetchall()
+                   RETURNING job_id, kind, params, attempts, max_attempts, priority""",
+                (worker_id, token, mid)).fetchall()
             meter = conn.execute(
                 """SELECT m.meter_id, m.serial, m.model, m.device_id, m.client_sap, m.server_addr, m.auth,
                           m.password, m.trace_until, mm.instant_profile, mm.scaler_profile
@@ -677,58 +809,76 @@ class Service:
                 """SELECT obis, class_id, name, read_group FROM model_objects
                    WHERE model = %s AND enabled ORDER BY sort""", (meter["model"],)).fetchall()
         jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
+        meter["_lease"] = {"token": token, "epoch": epoch, "t0": time.monotonic()}
         with self.lock:
             self.linked.add(mid)         # until the link is closed, see worker()
+            self.leases[token] = {"meter_id": mid, "t0": meter["_lease"]["t0"]}
         return {"meter": meter, "jobs": jobs, "objects": objects, "worker": worker_id}
 
     def late_jobs(self, conn, m, visit, jobs):
         """Jobs of this meter that fell due during the visit (a read asked for meanwhile, a
         scheduled job that joined it): claimed into the visit and run on the open session
         instead of a new one after it. Adds them to jobs; True when there were any."""
-        more = conn.execute(
-            """UPDATE jobs SET status = 'running', locked_by = %s, started_at = now(), error = NULL
-               WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
-               RETURNING job_id, kind, params, attempts, max_attempts, priority""",
-            (visit.get("worker") or self.host, m["meter_id"])).fetchall()
+        with conn.transaction():
+            self.fence(conn, m)
+            more = conn.execute(
+                """UPDATE jobs SET status = 'running', locked_by = %s, lease_token = %s, started_at = now(),
+                                   error = NULL
+                   WHERE meter_id = %s AND status = 'queued' AND due_at <= now()
+                   RETURNING job_id, kind, params, attempts, max_attempts, priority""",
+                (visit.get("worker") or self.host, m["_lease"]["token"], m["meter_id"])).fetchall()
         if more:
             log.info("meter %s: %s due during the visit, reading on this session",
                      m["serial"], ", ".join(j["kind"] for j in more))
             jobs.extend(sorted(more, key=lambda j: JOB_ORDER.get(j["kind"], 9)))
         return bool(more)
 
-    def finish(self, conn, job, status, result=None, error=None):
-        conn.execute("""UPDATE jobs SET status = %s, finished_at = now(), locked_by = NULL,
-                                        result = %s, error = %s WHERE job_id = %s""",
-                     (status, Jsonb(result) if result is not None else None, error, job["job_id"]))
+    # Job changes of a visit: only while it is 'running' under this visit's lease (a job
+    # cancelled meanwhile or taken over by another visit stays as it is); callers fence first.
+    def finish(self, conn, m, job, status, result=None, error=None):
+        conn.execute("""UPDATE jobs SET status = %s, finished_at = now(), locked_by = NULL, lease_token = NULL,
+                                        result = %s, error = %s
+                        WHERE job_id = %s AND status = 'running' AND lease_token = %s""",
+                     (status, Jsonb(result) if result is not None else None, error, job["job_id"],
+                      m["_lease"]["token"]))
 
     def link_failed(self, conn, m, jobs, error):
         """Offline / link error: back off (counted); failed after max_attempts."""
         if not jobs:
             return
-        self.read_failed(conn, m, "link_error", "warning", error, jobs[0]["job_id"] if len(jobs) == 1 else None)
-        failed = conn.execute(
-            """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, error = %s,
-                 status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
-                 finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
-                 due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
-                                        interval '60 minutes')
-               WHERE job_id = ANY(%s)
-               RETURNING job_id, kind, attempts, status""",
-            (error, self.cfg.retry_base, [j["job_id"] for j in jobs])).fetchall()
-        for j in failed:
-            if j["status"] == "failed":
-                self.event(conn, m["meter_id"], "job_failed", "error",
-                           f"{j['kind']} job failed after {j['attempts']} attempts: {error}", j["job_id"])
+        with conn.transaction():
+            self.fence(conn, m)
+            self.read_failed(conn, m, "link_error", "warning", error,
+                             jobs[0]["job_id"] if len(jobs) == 1 else None)
+            failed = conn.execute(
+                """UPDATE jobs SET attempts = attempts + 1, locked_by = NULL, lease_token = NULL, error = %s,
+                     status = CASE WHEN attempts + 1 >= max_attempts THEN 'failed' ELSE 'queued' END,
+                     finished_at = CASE WHEN attempts + 1 >= max_attempts THEN now() END,
+                     due_at = now() + least(make_interval(secs => %s * power(2, attempts)),
+                                            interval '60 minutes')
+                   WHERE job_id = ANY(%s) AND status = 'running' AND lease_token = %s
+                   RETURNING job_id, kind, attempts, status""",
+                (error, self.cfg.retry_base, [j["job_id"] for j in jobs], m["_lease"]["token"])).fetchall()
+            for j in failed:
+                if j["status"] == "failed":
+                    self.event(conn, m["meter_id"], "job_failed", "error",
+                               f"{j['kind']} job failed after {j['attempts']} attempts: {error}", j["job_id"])
 
-    def requeue_busy(self, conn, jobs, error):
-        conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, error = %s,
-                                        due_at = now() + %s * interval '1 minute'
-                        WHERE job_id = ANY(%s)""", (error, self.cfg.busy_retry, [j["job_id"] for j in jobs]))
+    def requeue_busy(self, conn, m, jobs, error):
+        with conn.transaction():
+            self.fence(conn, m)
+            conn.execute("""UPDATE jobs SET status = 'queued', locked_by = NULL, lease_token = NULL, error = %s,
+                                            due_at = now() + %s * interval '1 minute'
+                            WHERE job_id = ANY(%s) AND status = 'running' AND lease_token = %s""",
+                         (error, self.cfg.busy_retry, [j["job_id"] for j in jobs], m["_lease"]["token"]))
 
-    def fail_all(self, conn, jobs, error):
-        conn.execute("""UPDATE jobs SET status = 'failed', attempts = attempts + 1, finished_at = now(),
-                                        locked_by = NULL, error = %s WHERE job_id = ANY(%s)""",
-                     (error, [j["job_id"] for j in jobs]))
+    def fail_all(self, conn, m, jobs, error):
+        with conn.transaction():
+            self.fence(conn, m)
+            conn.execute("""UPDATE jobs SET status = 'failed', attempts = attempts + 1, finished_at = now(),
+                                            locked_by = NULL, lease_token = NULL, error = %s
+                            WHERE job_id = ANY(%s) AND status = 'running' AND lease_token = %s""",
+                         (error, [j["job_id"] for j in jobs], m["_lease"]["token"]))
 
     # ------------------------------------------------------------ one visit
     def run_visit(self, conn, visit):
@@ -777,7 +927,7 @@ class Service:
             w.close()
             if e.reason == "busy":
                 log.info("%s busy, retry in %s min", tag, self.cfg.busy_retry)
-                self.requeue_busy(conn, jobs, str(e))
+                self.requeue_busy(conn, m, jobs, str(e))
                 self.event(conn, m["meter_id"], "busy", "info", str(e))
             else:
                 log.info("%s: %s", tag, e)
@@ -792,12 +942,13 @@ class Service:
             w.close()
             log.warning("%s association failed: %s: %s", tag, type(e).__name__, e)
             error = f"association: {type(e).__name__}: {e}"
-            self.fail_all(conn, jobs, error)
+            self.fail_all(conn, m, jobs, error)
             self.read_failed(conn, m, "association_failed", "error", error)
             return
 
         summary = []
         partial = False
+        lost = False
         try:
             drift = self.retrying(w, lambda: self.clock_check(conn, w, m, objects))
             rounds = 0
@@ -807,6 +958,8 @@ class Service:
                         break
                     rounds += 1
                 job = jobs[0]
+                if m["_lease"]["token"] in self.lost:
+                    raise LeaseLost(f"lease of meter {m['serial']} not renewed")
                 if rec is not None:
                     rec.job_id = job["job_id"]
                 w.job_id = job["job_id"]
@@ -837,8 +990,9 @@ class Service:
                 errors = result.get("errors")
                 partial = partial or bool(errors)
                 with conn.transaction():
+                    self.fence(conn, m)
                     self.store(conn, m, job, result)
-                    self.finish(conn, job, "done", {k: v for k, v in result.items() if not k.startswith("_")},
+                    self.finish(conn, m, job, "done", {k: v for k, v in result.items() if not k.startswith("_")},
                                 f"{len(errors)} object(s) failed" if errors else None)
                     self.read_done(conn, m, partial)
                     if errors:
@@ -852,15 +1006,20 @@ class Service:
                     if more:
                         jobs.append(more)
                         jobs.sort(key=lambda j: JOB_ORDER.get(j["kind"], 9))
+        except LeaseLost:
+            lost = True
+            raise
         except LinkError as e:
             log.warning("%s link lost after %.1f s: %s", tag, time.monotonic() - t0, e)
             self.link_failed(conn, m, jobs, str(e))
+        except psycopg.Error:
+            raise
         except Exception as e:
             log.exception("%s: unexpected error", tag)
             self.link_failed(conn, m, jobs, f"{type(e).__name__}: {e}")
         finally:
-            if w.sock:
-                w.release()
+            if w.sock and not lost:
+                w.release()         # a fenced worker only drops the link: the meter is someone else's
             w.close()
         if summary:
             log.info("%s: %s, %.1f s", tag, ", ".join(summary), time.monotonic() - t0)
@@ -1672,13 +1831,14 @@ class Service:
         if any(j["kind"] == "events" for j in jobs):
             return None
         with conn.transaction():
+            self.fence(conn, m)
             job = conn.execute(
                 """INSERT INTO jobs (meter_id, kind, params, priority, source, requested_by,
-                                     status, locked_by, started_at)
-                   VALUES (%s, 'events', %s, 5, 'event_check', 'event-check', 'running', %s, now())
+                                     status, locked_by, lease_token, started_at)
+                   VALUES (%s, 'events', %s, 5, 'event_check', 'event-check', 'running', %s, %s, now())
                    ON CONFLICT DO NOTHING
-                   RETURNING job_id, kind, params, attempts, max_attempts""",
-                (m["meter_id"], Jsonb({"profiles": changed}), worker)).fetchone()
+                   RETURNING job_id, kind, params, attempts, max_attempts, priority""",
+                (m["meter_id"], Jsonb({"profiles": changed}), worker, m["_lease"]["token"])).fetchone()
         if job:
             log.info("meter %s: new events in %s, reading them", m["serial"], ", ".join(changed))
         return job
@@ -1831,15 +1991,23 @@ class Service:
                     if self.wake.wait(self.cfg.poll):
                         self.wake.clear()
                     continue
+                m = visit["meter"]
                 try:
-                    self.last_profile_rows(conn, visit["meter"])
-                    self.load_layout(conn, visit["meter"])
+                    self.last_profile_rows(conn, m)
+                    self.load_layout(conn, m)
                     self.run_visit(conn, visit)
+                except LeaseLost as e:
+                    log.warning("meter %s: %s, visit stopped (its jobs belong to the next visit)", m["serial"], e)
+                    self.event(conn, m["meter_id"], "lease_lost", "warning", f"{e}; visit stopped")
                 finally:
                     # jobs are done before the closing DISC: only now may the meter be
                     # claimed again (else the broker answers busy and the job waits)
                     with self.lock:
-                        self.linked.discard(visit["meter"]["meter_id"])
+                        self.linked.discard(m["meter_id"])
+                        self.leases.pop(m["_lease"]["token"], None)
+                        self.lost.discard(m["_lease"]["token"])
+                    if not conn.closed and not conn.broken:
+                        self.release_lease(conn, m)
                     self.wake.set()
             except psycopg.Error as e:
                 log.error("worker %s: database error: %s", n, e)
@@ -1917,7 +2085,7 @@ class Service:
                 v = None
             if not v or int(v["value"]) < SCHEMA_VERSION:
                 raise SystemExit(f"database schema is older than v{SCHEMA_VERSION}: run hes/hes_cli.py init-db")
-            self.requeue_own(conn)
+            self.free_dead_leases(conn)
 
     def run_once(self):
         """One scheduler pass, then run every claimable job and return."""
@@ -1939,7 +2107,8 @@ class Service:
     def run(self):
         self.check_schema()
         threads = [threading.Thread(target=self.follow_broker, name="broker", daemon=True),
-                   threading.Thread(target=self.scheduler, name="scheduler", daemon=True)]
+                   threading.Thread(target=self.scheduler, name="scheduler", daemon=True),
+                   threading.Thread(target=self.keeper, name="leases", daemon=True)]
         threads += [threading.Thread(target=self.worker, args=(i,), name=f"w{i}", daemon=True)
                     for i in range(self.cfg.workers)]
         for t in threads:
@@ -1974,7 +2143,12 @@ def build_parser():
     p.add_argument("--backfill-days", type=float, default=2, help="first profile read goes back this far (2)")
     p.add_argument("--daily-backfill-days", type=float, default=45,
                    help="first daily profile read goes back this far (45; billing: all stored periods)")
-    p.add_argument("--job-timeout", type=float, default=15, help="minutes before a running job is requeued (15)")
+    p.add_argument("--lease-ttl", type=float, default=300,
+                   help="seconds a meter lease is valid without renewal: a stopped worker's meter is free "
+                        "again after this (300)")
+    p.add_argument("--lease-renew", type=float, default=60, help="seconds between lease renewals (60)")
+    p.add_argument("--max-visit", type=float, default=60,
+                   help="minutes a visit may hold its meter; then its lease is no longer renewed (60)")
     p.add_argument("--frame-timeout", type=float, default=30, help="seconds to wait per DLMS frame (30)")
     p.add_argument("--reconnects", type=int, default=2,
                    help="times per visit to log in again after the meter dropped the session (2)")
