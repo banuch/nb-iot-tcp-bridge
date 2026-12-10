@@ -191,6 +191,25 @@ with TestClient(app) as client, psycopg.connect(DB, autocommit=True) as conn:
           r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
           and "attachment" in r.headers.get("content-disposition", "")
           and rows[0] == ["ts", "obis", "name", "value", "value_text", "unit"] and len(rows) == 11, r.text[:300])
+    exp = app.state.exports
+    held = [exp.acquire(blocking=False), exp.acquire(blocking=False)]
+    r = client.get("/meters/A1/readings", headers=H(VIEW), params={"format": "csv"})
+    check("csv: both export places taken -> 429 with Retry-After", held == [True, True] and r.status_code == 429
+          and r.headers.get("retry-after") == "30", (held, r.status_code, r.text))
+    exp.release()
+    exp.release()
+    r1 = client.get("/meters/A1/readings", headers=H(VIEW), params={"format": "csv"})
+    r2 = client.get("/meters/A1/load-profile", headers=H(VIEW), params={"format": "csv"})
+    check("csv: places given back after each export", r1.status_code == r2.status_code == 200
+          and exp.acquire(blocking=False) and exp.acquire(blocking=False), (r1.status_code, r2.status_code))
+    exp.release()
+    exp.release()
+    with app.state.pool.connection() as c:
+        st = c.execute("SHOW statement_timeout").fetchone()[0]
+    check("pool connections carry the 30 s statement timeout", st == "30s", st)
+    with TestClient(hes_api.create_app(DB, tz="Asia/Kolkata", statement_timeout_s=0.001)) as slow:
+        r = slow.get("/meters", headers=H(VIEW), params={"values": "true", "sort": "serial"})
+    check("statement timeout reached: 503, query stopped", r.status_code == 503 and "too long" in r.text, r.text)
     check("json limit over 10000: 400", client.get("/meters/A1/readings", headers=H(VIEW),
                                                    params={"limit": 20000}).status_code == 400)
     check("csv may go past 10000", client.get("/meters/A1/readings", headers=H(VIEW),
